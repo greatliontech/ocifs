@@ -2,6 +2,7 @@ package ocifs
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -36,12 +38,31 @@ const (
 type ocifsKeychain struct {
 	creds                  map[string]authn.AuthConfig
 	includeDefaultKeychain bool
+	getenv                 func(string) string
 }
 
 var (
 	_ authn.Keychain        = (*ocifsKeychain)(nil)
 	_ authn.ContextKeychain = (*ocifsKeychain)(nil)
 )
+
+func (o *ocifsKeychain) env(key string) string {
+	if o != nil && o.getenv != nil {
+		return o.getenv(key)
+	}
+	return os.Getenv(key)
+}
+
+func (o *ocifsKeychain) homeDir() string {
+	if o != nil && o.getenv != nil {
+		if runtime.GOOS == "windows" {
+			return cmp.Or(o.getenv("USERPROFILE"), o.getenv("HOME"))
+		}
+		return o.getenv("HOME")
+	}
+	h, _ := os.UserHomeDir()
+	return h
+}
 
 // Resolve implements authn.Keychain by delegating to ResolveContext
 // with context.Background() (REQ-api-keychain).
@@ -72,7 +93,7 @@ func (o *ocifsKeychain) ResolveContext(ctx context.Context, res authn.Resource) 
 		return nil, err
 	}
 	if o.includeDefaultKeychain {
-		return resolveAmbientKeychain(ctx, res)
+		return o.resolveAmbientKeychain(ctx, res)
 	}
 	return authn.Anonymous, nil
 }
@@ -109,8 +130,8 @@ type helperResponse struct {
 	Secret    string `json:"Secret"`
 }
 
-func resolveAmbientKeychain(ctx context.Context, target authn.Resource) (authn.Authenticator, error) {
-	if envRaw := os.Getenv("DOCKER_AUTH_CONFIG"); envRaw != "" {
+func (o *ocifsKeychain) resolveAmbientKeychain(ctx context.Context, target authn.Resource) (authn.Authenticator, error) {
+	if envRaw := o.env("DOCKER_AUTH_CONFIG"); envRaw != "" {
 		if len(envRaw) > MaxAuthConfigBytes {
 			return nil, fmt.Errorf("ocifs: DOCKER_AUTH_CONFIG exceeds %d bytes", MaxAuthConfigBytes)
 		}
@@ -118,7 +139,7 @@ func resolveAmbientKeychain(ctx context.Context, target authn.Resource) (authn.A
 		if err := json.Unmarshal([]byte(envRaw), &envCfg); err != nil {
 			return nil, fmt.Errorf("ocifs: parsing DOCKER_AUTH_CONFIG: %w", err)
 		}
-		auth, err := resolveFromConfig(ctx, &envCfg, target)
+		auth, err := o.resolveFromConfig(ctx, &envCfg, target)
 		if err != nil {
 			return nil, err
 		}
@@ -127,7 +148,7 @@ func resolveAmbientKeychain(ctx context.Context, target authn.Resource) (authn.A
 		}
 	}
 
-	for _, cfgPath := range ambientConfigPaths() {
+	for _, cfgPath := range o.ambientConfigPaths() {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -135,7 +156,7 @@ func resolveAmbientKeychain(ctx context.Context, target authn.Resource) (authn.A
 		if err != nil {
 			return nil, err
 		}
-		auth, err := resolveFromConfig(ctx, cfg, target)
+		auth, err := o.resolveFromConfig(ctx, cfg, target)
 		if err != nil {
 			return nil, err
 		}
@@ -146,10 +167,10 @@ func resolveAmbientKeychain(ctx context.Context, target authn.Resource) (authn.A
 	return authn.Anonymous, nil
 }
 
-func ambientConfigPaths() []string {
-	home, _ := os.UserHomeDir()
-	dockerCfg := os.Getenv("DOCKER_CONFIG")
-	regAuth := os.Getenv("REGISTRY_AUTH_FILE")
+func (o *ocifsKeychain) ambientConfigPaths() []string {
+	home := o.homeDir()
+	dockerCfg := o.env("DOCKER_CONFIG")
+	regAuth := o.env("REGISTRY_AUTH_FILE")
 
 	var candidates []string
 	if dockerCfg != "" {
@@ -162,10 +183,10 @@ func ambientConfigPaths() []string {
 		candidates = append(candidates, filepath.Join(home, ".docker", "config.json"))
 	}
 	if regAuth == "" {
-		if xdgRun := os.Getenv("XDG_RUNTIME_DIR"); xdgRun != "" {
+		if xdgRun := o.env("XDG_RUNTIME_DIR"); xdgRun != "" {
 			candidates = append(candidates, filepath.Join(xdgRun, "containers", "auth.json"))
 		}
-		configDir := os.Getenv("XDG_CONFIG_HOME")
+		configDir := o.env("XDG_CONFIG_HOME")
 		if configDir == "" && home != "" {
 			configDir = filepath.Join(home, ".config")
 		}
@@ -217,13 +238,13 @@ func loadDockerConfigFile(path string) (*dockerConfigFile, error) {
 	return &cfg, nil
 }
 
-func resolveFromConfig(ctx context.Context, cfg *dockerConfigFile, target authn.Resource) (authn.Authenticator, error) {
+func (o *ocifsKeychain) resolveFromConfig(ctx context.Context, cfg *dockerConfigFile, target authn.Resource) (authn.Authenticator, error) {
 	prefixes := targetSegmentPrefixes(target)
 
 	// 1. Per-registry / per-repository credHelpers (longest segment prefix wins).
 	for _, pfx := range prefixes {
 		if helper, serverKey := matchCredHelper(cfg.CredHelpers, pfx); helper != "" {
-			ac, found, err := execCredentialHelper(ctx, helper, serverKey)
+			ac, found, err := o.execCredentialHelper(ctx, helper, serverKey)
 			if err != nil {
 				return nil, err
 			}
@@ -236,7 +257,7 @@ func resolveFromConfig(ctx context.Context, cfg *dockerConfigFile, target authn.
 	// 2. Global credsStore queried once at the registry level.
 	if cfg.CredsStore != "" && target.RegistryStr() != "" {
 		serverKey := registryServerKey(target.RegistryStr())
-		ac, found, err := execCredentialHelper(ctx, cfg.CredsStore, serverKey)
+		ac, found, err := o.execCredentialHelper(ctx, cfg.CredsStore, serverKey)
 		if err != nil {
 			return nil, err
 		}
@@ -407,7 +428,163 @@ func decodeAuthEntry(e dockerAuthEntry) (authn.AuthConfig, error) {
 	}, nil
 }
 
-func execCredentialHelper(ctx context.Context, helper, serverKey string) (authn.AuthConfig, bool, error) {
+var forwardedHelperEnvKeys = [...]string{
+	"PATH",
+	"PATHEXT",
+	"HOME",
+	"USERPROFILE",
+	"USER",
+	"LOGNAME",
+	"APPDATA",
+	"LOCALAPPDATA",
+	"PROGRAMDATA",
+	"SYSTEMDRIVE",
+	"SYSTEMROOT",
+	"WINDIR",
+	"COMSPEC",
+	"TEMP",
+	"TMP",
+	"TMPDIR",
+	"XDG_CONFIG_HOME",
+	"XDG_RUNTIME_DIR",
+	"XDG_DATA_HOME",
+	"DBUS_SESSION_BUS_ADDRESS",
+	"GNUPGHOME",
+	"PASSWORD_STORE_DIR",
+	"GPG_TTY",
+	"DISPLAY",
+	"WAYLAND_DISPLAY",
+	"DOCKER_CONFIG",
+	"REGISTRY_AUTH_FILE",
+	"HTTP_PROXY",
+	"HTTPS_PROXY",
+	"NO_PROXY",
+	"http_proxy",
+	"https_proxy",
+	"no_proxy",
+	"SSL_CERT_FILE",
+	"SSL_CERT_DIR",
+	"AWS_PROFILE",
+	"AWS_REGION",
+	"AWS_DEFAULT_REGION",
+	"AWS_ACCESS_KEY_ID",
+	"AWS_SECRET_ACCESS_KEY",
+	"AWS_SESSION_TOKEN",
+	"AWS_SHARED_CREDENTIALS_FILE",
+	"AWS_CONFIG_FILE",
+	"AWS_CA_BUNDLE",
+	"AWS_WEB_IDENTITY_TOKEN_FILE",
+	"AWS_ROLE_ARN",
+	"AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+	"AWS_CONTAINER_CREDENTIALS_FULL_URI",
+	"AWS_CONTAINER_AUTHORIZATION_TOKEN",
+	"AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+	"GOOGLE_APPLICATION_CREDENTIALS",
+	"CLOUDSDK_CONFIG",
+	"AZURE_CONFIG_DIR",
+	"AZURE_TENANT_ID",
+	"AZURE_CLIENT_ID",
+	"AZURE_CLIENT_SECRET",
+	"AZURE_FEDERATED_TOKEN_FILE",
+	"GH_TOKEN",
+	"GITHUB_TOKEN",
+	"GH_HOST",
+}
+
+func normEnvKey(k string) string {
+	if runtime.GOOS == "windows" {
+		return strings.ToUpper(k)
+	}
+	return k
+}
+
+func buildHelperEnv(getenv func(string) string) []string {
+	ambient := os.Environ()
+	seen := make(map[string]bool, len(forwardedHelperEnvKeys)+len(ambient))
+	out := make([]string, 0, len(forwardedHelperEnvKeys)+8)
+
+	addKey := func(k string) {
+		if k == "" {
+			return
+		}
+		nk := normEnvKey(k)
+		if seen[nk] {
+			return
+		}
+		if v := getenv(k); v != "" {
+			seen[nk] = true
+			out = append(out, k+"="+v)
+		}
+	}
+
+	for _, k := range forwardedHelperEnvKeys {
+		addKey(k)
+	}
+	for _, kv := range ambient {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok || k == "" {
+			continue
+		}
+		addKey(k)
+	}
+	return out
+}
+
+func checkLookPathCandidate(prog, cand string) (string, error) {
+	if !filepath.IsAbs(cand) {
+		return "", &exec.Error{Name: prog, Err: exec.ErrDot}
+	}
+	return cand, nil
+}
+
+func lookPathInEnv(prog, pathEnv, pathExtEnv string) (string, error) {
+	if runtime.GOOS == "windows" {
+		var exts []string
+		rawExt := cmp.Or(pathExtEnv, `.COM;.EXE;.BAT;.CMD`)
+		for e := range strings.SplitSeq(rawExt, ";") {
+			e = strings.TrimSpace(e)
+			if e == "" {
+				continue
+			}
+			if !strings.HasPrefix(e, ".") {
+				e = "." + e
+			}
+			exts = append(exts, strings.ToLower(e))
+		}
+		hasExt := filepath.Ext(prog) != ""
+		for _, dir := range filepath.SplitList(pathEnv) {
+			if dir == "" {
+				continue
+			}
+			if hasExt {
+				cand := filepath.Join(dir, prog)
+				if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
+					return checkLookPathCandidate(prog, cand)
+				}
+			}
+			for _, ext := range exts {
+				cand := filepath.Join(dir, prog+ext)
+				if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
+					return checkLookPathCandidate(prog, cand)
+				}
+			}
+		}
+		return "", &exec.Error{Name: prog, Err: exec.ErrNotFound}
+	}
+
+	for _, dir := range filepath.SplitList(pathEnv) {
+		if dir == "" {
+			dir = "."
+		}
+		cand := filepath.Join(dir, prog)
+		if fi, err := os.Stat(cand); err == nil && !fi.IsDir() && fi.Mode()&0o111 != 0 {
+			return checkLookPathCandidate(prog, cand)
+		}
+	}
+	return "", &exec.Error{Name: prog, Err: exec.ErrNotFound}
+}
+
+func (o *ocifsKeychain) execCredentialHelper(ctx context.Context, helper, serverKey string) (authn.AuthConfig, bool, error) {
 	if helper == "" || strings.ContainsAny(helper, `/\:`+"\x00") || helper == "." || helper == ".." {
 		return authn.AuthConfig{}, false, fmt.Errorf("ocifs: invalid credential helper name %q", helper)
 	}
@@ -416,7 +593,21 @@ func execCredentialHelper(ctx context.Context, helper, serverKey string) (authn.
 	}
 
 	prog := "docker-credential-" + helper
-	cmd := exec.CommandContext(ctx, prog, "get")
+	execPath := prog
+	var childEnv []string
+	if o != nil && o.getenv != nil {
+		resolved, lErr := lookPathInEnv(prog, o.getenv("PATH"), o.getenv("PATHEXT"))
+		if lErr != nil {
+			return authn.AuthConfig{}, false, fmt.Errorf("ocifs: credential helper %s: %w", prog, lErr)
+		}
+		execPath = resolved
+		childEnv = buildHelperEnv(o.getenv)
+	}
+
+	cmd := exec.CommandContext(ctx, execPath, "get")
+	if childEnv != nil {
+		cmd.Env = childEnv
+	}
 	cmd.Stdin = strings.NewReader(serverKey)
 	cmd.WaitDelay = authHelperWaitDelay
 

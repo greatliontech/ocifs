@@ -46,6 +46,7 @@ type settings struct {
 	extraDirs              []string
 	creds                  map[string]authn.AuthConfig
 	includeDefaultKeychain bool
+	getenv                 func(string) string
 	transport              http.RoundTripper
 	pullPolicy             PullPolicy
 	defaultPlatform        v1.Platform
@@ -91,6 +92,19 @@ func WithTransport(rt http.RoundTripper) Option {
 func WithEnableDefaultKeychain() Option {
 	return func(s *settings) {
 		s.includeDefaultKeychain = true
+	}
+}
+
+// WithGetenv supplies an environment lookup function for ambient
+// credential resolution (`DOCKER_AUTH_CONFIG`, `DOCKER_CONFIG`,
+// `REGISTRY_AUTH_FILE`, `XDG_RUNTIME_DIR`, `XDG_CONFIG_HOME`,
+// `HOME`/`USERPROFILE`, and `PATH`/helper environment for
+// `docker-credential-*` subprocesses). `getenv` must be safe for
+// concurrent calls across goroutines. When unset or nil, os.Getenv and
+// os.UserHomeDir are used.
+func WithGetenv(getenv func(string) string) Option {
+	return func(s *settings) {
+		s.getenv = getenv
 	}
 }
 
@@ -181,6 +195,34 @@ type OCIFS struct {
 	gcGrace    time.Duration
 }
 
+func (s *settings) apply(opts []Option) {
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+}
+
+func (s *settings) keychain() *ocifsKeychain {
+	return &ocifsKeychain{
+		creds:                  s.creds,
+		includeDefaultKeychain: s.includeDefaultKeychain,
+		getenv:                 s.getenv,
+	}
+}
+
+// NewKeychain constructs a standalone authn.Keychain (also implementing
+// authn.ContextKeychain) applying the same prefix-scoped credentials,
+// optional ambient keychain, and optional WithGetenv lookup as New
+// without opening a store database on disk (REQ-api-keychain).
+func NewKeychain(opts ...Option) authn.Keychain {
+	cfg := settings{
+		creds: make(map[string]authn.AuthConfig),
+	}
+	cfg.apply(opts)
+	return cfg.keychain()
+}
+
 func New(opts ...Option) (*OCIFS, error) {
 	cfg := settings{
 		workDir:    filepath.Join(os.TempDir(), "ocifs"),
@@ -189,16 +231,9 @@ func New(opts ...Option) (*OCIFS, error) {
 		autoGC:     true,
 		gcGrace:    24 * time.Hour,
 	}
-	for _, opt := range opts {
-		if opt != nil {
-			opt(&cfg)
-		}
-	}
+	cfg.apply(opts)
 
-	kc := &ocifsKeychain{
-		creds:                  cfg.creds,
-		includeDefaultKeychain: cfg.includeDefaultKeychain,
-	}
+	kc := cfg.keychain()
 	s, err := store.NewStore(store.Config{
 		Path:                cfg.workDir,
 		Auth:                kc,

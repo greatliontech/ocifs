@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -51,6 +52,14 @@ func runFakeCredHelper(mode string) {
 		// Emit > maxAuthHelperStderrBytes (64 KiB) to stderr before valid JSON on stdout.
 		_, _ = os.Stderr.WriteString(strings.Repeat("E", 128<<10))
 		_, _ = fmt.Fprintf(os.Stdout, `{"ServerURL":%q,"Username":"chatter-user","Secret":"chatter-pw"}`, server)
+	case "envcheck":
+		if os.Getenv("OCIFS_TEST_POISON_SECRET") != "" {
+			_, _ = os.Stderr.WriteString("leaked host OCIFS_TEST_POISON_SECRET\n")
+			os.Exit(1)
+		}
+		dbus := os.Getenv("DBUS_SESSION_BUS_ADDRESS")
+		custom := os.Getenv("OCIFS_CUSTOM_VAULT_VAR")
+		_, _ = fmt.Fprintf(os.Stdout, `{"ServerURL":%q,"Username":%q,"Secret":%q}`, server, dbus+"|"+custom, "ok")
 	default:
 		_, _ = fmt.Fprintf(os.Stderr, "unknown helper %s\n", mode)
 		os.Exit(1)
@@ -462,5 +471,163 @@ func TestKeychainContextCancellationAndHelperBounds(t *testing.T) {
 	t.Setenv("DOCKER_AUTH_CONFIG", "{malformed-json")
 	if _, err := kc.ResolveContext(context.Background(), testResource("ghcr.io/org/pkg")); err == nil {
 		t.Fatal("malformed DOCKER_AUTH_CONFIG succeeded unexpectedly")
+	}
+}
+
+func TestNewKeychainAndWithGetenvIsolation(t *testing.T) {
+	// 1. Install a failing `docker-credential-envcheck` on the host PATH and a valid
+	// `docker-credential-envcheck` in an isolated directory NOT on host PATH!
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ext := ""
+	if runtime.GOOS == "windows" {
+		ext = ".exe"
+	}
+	writeHelperCopy := func(dir, helperName string) {
+		dst := filepath.Join(dir, "docker-credential-"+helperName+ext)
+		if sErr := os.Symlink(self, dst); sErr != nil {
+			raw, rErr := os.ReadFile(self)
+			if rErr != nil {
+				t.Fatal(rErr)
+			}
+			if wErr := os.WriteFile(dst, raw, 0o755); wErr != nil {
+				t.Fatal(wErr)
+			}
+		}
+	}
+
+	// Put a shell/broken binary on host PATH under the SAME name `docker-credential-envcheck`
+	// so falling back to host PATH fails deterministically.
+	hostBin := t.TempDir()
+	badHostHelper := filepath.Join(hostBin, "docker-credential-envcheck"+ext)
+	if err := os.WriteFile(badHostHelper, []byte("not-a-valid-executable"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", hostBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	isoBin := t.TempDir()
+	writeHelperCopy(isoBin, "envcheck")
+
+	// Poison every ambient process variable (including writing real malformed files on disk!).
+	poisonHome := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(poisonHome, ".docker"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(poisonHome, ".docker", "config.json"), []byte("{poison-home-docker"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	poisonDockerCfg := t.TempDir()
+	if err := os.WriteFile(filepath.Join(poisonDockerCfg, "config.json"), []byte("{poison-docker-cfg"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	poisonRegFile := filepath.Join(t.TempDir(), "poison-reg.json")
+	if err := os.WriteFile(poisonRegFile, []byte("{poison-reg-auth"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", poisonHome)
+	t.Setenv("USERPROFILE", poisonHome)
+	t.Setenv("DOCKER_AUTH_CONFIG", "{poison-malformed-json")
+	t.Setenv("DOCKER_CONFIG", poisonDockerCfg)
+	t.Setenv("REGISTRY_AUTH_FILE", poisonRegFile)
+	t.Setenv("OCIFS_TEST_POISON_SECRET", "must-not-leak-into-child-env")
+	t.Setenv("OCIFS_CUSTOM_VAULT_VAR", "host-vault-value")
+
+	// 2. Leave DOCKER_CONFIG unset in `envMap` so `homeDir()` isolation (`$HOME/.docker/config.json`
+	// and `$HOME/.config/containers/auth.json`) is directly exercised!
+	isoHome := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(isoHome, ".docker"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(isoHome, ".config", "containers"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dcAuth := base64.StdEncoding.EncodeToString([]byte("iso-home-docker:secret"))
+	if err := os.WriteFile(filepath.Join(isoHome, ".docker", "config.json"), []byte(`{
+		"credHelpers": {"helper.example.com": "envcheck"},
+		"auths": {"ghcr.io/private": {"auth": "`+dcAuth+`"}}
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	podAuth := base64.StdEncoding.EncodeToString([]byte("iso-home-podman:secret"))
+	if err := os.WriteFile(filepath.Join(isoHome, ".config", "containers", "auth.json"), []byte(`{
+		"auths": {"quay.io/private": {"auth": "`+podAuth+`"}}
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	envMap := map[string]string{
+		"HOME":                     isoHome,
+		"USERPROFILE":              isoHome,
+		"PATH":                     isoBin,
+		"DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus",
+		"OCIFS_CUSTOM_VAULT_VAR":   "isolated-vault-value",
+	}
+	getenv := func(k string) string { return envMap[k] }
+
+	standalone := NewKeychain(
+		WithAuthSource("r.io/explicit", authn.AuthConfig{Username: "explicit-user", Password: "pw"}),
+		WithEnableDefaultKeychain(),
+		WithGetenv(getenv),
+	)
+	ofs, err := New(
+		WithWorkDir(t.TempDir()),
+		WithAuthSource("r.io/explicit", authn.AuthConfig{Username: "explicit-user", Password: "pw"}),
+		WithEnableDefaultKeychain(),
+		WithGetenv(getenv),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ofs.Close()
+
+	for name, kc := range map[string]authn.Keychain{
+		"NewKeychain":    standalone,
+		"OCIFS.Keychain": ofs.Keychain(),
+	} {
+		if got := resolvedUser(t, kc, "r.io/explicit/pkg"); got != "explicit-user" {
+			t.Fatalf("%s explicit prefix = %q, want explicit-user", name, got)
+		}
+		if got := resolvedUser(t, kc, "ghcr.io/private/plugin"); got != "iso-home-docker" {
+			t.Fatalf("%s isolated HOME .docker/config.json = %q, want iso-home-docker", name, got)
+		}
+		if got := resolvedUser(t, kc, "quay.io/private/plugin"); got != "iso-home-podman" {
+			t.Fatalf("%s isolated HOME .config/containers/auth.json = %q, want iso-home-podman", name, got)
+		}
+		if got := resolvedUser(t, kc, "helper.example.com/team/plugin"); got != "unix:path=/run/user/1000/bus|isolated-vault-value" {
+			t.Fatalf("%s helper env forwarding = %q, want unix:path=/run/user/1000/bus|isolated-vault-value", name, got)
+		}
+		anon, rErr := authn.Resolve(context.Background(), kc, testResource("unmatched.example.com/pkg"))
+		if rErr != nil || anon != authn.Anonymous {
+			t.Fatalf("%s unmatched = (%v, %v), want Anonymous", name, anon, rErr)
+		}
+	}
+
+	// 3. Relative PATH entry must be refused with exec.ErrDot (never executing CWD-relative binary or leaking host PATH).
+	relParent := t.TempDir()
+	relBin := filepath.Join(relParent, "relbin")
+	if err := os.MkdirAll(relBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeHelperCopy(relBin, "envcheck")
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(relParent); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(origWD) }()
+
+	envMap["PATH"] = "relbin"
+	if _, err := authn.Resolve(context.Background(), standalone, testResource("helper.example.com/team/plugin")); !errors.Is(err, exec.ErrDot) {
+		t.Fatalf("relative PATH helper err = %v, want exec.ErrDot", err)
+	}
+
+	// 4. Clearing PATH in the injected getenv must NOT fall back to process os.Getenv("PATH")!
+	envMap["PATH"] = ""
+	if _, err := authn.Resolve(context.Background(), standalone, testResource("helper.example.com/team/plugin")); !errors.Is(err, exec.ErrNotFound) {
+		t.Fatalf("empty PATH helper err = %v, want exec.ErrNotFound", err)
 	}
 }

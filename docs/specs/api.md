@@ -20,7 +20,9 @@ configure at construction: a work directory (store root; default:
 `ocifs` under the OS temp directory); extra directories to
 synthesize in mounts; registry credentials as a map of registry or
 registry/repository prefixes to credentials plus an opt-in to the
-ambient default keychain; a pull policy (default `IfNotPresent`,
+ambient default keychain (with an optional caller-supplied environment
+lookup isolating configuration and helper resolution from the process
+environment); a pull policy (default `IfNotPresent`,
 semantics in `store.md`); a default platform (default derived from
 the host — semantics and the darwin fallback in `store.md`);
 automatic garbage collection on or off (default on); the collection
@@ -44,12 +46,14 @@ with `/`. A prefix never matches inside a segment: credentials
 scoped to `r.io/team` must not be sent for `r.io/teammate`, a
 foreign repository whose name merely extends the string. With no
 match, the default keychain applies if enabled — reading ambient
-Docker and Podman configuration, honoring caller context cancellation
-across credential helper subprocesses, rejecting path-traversal helper
-names, and bounding helper output — else anonymous. Resolution is
+Docker and Podman configuration through the configured environment
+lookup (process environment by default), honoring caller context cancellation
+across credential helper subprocesses, rejecting path-traversal or
+relative-`PATH` helper binaries, and bounding helper output — else anonymous. Resolution is
 deterministic — overlapping prefixes never resolve differently across
-calls. The same resolution is available to the consumer for round
-trips it makes itself.
+calls. The same resolution is available to the consumer — both from a
+constructed store and standalone without opening a store on disk — for
+round trips it makes itself.
 
 ## Image acquisition and resolution
 
