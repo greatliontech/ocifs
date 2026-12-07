@@ -108,6 +108,7 @@ func TestPullSurface(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { ofs.Close() })
 
 	img, err := ofs.Pull(context.Background(), refStr)
 	if err != nil {
@@ -153,6 +154,7 @@ func TestPullSurface(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { never.Close() })
 	if _, err := never.Pull(context.Background(), refStr); err == nil {
 		t.Fatal("uncached pull succeeded under PullNever")
 	} else if !strings.Contains(err.Error(), "Never") {
@@ -228,6 +230,7 @@ func TestVerifierSeamOnAcquisition(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { ofs.Close() })
 
 	_, err = ofs.Pull(context.Background(), refStr)
 	var verr *VerificationError
@@ -305,6 +308,7 @@ func TestResolveRunsSeamWithoutMaterializing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { ofs.Close() })
 	var verr *VerificationError
 	if _, err := ofs.Resolve(context.Background(), refStr); !errors.As(err, &verr) || verr.Digest != idxDigest {
 		t.Fatalf("rejected resolution returned %v, want VerificationError at %s", err, idxDigest)
@@ -326,6 +330,7 @@ func TestResolveRunsSeamWithoutMaterializing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { never.Close() })
 	if _, err := never.Pull(context.Background(), refStr); err == nil {
 		t.Fatal("a resolution recorded the reference as acquired")
 	}

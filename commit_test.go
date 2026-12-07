@@ -49,6 +49,7 @@ func TestCommitSurface(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { ofs.Close() })
 
 	// Caller-supplied upper.
 	upDir := filepath.Join(scratch, "up")
@@ -70,6 +71,7 @@ func TestCommitSurface(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { offline.Close() })
 	out, err := offline.Export(context.Background(), LocalRef(img.Digest()))
 	if err != nil {
 		t.Fatalf("committed image did not export offline: %v", err)
@@ -120,6 +122,7 @@ func TestCommitSurface(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { guarded.Close() })
 	var verr *VerificationError
 	if _, err := guarded.Commit(context.Background(), refStr, CommitWithUpperDir(upDir)); !errors.As(err, &verr) {
 		t.Fatalf("rejected commit returned %v, want VerificationError", err)

@@ -20,10 +20,9 @@ dead arm, the publication flag, and deregistration disposal. Two
 survivors became tests (`TestCollectHygieneDropsDeadSweeperCondemnedRows`,
 `TestDeregisterHoldsClaimUntilRowGone`); the rest were killed by
 behavior-named tests. The plan's third probe item — oslock's
-inode-verify retry — lives in the gmdb dependency and cannot be
-mutated from this tree; its probes ran (and killed) in gmdb's own
-per-chunk review loops. The gmdb side likewise ran its own
-hand-probe sets there.
+inode-verify retry — lives in the oslock dependency and cannot be
+mutated from this tree; its probes ran (and killed) in oslock's own
+review loops.
 
 One recorded equivalence for the campaign's survivor triage: a
 mutant collapsing `claimLive` into `claimUndecided` (internal/store

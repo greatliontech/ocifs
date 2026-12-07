@@ -20,7 +20,7 @@ heavy work but shared holders coexist and collide today).
 Second incident: a coordinator's targeted `go test -run` raced its
 own backgrounded full-suite run of the same package and failed the
 suite's store tests (transient, solo re-run green). The fix now has
-a natural mechanism that did not exist at filing: gmdb's oslock
+a natural mechanism that did not exist at filing: the oslock
 package gives per-run liveness witnesses, so a per-run scratch
 namespace (deterministic WITHIN the run) can be reaped exactly when
 its run's lock is acquirable — the same held-lock-liveness shape

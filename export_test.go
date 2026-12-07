@@ -58,6 +58,7 @@ func TestExportSurface(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { ofs.Close() })
 
 	// Store-managed cache, keyed by the platform-selected child.
 	out, err := ofs.Export(context.Background(), refStr)
@@ -114,6 +115,7 @@ func TestExportSurface(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { guarded.Close() })
 	var verr *VerificationError
 	if _, err := guarded.Export(context.Background(), refStr); !errors.As(err, &verr) || !errors.Is(err, rejected) {
 		t.Fatalf("rejected export returned %v, want VerificationError", err)
@@ -153,6 +155,7 @@ func TestExportFromImage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { ofs.Close() })
 	pulled, err := ofs.Pull(context.Background(), refStr)
 	if err != nil {
 		t.Fatal(err)
@@ -206,6 +209,7 @@ func TestExportFromImage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { other.Close() })
 	first, err := other.Export(context.Background(), refStr)
 	if err != nil {
 		t.Fatal(err)

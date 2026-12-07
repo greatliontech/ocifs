@@ -5,28 +5,28 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
-	"github.com/greatliontech/gmdb"
+	"github.com/greatliontech/pando"
 )
 
-// bookkeeping is the store's gmdb database (docs/specs/store.md
+// bookkeeping is the store's pando database (docs/specs/store.md
 // REQ-store-bookkeeping): every record only ocifs interprets, keys
 // and values byte-exact, transactional and cross-process. The
-// database lives under bookkeeping/ and is owned entirely by gmdb;
+// database lives under bookkeeping/ and is owned entirely by pando;
 // ocifs never touches the files directly.
 type bookkeeping struct {
-	db  *gmdb.DB
+	db  *pando.DB
 	dir string // the bookkeeping/ tier, for concurrent test handles
 	s   *Store
 }
 
-// Keyspace names are wire contract (REQ-store-bookkeeping). Later
-// plan chunks add layeridx, mounts, uppers, localimages, ops, gc.
+// Keyspace names are wire contract (REQ-store-bookkeeping).
 const (
 	ksRefs        = "refs"
 	ksLayerIdx    = "layeridx"
@@ -37,6 +37,10 @@ const (
 	ksGC          = "gc"
 )
 
+func bookkeepingKeyspaces() [7]string {
+	return [7]string{ksRefs, ksLayerIdx, ksMounts, ksUppers, ksLocalImages, ksOps, ksGC}
+}
+
 var emptyHash = v1.Hash{}
 
 // refSep joins reference components in a refs key: a byte no
@@ -44,33 +48,229 @@ var emptyHash = v1.Hash{}
 // injective without any escaping.
 const refSep = 0x00
 
+const (
+	pandoSlotMagic = "pando\x00db"
+	pandoLockMagic = "pnd\x00lock"
+)
+
+// bkMaxSize bounds one open handle's virtual-address-space mapping
+// reservation (per-open in pando, never persisted). Bookkeeping holds
+// metadata rows only (extracted and OCI payloads live in filesystem
+// tiers), so 16 GiB comfortably covers tens of millions of layer
+// entries while keeping multi-store processes well within address-
+// space limits.
+const bkMaxSize int64 = 16 << 30
+
+func bkOptions() pando.Options {
+	return pando.Options{
+		MaxSize:      bkMaxSize,
+		CrossProcess: &pando.CrossProcessOptions{},
+	}
+}
+
+func bkTreeConfig() pando.TreeConfig {
+	return pando.TreeConfig{
+		Leaf:   pando.LeafSegregated,
+		Branch: pando.BranchSegregated,
+	}
+}
+
+func initBookkeepingTrees(tx *pando.Tx) error {
+	cfg := bkTreeConfig()
+	for _, name := range bookkeepingKeyspaces() {
+		if _, err := tx.CreateTree(name, cfg); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func probeDBFile(root, dbPath string) (bool, error) {
+	st, err := os.Stat(dbPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if st.IsDir() {
+		return false, fmt.Errorf("%s: %w", root, ErrPrePandoStore)
+	}
+	f, err := openProbeReadOnly(dbPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var hdr0, hdr1 [8]byte
+	n0, err0 := f.ReadAt(hdr0[:], 0)
+	if err0 != nil && !errors.Is(err0, io.EOF) {
+		_ = f.Close()
+		return false, err0
+	}
+	n1, err1 := f.ReadAt(hdr1[:], 4096)
+	if err1 != nil && !errors.Is(err1, io.EOF) {
+		_ = f.Close()
+		return false, err1
+	}
+	_ = f.Close()
+	if (n0 != 8 || string(hdr0[:]) != pandoSlotMagic) && (n1 != 8 || string(hdr1[:]) != pandoSlotMagic) {
+		return false, fmt.Errorf("%s: %w", root, ErrPrePandoStore)
+	}
+	return true, nil
+}
+
+// checkPrePandoBookkeeping refuses a bookkeeping/ tier holding
+// pre-pando or unrecognized database artifacts without modifying or
+// deleting them (REQ-store-adopt).
+//
+// In pando, Create installs bookkeeping/db (with valid slot magic)
+// before initializing bookkeeping/db.lock (which holds zeroed magic
+// bytes until its header sync completes). Re-probing db whenever
+// db.lock is observed without db preserves Dekker ordering against a
+// concurrent opener and leaves mid-init or crash-torn sidecars of a
+// verified pando db to OpenCoordinator's self-heal.
+func checkPrePandoBookkeeping(root, bkDir string) error {
+	bkStat, err := os.Stat(bkDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !bkStat.IsDir() {
+		return fmt.Errorf("%s: %w", root, ErrPrePandoStore)
+	}
+	for _, legacy := range []string{"db.wal", "db-wal", "db-shm"} {
+		if _, err := os.Stat(filepath.Join(bkDir, legacy)); err == nil {
+			return fmt.Errorf("%s: %w", root, ErrPrePandoStore)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	dbPath := filepath.Join(bkDir, "db")
+	dbPresent, err := probeDBFile(root, dbPath)
+	if err != nil {
+		return err
+	}
+	lockPath := filepath.Join(bkDir, "db.lock")
+	lst, err := os.Stat(lockPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if lst.IsDir() {
+		return fmt.Errorf("%s: %w", root, ErrPrePandoStore)
+	}
+	if dbPresent {
+		return nil
+	}
+	dbPresent, err = probeDBFile(root, dbPath)
+	if err != nil {
+		return err
+	}
+	if dbPresent {
+		return nil
+	}
+	lf, err := openProbeReadOnly(lockPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var lhdr [8]byte
+	ln, lerr := lf.ReadAt(lhdr[:], 0)
+	_ = lf.Close()
+	if lerr != nil && !errors.Is(lerr, io.EOF) {
+		return lerr
+	}
+	if ln != 8 || string(lhdr[:]) != pandoLockMagic {
+		return fmt.Errorf("%s: %w", root, ErrPrePandoStore)
+	}
+	return nil
+}
+
 func openBookkeeping(root string) (*bookkeeping, error) {
+	if err := checkPrePandoBookkeeping(root, filepath.Join(root, "bookkeeping")); err != nil {
+		return nil, err
+	}
 	dir := filepath.Join(root, "bookkeeping")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	// Construction is synchronous with no caller deadline surface;
-	// gmdb's open-time lock waits are short by its own contract.
-	ctx := context.Background()
-	db, err := gmdb.Open(ctx, filepath.Join(dir, "db"), gmdb.Options{})
+	dbPath := filepath.Join(dir, "db")
+	db, err := pando.OpenOrCreate(dbPath, bkOptions(), initBookkeepingTrees)
 	if err != nil {
 		return nil, fmt.Errorf("bookkeeping database: %w", err)
 	}
-	if err := db.Update(ctx, func(tx *gmdb.Tx) error {
-		for _, name := range []string{ksRefs, ksLayerIdx, ksMounts, ksUppers, ksLocalImages, ksOps, ksGC} {
-			if _, err := tx.CreateKeyspaceIfNotExists(name); err != nil {
+	var missing []string
+	if err := db.View(func(tx *pando.Tx) error {
+		for _, name := range bookkeepingKeyspaces() {
+			if _, err := tx.Tree(name); errors.Is(err, pando.ErrTreeNotFound) {
+				missing = append(missing, name)
+			} else if err != nil {
 				return err
 			}
 		}
 		return nil
-	}); err != nil {
-		db.Close()
+	}); errors.Is(err, pando.ErrReadersFull) {
+		all := bookkeepingKeyspaces()
+		missing = all[:]
+	} else if err != nil {
+		_ = db.Close()
 		return nil, fmt.Errorf("bookkeeping keyspaces: %w", err)
+	}
+	if len(missing) > 0 {
+		if err := db.UpdateContext(context.Background(), func(tx *pando.Tx) error {
+			cfg := bkTreeConfig()
+			for _, name := range missing {
+				if _, err := tx.CreateTree(name, cfg); err != nil && !errors.Is(err, pando.ErrTreeExists) {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("bookkeeping keyspaces: %w", err)
+		}
 	}
 	return &bookkeeping{db: db, dir: dir}, nil
 }
 
-func (b *bookkeeping) Close() error { return b.db.Close() }
+func (b *bookkeeping) Close() error {
+	if b == nil || b.db == nil {
+		return nil
+	}
+	if err := b.db.Close(); err != nil && !errors.Is(err, pando.ErrClosed) {
+		return err
+	}
+	return nil
+}
+
+func viewContext(ctx context.Context, db *pando.DB, fn func(*pando.Tx) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return db.View(fn)
+}
+
+func walkTree(tr *pando.Tree, fn func(k, v []byte) error) error {
+	c := tr.Cursor()
+	for ok := c.First(); ok; ok = c.Next() {
+		v, err := c.Value()
+		if err != nil {
+			return err
+		}
+		if err := fn(c.Key(), v); err != nil {
+			return err
+		}
+	}
+	return c.Err()
+}
 
 // refKey lays a reference out as
 // registry 0x00 repository 0x00 identifier — the registry
@@ -92,16 +292,13 @@ func refKey(ref name.Reference) []byte {
 func (b *bookkeeping) RefGet(ctx context.Context, ref name.Reference) (v1.Hash, bool, error) {
 	var h v1.Hash
 	found := false
-	err := b.db.View(ctx, func(rtx *gmdb.ReadTx) error {
-		ks, err := rtx.OpenKeyspaceReadOnly(ksRefs)
+	err := viewContext(ctx, b.db, func(rtx *pando.Tx) error {
+		ks, err := rtx.Tree(ksRefs)
 		if err != nil {
 			return err
 		}
-		v, err := ks.Get(refKey(ref))
-		if errors.Is(err, gmdb.ErrNotFound) {
-			return nil
-		}
-		if err != nil {
+		v, ok, err := ks.Get(refKey(ref))
+		if err != nil || !ok {
 			return err
 		}
 		// The value is borrowed until transaction close; parse
@@ -124,7 +321,7 @@ func (b *bookkeeping) RefGet(ctx context.Context, ref name.Reference) (v1.Hash, 
 // to be: a row over a missing blob is the absence self-heal
 // re-derives or re-fetches (REQ-store-self-heal).
 func (b *bookkeeping) RefPut(ctx context.Context, ref name.Reference, hash v1.Hash) error {
-	return b.db.Update(ctx, func(tx *gmdb.Tx) error {
+	return b.db.UpdateContext(ctx, func(tx *pando.Tx) error {
 		// A root over a digest a live sweep is deleting must back
 		// out to acquisition (REQ-store-gc-safe): this write may
 		// run unleased (cached-content publication), so the
@@ -134,7 +331,7 @@ func (b *bookkeeping) RefPut(ctx context.Context, ref name.Reference, hash v1.Ha
 		} else if cond {
 			return ErrCondemned
 		}
-		ks, err := tx.OpenKeyspace(ksRefs)
+		ks, err := tx.Tree(ksRefs)
 		if err != nil {
 			return err
 		}
@@ -148,17 +345,17 @@ func (b *bookkeeping) RefPut(ctx context.Context, ref name.Reference, hash v1.Ha
 // for validation.
 func (b *bookkeeping) UpperBind(ctx context.Context, name string, base v1.Hash) (v1.Hash, error) {
 	var recorded v1.Hash
-	err := b.db.Update(ctx, func(tx *gmdb.Tx) error {
-		ks, err := tx.OpenKeyspace(ksUppers)
+	err := b.db.UpdateContext(ctx, func(tx *pando.Tx) error {
+		ks, err := tx.Tree(ksUppers)
 		if err != nil {
 			return err
 		}
-		v, err := ks.Get([]byte(name))
-		if err == nil {
-			recorded, err = v1.NewHash(string(v))
+		v, ok, err := ks.Get([]byte(name))
+		if err != nil {
 			return err
 		}
-		if !errors.Is(err, gmdb.ErrNotFound) {
+		if ok {
+			recorded, err = v1.NewHash(string(v))
 			return err
 		}
 		// The binding is a root: consult the condemned set — this
@@ -169,7 +366,7 @@ func (b *bookkeeping) UpperBind(ctx context.Context, name string, base v1.Hash) 
 			return ErrCondemned
 		}
 		recorded = base
-		return ks.Insert([]byte(name), []byte(base.String()))
+		return ks.Put([]byte(name), []byte(base.String()))
 	})
 	return recorded, err
 }
@@ -178,17 +375,17 @@ func (b *bookkeeping) UpperBind(ctx context.Context, name string, base v1.Hash) 
 // is os.ErrNotExist.
 func (b *bookkeeping) UpperBinding(ctx context.Context, name string) (v1.Hash, error) {
 	var recorded v1.Hash
-	err := b.db.View(ctx, func(rtx *gmdb.ReadTx) error {
-		ks, err := rtx.OpenKeyspaceReadOnly(ksUppers)
+	err := viewContext(ctx, b.db, func(rtx *pando.Tx) error {
+		ks, err := rtx.Tree(ksUppers)
 		if err != nil {
 			return err
 		}
-		v, err := ks.Get([]byte(name))
-		if errors.Is(err, gmdb.ErrNotFound) {
+		v, ok, err := ks.Get([]byte(name))
+		if err != nil {
+			return err
+		}
+		if !ok {
 			return fmt.Errorf("upper %q has no base binding: %w", name, os.ErrNotExist)
-		}
-		if err != nil {
-			return err
 		}
 		recorded, err = v1.NewHash(string(v))
 		return err
@@ -201,7 +398,7 @@ const localImageVersion = 1
 // LocalImagePut records a committed image — the root that keeps it
 // reachable (REQ-store-gc-roots) until explicitly removed.
 func (b *bookkeeping) LocalImagePut(ctx context.Context, manifest v1.Hash, createdUnix int64) error {
-	return b.db.Update(ctx, func(tx *gmdb.Tx) error {
+	return b.db.UpdateContext(ctx, func(tx *pando.Tx) error {
 		// The row is a root: consult the condemned set like every
 		// root-publishing write (REQ-store-gc-safe). Commit holds
 		// the ingest lease here, which already excludes the sweep —
@@ -212,7 +409,7 @@ func (b *bookkeeping) LocalImagePut(ctx context.Context, manifest v1.Hash, creat
 		} else if cond {
 			return ErrCondemned
 		}
-		ks, err := tx.OpenKeyspace(ksLocalImages)
+		ks, err := tx.Tree(ksLocalImages)
 		if err != nil {
 			return err
 		}
@@ -227,16 +424,13 @@ func (b *bookkeeping) LocalImagePut(ctx context.Context, manifest v1.Hash, creat
 // exists.
 func (b *bookkeeping) LocalImagePresent(ctx context.Context, manifest v1.Hash) (bool, error) {
 	present := false
-	err := b.db.View(ctx, func(rtx *gmdb.ReadTx) error {
-		ks, err := rtx.OpenKeyspaceReadOnly(ksLocalImages)
+	err := viewContext(ctx, b.db, func(rtx *pando.Tx) error {
+		ks, err := rtx.Tree(ksLocalImages)
 		if err != nil {
 			return err
 		}
-		v, err := ks.Get(layerKey(manifest))
-		if errors.Is(err, gmdb.ErrNotFound) {
-			return nil
-		}
-		if err != nil {
+		v, ok, err := ks.Get(layerKey(manifest))
+		if err != nil || !ok {
 			return err
 		}
 		// Version discipline: a foreign version is the absent-row

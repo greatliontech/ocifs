@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/greatliontech/gmdb/oslock"
+	"github.com/greatliontech/oslock"
 )
 
 // retired reads a retirement's error: nil and the bare deferral are

@@ -39,7 +39,7 @@ func platformMount(im *ImageMount, imgRef string, img *store.Image, _ *layer.Vie
 		"state=" + url.QueryEscape(stateDir),
 	}
 	for _, d := range im.extraDirs {
-		opts = append(opts, "extra=" + url.QueryEscape(d))
+		opts = append(opts, "extra="+url.QueryEscape(d))
 	}
 	cmd := exec.Command("mount", "-F", "-t", fskitShortName,
 		"-o", strings.Join(opts, ","), im.workDir, mountPoint)

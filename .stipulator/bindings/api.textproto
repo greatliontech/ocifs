@@ -768,7 +768,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/ocifs/internal/store.Store.ClaimUpper"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "33118de631a9ee66dfc6cfafa9a681f855d3cf91199e59f0fdef7be6d207a66b"
+  shape_hash: "f7d799bd48c3fffe111ac20b7ff2ee7fb87bbe491ebaec9dfb57b8eeb143141b"
 }
 
 bindings {

@@ -50,6 +50,7 @@ func TestExportFromCommittedImage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { ofs.Close() })
 	upDir := filepath.Join(scratch, "upper")
 	if err := os.MkdirAll(upDir, 0o755); err != nil {
 		t.Fatal(err)

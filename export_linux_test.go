@@ -103,6 +103,7 @@ func exportPrivilegedChild(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { ofs.Close() })
 	if _, err := ofs.Pull(t.Context(), refStr); err != nil {
 		t.Fatal(err)
 	}

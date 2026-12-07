@@ -328,6 +328,7 @@ func TestPropertyExportAtomicOnDamage(t *testing.T) {
 		push(t, reg, refStr, makeImage(t, newRawLayer(t, tarBytes(t, entries...))))
 
 		s, dir := newTestStore(t, PullIfNotPresent, reg)
+		defer s.Close()
 		img, err := s.Image(context.Background(), refStr, nil)
 		if err != nil {
 			rt.Fatal(err)

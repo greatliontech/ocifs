@@ -347,6 +347,7 @@ func TestAcceptancePackageManager(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { ofs.Close() })
 	upperDir := filepath.Join(scratch, "up")
 	if err := os.MkdirAll(upperDir, 0o755); err != nil {
 		t.Fatal(err)

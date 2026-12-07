@@ -2,13 +2,12 @@ package store
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"time"
 
 	v1 "github.com/google/go-containerregistry/pkg/v1"
-	"github.com/greatliontech/gmdb"
+	"github.com/greatliontech/pando"
 
 	"github.com/greatliontech/ocifs/internal/layer"
 )
@@ -212,37 +211,67 @@ func readTime(r *binReader) (time.Time, error) {
 // round-trips through (tar headers legitimately carry zero times).
 var zeroTimeSec = time.Time{}.Unix()
 
+func layerIdxGetTx(tx *pando.Tx, layerDigest v1.Hash) (layer.Layer, error) {
+	ks, err := tx.Tree(ksLayerIdx)
+	if err != nil {
+		return nil, err
+	}
+	v, ok, err := ks.Get(layerKey(layerDigest))
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, fmt.Errorf("layer index %s: %w", layerDigest, os.ErrNotExist)
+	}
+	// Decode inside the transaction: the value is borrowed.
+	l, err := decodeLayer(v)
+	if err != nil {
+		return nil, fmt.Errorf("layer index %s: %w", layerDigest, err)
+	}
+	return l, nil
+}
+
 // LayerIdxGet loads the index for layerDigest; a missing row is
 // os.ErrNotExist for the caller's heal path, exactly as a foreign
 // version.
 func (b *bookkeeping) LayerIdxGet(ctx context.Context, layerDigest v1.Hash) (layer.Layer, error) {
 	var l layer.Layer
-	err := b.db.View(ctx, func(rtx *gmdb.ReadTx) error {
-		ks, err := rtx.OpenKeyspaceReadOnly(ksLayerIdx)
-		if err != nil {
-			return err
-		}
-		v, err := ks.Get(layerKey(layerDigest))
-		if errors.Is(err, gmdb.ErrNotFound) {
-			return fmt.Errorf("layer index %s: %w", layerDigest, os.ErrNotExist)
-		}
-		if err != nil {
-			return err
-		}
-		// Decode inside the transaction: the value is borrowed.
-		l, err = decodeLayer(v)
-		if err != nil {
-			return fmt.Errorf("layer index %s: %w", layerDigest, err)
-		}
-		return nil
+	err := viewContext(ctx, b.db, func(rtx *pando.Tx) error {
+		var err error
+		l, err = layerIdxGetTx(rtx, layerDigest)
+		return err
 	})
 	return l, err
 }
 
+// LayerIdxGetBatch loads the indexes for all digests in one read
+// transaction so cached multi-layer assembly acquires a single
+// cross-process reader slot rather than one per layer.
+func (b *bookkeeping) LayerIdxGetBatch(ctx context.Context, digests []v1.Hash) ([]layer.Layer, error) {
+	if len(digests) == 0 {
+		return nil, nil
+	}
+	out := make([]layer.Layer, len(digests))
+	err := viewContext(ctx, b.db, func(rtx *pando.Tx) error {
+		for i, d := range digests {
+			l, err := layerIdxGetTx(rtx, d)
+			if err != nil {
+				return err
+			}
+			out[i] = l
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // LayerIdxPut publishes the index for layerDigest.
 func (b *bookkeeping) LayerIdxPut(ctx context.Context, layerDigest v1.Hash, l layer.Layer) error {
-	return b.db.Update(ctx, func(tx *gmdb.Tx) error {
-		ks, err := tx.OpenKeyspace(ksLayerIdx)
+	return b.db.UpdateContext(ctx, func(tx *pando.Tx) error {
+		ks, err := tx.Tree(ksLayerIdx)
 		if err != nil {
 			return err
 		}

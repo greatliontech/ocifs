@@ -12,8 +12,8 @@ import (
 	"time"
 
 	v1 "github.com/google/go-containerregistry/pkg/v1"
-	"github.com/greatliontech/gmdb"
-	"github.com/greatliontech/gmdb/oslock"
+	"github.com/greatliontech/oslock"
+	"github.com/greatliontech/pando"
 )
 
 // assertLocksTierEmpty fails on any locks-tier entry: claim files
@@ -229,8 +229,8 @@ func TestLockTierSweep(t *testing.T) {
 	// undecodable to this binary — existence, not decodability,
 	// keeps the file.
 	foreign := append([]byte{mountRecVersion + 1}, encodeMountRecord(MountRecord{})[1:]...)
-	if err := s.bk.db.Update(ctx, func(tx *gmdb.Tx) error {
-		ks, err := tx.OpenKeyspace(ksMounts)
+	if err := s.bk.db.UpdateContext(ctx, func(tx *pando.Tx) error {
+		ks, err := tx.Tree(ksMounts)
 		if err != nil {
 			return err
 		}

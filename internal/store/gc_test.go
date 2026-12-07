@@ -18,9 +18,9 @@ import (
 	"time"
 
 	"github.com/google/go-containerregistry/pkg/name"
-	"github.com/greatliontech/gmdb"
-	"github.com/greatliontech/gmdb/oslock"
 	"github.com/greatliontech/ocifs/internal/layer"
+	"github.com/greatliontech/oslock"
+	"github.com/greatliontech/pando"
 	"pgregory.net/rapid"
 
 	v1 "github.com/google/go-containerregistry/pkg/v1"
@@ -539,13 +539,13 @@ func TestForeignMountRowHaltsImageCollection(t *testing.T) {
 
 func writeRawMountRow(t testing.TB, storeDir, id string, raw []byte) error {
 	t.Helper()
-	db, err := gmdb.Open(context.Background(), filepath.Join(storeDir, "bookkeeping", "db"), gmdb.Options{})
+	db, err := pando.Open(filepath.Join(storeDir, "bookkeeping", "db"), bkOptions())
 	if err != nil {
 		return err
 	}
 	defer db.Close()
-	return db.Update(context.Background(), func(tx *gmdb.Tx) error {
-		ks, err := tx.OpenKeyspace(ksMounts)
+	return db.UpdateContext(context.Background(), func(tx *pando.Tx) error {
+		ks, err := tx.Tree(ksMounts)
 		if err != nil {
 			return err
 		}
@@ -741,10 +741,10 @@ func TestCondemnMarksUnderWriteGrant(t *testing.T) {
 		fired = true
 		// The deadline is LOAD-BEARING: a no-deadline write here
 		// self-deadlocks on the grant this goroutine's own stack
-		// holds (gmdb's documented reentrancy rule). Never remove.
+		// holds (pando's serialized committer). Never remove.
 		short, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 		defer cancel()
-		hookErr = s.bk.db.Update(short, func(tx *gmdb.Tx) error { return nil })
+		hookErr = s.bk.db.UpdateContext(short, func(tx *pando.Tx) error { return nil })
 	}
 	defer func() { markHook = nil }()
 
@@ -828,7 +828,7 @@ func TestUndecidedReadsNeverDestroy(t *testing.T) {
 	}
 
 	orig := dbView
-	dbView = func(ctx context.Context, db *gmdb.DB, fn func(*gmdb.ReadTx) error) error {
+	dbView = func(ctx context.Context, db *pando.DB, fn func(*pando.Tx) error) error {
 		return errors.New("injected read failure")
 	}
 	defer func() { dbView = orig }()
@@ -982,13 +982,13 @@ func TestDeadSweeperCondemnedRowBindsNobody(t *testing.T) {
 
 func writeGCRow(t testing.TB, storeDir, key string, val []byte) error {
 	t.Helper()
-	db, err := gmdb.Open(context.Background(), filepath.Join(storeDir, "bookkeeping", "db"), gmdb.Options{})
+	db, err := pando.Open(filepath.Join(storeDir, "bookkeeping", "db"), bkOptions())
 	if err != nil {
 		return err
 	}
 	defer db.Close()
-	return db.Update(context.Background(), func(tx *gmdb.Tx) error {
-		ks, err := tx.OpenKeyspace(ksGC)
+	return db.UpdateContext(context.Background(), func(tx *pando.Tx) error {
+		ks, err := tx.Tree(ksGC)
 		if err != nil {
 			return err
 		}
@@ -998,18 +998,18 @@ func writeGCRow(t testing.TB, storeDir, key string, val []byte) error {
 
 func gcRowExists(t testing.TB, storeDir, key string) bool {
 	t.Helper()
-	db, err := gmdb.Open(context.Background(), filepath.Join(storeDir, "bookkeeping", "db"), gmdb.Options{ReadOnly: true})
+	db, err := pando.Open(filepath.Join(storeDir, "bookkeeping", "db"), bkOptions())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
 	exists := false
-	_ = db.View(context.Background(), func(rtx *gmdb.ReadTx) error {
-		ks, err := rtx.OpenKeyspaceReadOnly(ksGC)
+	_ = db.View(func(rtx *pando.Tx) error {
+		ks, err := rtx.Tree(ksGC)
 		if err != nil {
 			return err
 		}
-		if _, err := ks.Get([]byte(key)); err == nil {
+		if _, ok, err := ks.Get([]byte(key)); err == nil && ok {
 			exists = true
 		}
 		return nil
@@ -1039,6 +1039,7 @@ func TestPropertyCollectNeverEatsRooted(t *testing.T) {
 		}
 		defer s.Close()
 		reader := newStoreAt(t, dir, PullNever, v1.Platform{}, cutTransport(t))
+		defer reader.Close()
 
 		rooted := map[int]bool{}
 		nOps := rapid.IntRange(3, 10).Draw(rt, "ops")
@@ -1510,5 +1511,305 @@ func TestCondemnedExportGoneBeforeRemoval(t *testing.T) {
 	}
 	if slices.Contains(res.CollectedPaths, final) || len(res.Deferred) != 0 {
 		t.Fatalf("an export gone before its removal was reported: %+v", res)
+	}
+}
+
+// TestCollectPostSweepGCRowAccounting pins post-condemnation row
+// accounting in Collect: succeeded layeridx and disk items clear both
+// their condemned and first-seen rows (and remove the layeridx row),
+// whereas a failed disk deletion reports in Deferred, clears its
+// condemned row, and preserves its first-seen row for the next pass.
+func TestCollectPostSweepGCRowAccounting(t *testing.T) {
+	reg := newTestRegistry()
+	l := newRawLayer(t, tarBytes(t, tfile("hello", "world-payload")))
+	ld, err := l.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	refStr := testHost + "/gc/accounting:v1"
+	push(t, reg, refStr, makeImage(t, l))
+
+	s, dir := newTestStore(t, PullIfNotPresent, reg)
+	ctx := context.Background()
+	img, err := s.Image(ctx, refStr, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	view, err := img.Unify()
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, ok := view.Lookup("hello")
+	if !ok {
+		t.Fatal("missing hello entry in unified view")
+	}
+	expPath, err := s.Export(ctx, img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RemoveRef(ctx, refStr); err != nil {
+		t.Fatal(err)
+	}
+
+	// Plant an orphan layeridx-only row (with no oci/ blob) so
+	// CollectedBlobs accounting on layerIdxItems is pinned independently
+	// of oci-tier blob deletion.
+	onlyIdxHash := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("ef", 32)}
+	if err := s.bk.LayerIdxPut(ctx, onlyIdxHash, layer.Layer{{Header: tar.Header{Name: "idx-only", Typeflag: tar.TypeReg}}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// First pass under a positive grace records seen\x00 rows without collecting.
+	if _, err := s.Collect(ctx, CollectOpts{Grace: time.Hour}); err != nil {
+		t.Fatal(err)
+	}
+	layerItemKey := (gcItem{tier: "layeridx", digest: ld}).key()
+	onlyIdxItemKey := (gcItem{tier: "layeridx", digest: onlyIdxHash}).key()
+	casItemKey := (gcItem{tier: "cas", digest: entry.Digest}).key()
+	exportItemKey := (gcItem{tier: "export", path: expPath, digest: img.Hash()}).key()
+	for _, k := range []string{layerItemKey, onlyIdxItemKey, casItemKey, exportItemKey} {
+		if !gcRowExists(t, dir, gcFirstSeenPrefix+k) {
+			t.Fatalf("missing first-seen row before sweep for %q", k)
+		}
+	}
+
+	origRemoveTree := removeTree
+	removeTree = func(string) error { return errors.New("injected export rm failure") }
+	defer func() { removeTree = origRemoveTree }()
+
+	res, err := s.Collect(ctx, CollectOpts{Grace: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(res.Deferred, exportItemKey) {
+		t.Fatalf("Deferred = %v, want %q", res.Deferred, exportItemKey)
+	}
+	for _, h := range []v1.Hash{ld, onlyIdxHash, entry.Digest} {
+		if !slices.Contains(res.CollectedBlobs, h) {
+			t.Fatalf("CollectedBlobs = %v, missing %s", res.CollectedBlobs, h)
+		}
+	}
+	for _, d := range []v1.Hash{ld, onlyIdxHash} {
+		if _, err := s.bk.LayerIdxGet(ctx, d); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("layeridx row %s survived Collect: %v", d, err)
+		}
+	}
+	for _, k := range []string{layerItemKey, onlyIdxItemKey, casItemKey} {
+		if gcRowExists(t, dir, gcCondemnedPrefix+k) {
+			t.Fatalf("condemned row survived succeeded Collect for %q", k)
+		}
+		if gcRowExists(t, dir, gcFirstSeenPrefix+k) {
+			t.Fatalf("first-seen row survived succeeded Collect for %q", k)
+		}
+	}
+	if gcRowExists(t, dir, gcCondemnedPrefix+exportItemKey) {
+		t.Fatalf("condemned row survived failed Collect for %q", exportItemKey)
+	}
+	if !gcRowExists(t, dir, gcFirstSeenPrefix+exportItemKey) {
+		t.Fatalf("first-seen row dropped on failed Collect for %q", exportItemKey)
+	}
+}
+
+// TestCondemnSeesSameBatchOpTemps pins REQ-store-gc-safe under pando
+// group commit: when an earlier closure in the same write batch records
+// a live ops row owning a temporary path, condemn's re-check reads tx
+// directly (not the pre-batch committed disk state) and keeps the path.
+func TestCondemnSeesSameBatchOpTemps(t *testing.T) {
+	dir := scratchDir(t)
+	s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+
+	ctx := context.Background()
+	sweepOp, err := s.BeginOp(ctx, opKindSweep, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.EndOp(ctx, sweepOp)
+
+	tmp := filepath.Join(dir, "exports", "sha256", ".export-same-batch")
+	if err := os.MkdirAll(tmp, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	opID := "export-same-batch"
+	opLock, err := oslock.TryAcquire(s.opLockPath(opID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer opLock.Retire()
+
+	// Hold the committer in batch 1 while queueing (a) the ops-row
+	// registration and (b) condemn in arrival order so pando's
+	// committer drains both into batch 2.
+	inBlocker := make(chan struct{})
+	releaseBlocker := make(chan struct{})
+	blockerDone := make(chan error, 1)
+	go func() {
+		blockerDone <- s.bk.db.Update(func(*pando.Tx) error {
+			close(inBlocker)
+			<-releaseBlocker
+			return nil
+		})
+	}()
+	<-inBlocker
+	// WriteBacklog counts both the applying blocker (1) and queued items,
+	// so wait for baseBacklog+1 before launching condemn and baseBacklog+2
+	// before releasing the blocker.
+	baseBacklog := s.bk.db.Stats().WriteBacklog
+	baseBatches := s.bk.db.Stats().Batches
+
+	opDone := make(chan error, 1)
+	go func() {
+		opDone <- s.bk.db.UpdateContext(ctx, func(tx *pando.Tx) error {
+			ks, err := tx.Tree(ksOps)
+			if err != nil {
+				return err
+			}
+			return ks.Put([]byte(opID), encodeOpRecord(OpRecord{
+				Kind:  opKindExport,
+				Owner: selfIdentity(),
+				Temps: []string{tmp},
+			}))
+		})
+	}()
+	for s.bk.db.Stats().WriteBacklog < baseBacklog+1 {
+		time.Sleep(time.Millisecond)
+	}
+
+	type condemnOut struct {
+		condemned []gcItem
+		deferred  []string
+		err       error
+	}
+	condDone := make(chan condemnOut, 1)
+	go func() {
+		c, d, cerr := s.condemn(ctx, sweepOp.ID, []gcItem{{tier: "path", path: tmp}})
+		condDone <- condemnOut{c, d, cerr}
+	}()
+	for s.bk.db.Stats().WriteBacklog < baseBacklog+2 {
+		time.Sleep(time.Millisecond)
+	}
+
+	close(releaseBlocker)
+	if err := <-blockerDone; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-opDone; err != nil {
+		t.Fatal(err)
+	}
+	out := <-condDone
+	if out.err != nil {
+		t.Fatal(out.err)
+	}
+	if got := s.bk.db.Stats().Batches - baseBatches; got != 1 {
+		t.Fatalf("Batches delta = %d, want 1 (grouped op+condemn batch; 2 means separate batches)", got)
+	}
+	if len(out.condemned) != 0 || len(out.deferred) != 0 {
+		t.Fatalf("condemn missed same-batch live op temporary: condemned=%v deferred=%v", out.condemned, out.deferred)
+	}
+}
+
+// TestDeferredForeignDeadMountStateSurvivesCollect pins
+// REQ-store-mount-registry on foreign-version mounts rows: when
+// ReclaimDeadMounts defers on a dead foreign-version row (leaving row
+// and lock file intact), unreachableItems must still recognize the row
+// as present rather than mistaking decode's os.ErrNotExist for rowless
+// scaffolding and deleting mounts/<id> unheld.
+func TestDeferredForeignDeadMountStateSurvivesCollect(t *testing.T) {
+	dir := scratchDir(t)
+	s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+
+	const id = "foreign-deferred-mount"
+	stateDir := filepath.Join(dir, "mounts", id)
+	if err := os.MkdirAll(filepath.Join(stateDir, "mnt"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Plant a foreign-version mounts row with an unheld lock file.
+	l, err := oslock.TryAcquire(s.mountLockPath(id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Close()
+	raw := encodeMountRecord(MountRecord{
+		Owner:      deadIdentity(),
+		Image:      v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("12", 32)},
+		Mountpoint: filepath.Join(stateDir, "mnt"),
+	})
+	raw[0] = mountRecVersion + 1
+	if err := s.bk.db.UpdateContext(context.Background(), func(tx *pando.Tx) error {
+		ks, err := tx.Tree(ksMounts)
+		if err != nil {
+			return err
+		}
+		return ks.Put([]byte(id), raw)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	origRemoveMountState := removeMountState
+	removeMountState = func(string) error { return errors.New("busy mountpoint") }
+	defer func() { removeMountState = origRemoveMountState }()
+
+	res, err := s.Collect(context.Background(), CollectOpts{Grace: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(res.CollectedPaths, stateDir) {
+		t.Fatalf("deferred foreign mount state collected unheld: %+v", res)
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, "mnt")); err != nil {
+		t.Fatalf("deferred foreign mount state removed unheld: %v", err)
+	}
+}
+
+// TestCondemnDropsMountPathWhenRowAppearsBetweenMarkAndCondemn pins
+// predicate symmetry between unreachableItems and condemn's
+// pathReclaimed: if a mount registers and crashes between enumeration
+// and condemnation (so locks/mount-<id> is unheld again while
+// ksMounts[id] now exists), condemn must skip mounts/<id> rather than
+// removing it unheld without detachStaleMount.
+func TestCondemnDropsMountPathWhenRowAppearsBetweenMarkAndCondemn(t *testing.T) {
+	dir := scratchDir(t)
+	s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+
+	const id = "registered-then-crashed"
+	stateDir := filepath.Join(dir, "mounts", id)
+	if err := os.MkdirAll(filepath.Join(stateDir, "mnt"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	condemnHook = func() {
+		// Between unreachableItems and condemn, a mount registers id
+		// and then crashes (releasing its claim lock while leaving
+		// its mounts row in place).
+		if err := s.bk.MountPut(context.Background(), id, MountRecord{
+			Owner:      deadIdentity(),
+			Image:      v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("34", 32)},
+			Mountpoint: filepath.Join(stateDir, "mnt"),
+		}); err != nil {
+			t.Errorf("plant mounts row in condemnHook: %v", err)
+		}
+	}
+	defer func() { condemnHook = nil }()
+
+	res, err := s.Collect(context.Background(), CollectOpts{Grace: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(res.CollectedPaths, stateDir) {
+		t.Fatalf("condemn swept mounts/%s unheld after row appeared: %+v", id, res)
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, "mnt")); err != nil {
+		t.Fatalf("mounts/%s/mnt removed unheld without ReclaimDeadMounts: %v", id, err)
 	}
 }

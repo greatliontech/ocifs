@@ -90,6 +90,7 @@ func TestMountLocalImage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { ofs.Close() })
 	im, err := Mount(ofs, refStr, WithTargetPath(mnt))
 	if err != nil {
 		t.Fatal(err)
@@ -138,6 +139,7 @@ func TestFailedMountLeavesNoMountDir(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { ofs.Close() })
 	if _, err := Mount(ofs, "registry.invalid/absent:v1"); err == nil {
 		t.Fatal("mount of an uncached image under PullNever succeeded")
 	}

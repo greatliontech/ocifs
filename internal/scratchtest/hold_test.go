@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/greatliontech/gmdb/oslock"
+	"github.com/greatliontech/oslock"
 )
 
 // childEnv tells a re-executed test binary to play the child: it

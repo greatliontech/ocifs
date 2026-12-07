@@ -1,7 +1,7 @@
 package main
 
 import (
-	"log"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -103,17 +103,19 @@ func rootCmdRunE(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+	defer ofs.Close()
 
 	// Register the signal handler before mounting: a TERM landing in
 	// the mount window parks in the buffered channel instead of
 	// killing the process with the mount half-served.
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigs)
 
 	// Mount the OCI image
 	im, err := mount.Mount(ofs, rootFlags.ImageRef, mount.WithTargetPath(rootFlags.MountPoint))
 	if err != nil {
-		log.Fatalf("Failed to mount OciFS: %v", err)
+		return fmt.Errorf("failed to mount OciFS: %w", err)
 	}
 
 	go func() {

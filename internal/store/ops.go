@@ -8,8 +8,8 @@ import (
 
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/uuid"
-	"github.com/greatliontech/gmdb"
-	"github.com/greatliontech/gmdb/oslock"
+	"github.com/greatliontech/oslock"
+	"github.com/greatliontech/pando"
 )
 
 // The ops keyspace (docs/specs/store.md REQ-store-bookkeeping)
@@ -212,7 +212,7 @@ func (s *Store) BeginOp(ctx context.Context, kind string, pins []v1.Hash, temps 
 	if err != nil {
 		return nil, fmt.Errorf("op %s claim: %w", id, err)
 	}
-	err = s.bk.db.Update(ctx, func(tx *gmdb.Tx) error {
+	err = s.bk.db.UpdateContext(ctx, func(tx *pando.Tx) error {
 		for _, p := range pins {
 			if cond, cerr := s.condemnedByLiveSweep(ctx, tx, p); cerr != nil {
 				return cerr
@@ -220,11 +220,11 @@ func (s *Store) BeginOp(ctx context.Context, kind string, pins []v1.Hash, temps 
 				return ErrCondemned
 			}
 		}
-		ks, err := tx.OpenKeyspace(ksOps)
+		ks, err := tx.Tree(ksOps)
 		if err != nil {
 			return err
 		}
-		return ks.Insert([]byte(id), encodeOpRecord(OpRecord{
+		return ks.Put([]byte(id), encodeOpRecord(OpRecord{
 			Kind:  kind,
 			Owner: selfIdentity(),
 			Pins:  pins,
@@ -248,15 +248,12 @@ func (s *Store) EndOp(ctx context.Context, claim *OpClaim) error {
 	if claim == nil {
 		return nil
 	}
-	err := s.bk.db.Update(ctx, func(tx *gmdb.Tx) error {
-		ks, err := tx.OpenKeyspace(ksOps)
+	err := s.bk.db.UpdateContext(ctx, func(tx *pando.Tx) error {
+		ks, err := tx.Tree(ksOps)
 		if err != nil {
 			return err
 		}
-		err = ks.Delete([]byte(claim.ID))
-		if errors.Is(err, gmdb.ErrNotFound) {
-			return nil
-		}
+		_, err = ks.Delete([]byte(claim.ID))
 		return err
 	})
 	if err != nil {

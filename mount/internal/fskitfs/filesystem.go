@@ -179,6 +179,7 @@ func loadVolume(cfg Config) (*Volume, fskit.VolumeIdentity, error) {
 	if err != nil {
 		return nil, fskit.VolumeIdentity{}, err
 	}
+	defer s.Close()
 	img, err := s.Image(context.Background(), cfg.Image, platform)
 	if err != nil {
 		return nil, fskit.VolumeIdentity{}, err

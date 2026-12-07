@@ -228,8 +228,8 @@ func TestReadersSurviveCollection(t *testing.T) {
 	}
 
 	// The reader is a second handle — cross-process semantics over
-	// gmdb coordination (same-process handles are gmdb's own
-	// documented cross-process proxy).
+	// pando coordination (distinct CrossProcess handles coordinate
+	// through bookkeeping/db.lock).
 	reader, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
 	if err != nil {
 		t.Fatal(err)

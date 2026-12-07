@@ -119,14 +119,17 @@ func TestPropertyVerifierRejectionLeavesNoTrace(t *testing.T) {
 			// root: the rejected request below then judges fully
 			// cached content (REQ-seam-position's cached clause).
 			pre := newStoreAt(t, dir, PullIfNotPresent, linux, reg)
+			defer pre.Close()
 			if _, err := pre.Image(context.Background(), reqRef, nil); err != nil {
 				rt.Fatalf("pre-populate: %v", err)
 			}
+			pre.Close()
 		}
 		// Snapshot after construction: NewStore itself lays down the
 		// oci-layout marker and empty index — initialization, not the
 		// request under test.
 		s := newStoreAt(t, dir, PullIfNotPresent, linux, reg)
+		defer s.Close()
 		s.verifier = rejectAll
 		if admitted {
 			s.verifier = func(context.Context, ResolvedIdentity) error { return nil }

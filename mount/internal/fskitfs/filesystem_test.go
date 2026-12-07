@@ -213,7 +213,11 @@ func TestEnumerateCookieWrapDoesNotPanic(t *testing.T) {
 func TestProbeRecognizesOnlyStoreLayouts(t *testing.T) {
 	scratch := scratchtest.Dir(t, "fskitfs")
 	storeDir := filepath.Join(scratch, "probe-store")
-	if _, err := store.NewStore(store.Config{Path: storeDir, Auth: anonKeychain{}, PullPolicy: store.PullNever, DefaultPlatform: v1.Platform{}, Verifier: nil, AutoGC: false, GCGrace: 0}); err != nil {
+	s, err := store.NewStore(store.Config{Path: storeDir, Auth: anonKeychain{}, PullPolicy: store.PullNever, DefaultPlatform: v1.Platform{}, Verifier: nil, AutoGC: false, GCGrace: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
 	res, err := FileSystem{}.Probe(fakeResource(storeDir))

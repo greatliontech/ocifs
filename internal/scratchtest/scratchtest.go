@@ -24,7 +24,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/greatliontech/gmdb/oslock"
+	"github.com/greatliontech/oslock"
 )
 
 var seq atomic.Uint64

@@ -95,6 +95,7 @@ func TestVerifiedCachedExportHealsTamperingAndRefusesCorruptCAS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { ofs1.Close() })
 	firstRoot, err := ofs1.Export(context.Background(), refStr)
 	if err != nil {
 		t.Fatal(err)
@@ -266,6 +267,7 @@ func TestConcurrentExportVerifiedAndReadOnlyTempCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { ofs.Close() })
 	pulled, err := ofs.Pull(context.Background(), refStr)
 	if err != nil {
 		t.Fatal(err)

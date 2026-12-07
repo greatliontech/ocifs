@@ -8,8 +8,8 @@ import (
 
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/uuid"
-	"github.com/greatliontech/gmdb"
-	"github.com/greatliontech/gmdb/oslock"
+	"github.com/greatliontech/oslock"
+	"github.com/greatliontech/pando"
 
 	"github.com/greatliontech/ocifs/internal/projection"
 )
@@ -170,8 +170,8 @@ func decodeMountRecord(data []byte) (MountRecord, error) {
 
 // MountPut writes the mount's record.
 func (b *bookkeeping) MountPut(ctx context.Context, id string, rec MountRecord) error {
-	return b.db.Update(ctx, func(tx *gmdb.Tx) error {
-		ks, err := tx.OpenKeyspace(ksMounts)
+	return b.db.UpdateContext(ctx, func(tx *pando.Tx) error {
+		ks, err := tx.Tree(ksMounts)
 		if err != nil {
 			return err
 		}
@@ -183,17 +183,17 @@ func (b *bookkeeping) MountPut(ctx context.Context, id string, rec MountRecord) 
 // os.ErrNotExist.
 func (b *bookkeeping) MountGet(ctx context.Context, id string) (MountRecord, error) {
 	var rec MountRecord
-	err := b.db.View(ctx, func(rtx *gmdb.ReadTx) error {
-		ks, err := rtx.OpenKeyspaceReadOnly(ksMounts)
+	err := viewContext(ctx, b.db, func(rtx *pando.Tx) error {
+		ks, err := rtx.Tree(ksMounts)
 		if err != nil {
 			return err
 		}
-		v, err := ks.Get([]byte(id))
-		if errors.Is(err, gmdb.ErrNotFound) {
+		v, ok, err := ks.Get([]byte(id))
+		if err != nil {
+			return err
+		}
+		if !ok {
 			return fmt.Errorf("mount record %q: %w", id, os.ErrNotExist)
-		}
-		if err != nil {
-			return err
 		}
 		rec, err = decodeMountRecord(v)
 		if err != nil {
@@ -204,6 +204,26 @@ func (b *bookkeeping) MountGet(ctx context.Context, id string) (MountRecord, err
 	return rec, err
 }
 
+// MountRowPresent reports whether a row for id exists in ksMounts
+// regardless of record version, so foreign-version rows whose decode
+// returns os.ErrNotExist are never mistaken for absent rows.
+func (b *bookkeeping) MountRowPresent(ctx context.Context, id string) (bool, error) {
+	present := false
+	err := viewContext(ctx, b.db, func(rtx *pando.Tx) error {
+		ks, err := rtx.Tree(ksMounts)
+		if err != nil {
+			return err
+		}
+		_, ok, err := ks.Get([]byte(id))
+		if err != nil {
+			return err
+		}
+		present = ok
+		return nil
+	})
+	return present, err
+}
+
 // MountUpdateReport replaces the report inside the mount's record
 // and marks it published — read-modify-write in one write
 // transaction, so the flag is atomic with the report it marks
@@ -211,17 +231,17 @@ func (b *bookkeeping) MountGet(ctx context.Context, id string) (MountRecord, err
 // residuals never races another field; republication is an
 // idempotent set.
 func (b *bookkeeping) MountUpdateReport(ctx context.Context, id string, rep projection.Report) error {
-	return b.db.Update(ctx, func(tx *gmdb.Tx) error {
-		ks, err := tx.OpenKeyspace(ksMounts)
+	return b.db.UpdateContext(ctx, func(tx *pando.Tx) error {
+		ks, err := tx.Tree(ksMounts)
 		if err != nil {
 			return err
 		}
-		v, err := ks.Get([]byte(id))
-		if errors.Is(err, gmdb.ErrNotFound) {
+		v, ok, err := ks.Get([]byte(id))
+		if err != nil {
+			return err
+		}
+		if !ok {
 			return fmt.Errorf("mount record %q: %w", id, os.ErrNotExist)
-		}
-		if err != nil {
-			return err
 		}
 		rec, err := decodeMountRecord(v)
 		if err != nil {
@@ -251,15 +271,12 @@ func newMountRecord(image v1.Hash, upperName, mountpoint string) MountRecord {
 // DeleteMountRecord removes the mount's record — a failed mount
 // attempt leaves no row (REQ-store-mount-registry).
 func (s *Store) DeleteMountRecord(ctx context.Context, id string) error {
-	return s.bk.db.Update(ctx, func(tx *gmdb.Tx) error {
-		ks, err := tx.OpenKeyspace(ksMounts)
+	return s.bk.db.UpdateContext(ctx, func(tx *pando.Tx) error {
+		ks, err := tx.Tree(ksMounts)
 		if err != nil {
 			return err
 		}
-		err = ks.Delete([]byte(id))
-		if errors.Is(err, gmdb.ErrNotFound) {
-			return nil
-		}
+		_, err = ks.Delete([]byte(id))
 		return err
 	})
 }
@@ -395,8 +412,8 @@ func (s *Store) RegisterMountRecordArbitrated(ctx context.Context, id string, im
 // concurrent remount.
 func (s *Store) RegisterMountRecordClaimed(ctx context.Context, id string, image v1.Hash, upperName, mountpoint, cleanupStateDir string, mountLock, upper *oslock.Lock) (*MountClaim, error) {
 	claim := &MountClaim{mount: mountLock, upper: upper}
-	err := s.bk.db.Update(ctx, func(tx *gmdb.Tx) error {
-		ks, err := tx.OpenKeyspace(ksMounts)
+	err := s.bk.db.UpdateContext(ctx, func(tx *pando.Tx) error {
+		ks, err := tx.Tree(ksMounts)
 		if err != nil {
 			return err
 		}

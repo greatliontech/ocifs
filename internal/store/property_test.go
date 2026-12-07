@@ -37,6 +37,7 @@ func TestPropertyTamperRejected(t *testing.T) {
 		push(t, transport, refStr, img)
 
 		s, dir := newTestStore(t, PullIfNotPresent, transport)
+		defer s.Close()
 		if _, err := s.Image(context.Background(), refStr, nil); err == nil {
 			rt.Fatalf("ingest succeeded with byte %d flipped", pos)
 		}
@@ -106,6 +107,7 @@ func TestPropertyRefImpliesOfflineComplete(t *testing.T) {
 		dir := scratchDir(t)
 		budget := rapid.IntRange(0, 14).Draw(rt, "budget")
 		s := newStoreAt(t, dir, PullIfNotPresent, linuxAMD64, &failAfterTransport{inner: reg, remaining: budget})
+		defer s.Close()
 		_, pullErr := s.Image(context.Background(), refStr, nil)
 
 		// Whatever the interruption point, no oci/index.json
@@ -132,6 +134,7 @@ func TestPropertyRefImpliesOfflineComplete(t *testing.T) {
 			return
 		}
 		offline := newStoreAt(t, dir, PullNever, linuxAMD64, offlineTransport())
+		defer offline.Close()
 		if _, err := offline.Image(context.Background(), refStr, nil); err != nil {
 			rt.Fatalf("ref recorded (pull err: %v, budget %d) but offline materialization failed: %v", pullErr, budget, err)
 		}

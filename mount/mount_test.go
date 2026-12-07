@@ -108,6 +108,7 @@ func fixtureEnv(t *testing.T, scratchName string) (*ocifs.OCIFS, string, string)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { ofs.Close() })
 	return ofs, refStr, work
 }
 
@@ -314,6 +315,7 @@ func TestMountInodesAreKernelIDs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { ofs2.Close() })
 	im2, err := Mount(ofs2, refStr, WithID("re"))
 	if err != nil {
 		t.Fatal(err)

@@ -13,7 +13,7 @@ import (
 
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/uuid"
-	"github.com/greatliontech/gmdb"
+	"github.com/greatliontech/pando"
 
 	"github.com/greatliontech/ocifs/internal/atomicfile"
 )
@@ -150,22 +150,83 @@ func (s *Store) Collect(ctx context.Context, opts CollectOpts) (*GCResult, error
 	}
 
 	// Condemn inside one write transaction, re-verifying roots
-	// (REQ-store-gc-safe); then delete files; then clear rows.
+	// (REQ-store-gc-safe); then delete files; then clear rows in one
+	// batched write transaction and compact freed tail units.
 	condemned, deferredPaths, err := s.condemn(ctx, sweepOp.ID, due)
 	if err != nil {
 		return nil, err
 	}
 	res.Deferred = append(res.Deferred, deferredPaths...)
+	var (
+		succeededKeys []string
+		failedKeys    []string
+		layerIdxItems []gcItem
+	)
 	for _, item := range condemned {
-		if err := s.deleteItem(ctx, item, res); err != nil {
+		if item.tier == "layeridx" {
+			layerIdxItems = append(layerIdxItems, item)
+			continue
+		}
+		if err := s.deleteDiskItem(item, res); err != nil {
 			// Deferral, visibly: clear the condemned row, keep the
 			// first-seen row — retried next pass.
 			res.Deferred = append(res.Deferred, item.key())
-			_ = s.clearCondemned(ctx, item.key())
+			failedKeys = append(failedKeys, item.key())
 			continue
 		}
-		_ = s.clearCondemned(ctx, item.key())
-		_ = s.clearFirstSeen(ctx, item.key())
+		succeededKeys = append(succeededKeys, item.key())
+	}
+	if len(succeededKeys)+len(failedKeys)+len(layerIdxItems) > 0 {
+		cleanCtx := context.WithoutCancel(ctx)
+		if uerr := s.bk.db.UpdateContext(cleanCtx, func(tx *pando.Tx) error {
+			gcks, err := tx.Tree(ksGC)
+			if err != nil {
+				return err
+			}
+			if len(layerIdxItems) > 0 {
+				lks, err := tx.Tree(ksLayerIdx)
+				if err != nil {
+					return err
+				}
+				for _, it := range layerIdxItems {
+					if _, err := lks.Delete(layerKey(it.digest)); err != nil {
+						return err
+					}
+					k := it.key()
+					if _, err := gcks.Delete([]byte(gcCondemnedPrefix + k)); err != nil {
+						return err
+					}
+					if _, err := gcks.Delete([]byte(gcFirstSeenPrefix + k)); err != nil {
+						return err
+					}
+				}
+			}
+			for _, k := range succeededKeys {
+				if _, err := gcks.Delete([]byte(gcCondemnedPrefix + k)); err != nil {
+					return err
+				}
+				if _, err := gcks.Delete([]byte(gcFirstSeenPrefix + k)); err != nil {
+					return err
+				}
+			}
+			for _, k := range failedKeys {
+				if _, err := gcks.Delete([]byte(gcCondemnedPrefix + k)); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); uerr != nil {
+			for _, it := range layerIdxItems {
+				res.Deferred = append(res.Deferred, it.key())
+			}
+		} else {
+			for _, it := range layerIdxItems {
+				res.CollectedBlobs = append(res.CollectedBlobs, it.digest)
+			}
+			if len(succeededKeys)+len(layerIdxItems) > 0 {
+				_, _ = s.bk.db.CompactStep(64)
+			}
+		}
 	}
 	return res, nil
 }
@@ -205,69 +266,74 @@ type markedOp struct {
 	foreign bool
 }
 
-func (s *Store) rootSet(ctx context.Context) ([]v1.Hash, []string, error) {
-	if markHook != nil {
-		markHook()
+func snapshotRootRows(rtx *pando.Tx) (roots []v1.Hash, mountRows []markedMount, opRows []markedOp, err error) {
+	refs, err := rtx.Tree(ksRefs)
+	if err != nil {
+		return nil, nil, nil, err
 	}
-	var roots []v1.Hash
-	var foreignRows []string
-	var mountRows []markedMount
-	var opRows []markedOp
-	err := s.bk.db.View(ctx, func(rtx *gmdb.ReadTx) error {
-		refs, err := rtx.OpenKeyspaceReadOnly(ksRefs)
-		if err != nil {
-			return err
-		}
-		for _, v := range refs.All() {
-			h, err := v1.NewHash(string(v))
-			if err == nil {
-				roots = append(roots, h)
-			}
-		}
-		local, err := rtx.OpenKeyspaceReadOnly(ksLocalImages)
-		if err != nil {
-			return err
-		}
-		for k := range local.All() {
-			if h, ok := digestFromKey(k); ok {
-				roots = append(roots, h)
-			}
-		}
-		mounts, err := rtx.OpenKeyspaceReadOnly(ksMounts)
-		if err != nil {
-			return err
-		}
-		for k, v := range mounts.All() {
-			rec, foreign := decodeMountRow(v)
-			mountRows = append(mountRows, markedMount{
-				id: string(k), image: rec.Image, foreign: foreign,
-			})
-		}
-		uppers, err := rtx.OpenKeyspaceReadOnly(ksUppers)
-		if err != nil {
-			return err
-		}
-		for _, v := range uppers.All() {
-			h, err := v1.NewHash(string(v))
-			if err == nil {
-				roots = append(roots, h)
-			}
-		}
-		ops, err := rtx.OpenKeyspaceReadOnly(ksOps)
-		if err != nil {
-			return err
-		}
-		for k, v := range ops.All() {
-			rec, foreign := decodeOpRow(v)
-			opRows = append(opRows, markedOp{
-				id: string(k), pins: rec.Pins, foreign: foreign,
-			})
+	if err := walkTree(refs, func(_, v []byte) error {
+		if h, herr := v1.NewHash(string(v)); herr == nil {
+			roots = append(roots, h)
 		}
 		return nil
-	})
-	if err != nil {
-		return nil, nil, err
+	}); err != nil {
+		return nil, nil, nil, err
 	}
+	local, err := rtx.Tree(ksLocalImages)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if err := walkTree(local, func(k, _ []byte) error {
+		if h, ok := digestFromKey(k); ok {
+			roots = append(roots, h)
+		}
+		return nil
+	}); err != nil {
+		return nil, nil, nil, err
+	}
+	mounts, err := rtx.Tree(ksMounts)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if err := walkTree(mounts, func(k, v []byte) error {
+		rec, foreign := decodeMountRow(v)
+		mountRows = append(mountRows, markedMount{
+			id: string(k), image: rec.Image, foreign: foreign,
+		})
+		return nil
+	}); err != nil {
+		return nil, nil, nil, err
+	}
+	uppers, err := rtx.Tree(ksUppers)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if err := walkTree(uppers, func(_, v []byte) error {
+		if h, herr := v1.NewHash(string(v)); herr == nil {
+			roots = append(roots, h)
+		}
+		return nil
+	}); err != nil {
+		return nil, nil, nil, err
+	}
+	ops, err := rtx.Tree(ksOps)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if err := walkTree(ops, func(k, v []byte) error {
+		rec, foreign := decodeOpRow(v)
+		opRows = append(opRows, markedOp{
+			id: string(k), pins: rec.Pins, foreign: foreign,
+		})
+		return nil
+	}); err != nil {
+		return nil, nil, nil, err
+	}
+	return roots, mountRows, opRows, nil
+}
+
+func (s *Store) finishRootSet(roots []v1.Hash, mountRows []markedMount, opRows []markedOp) ([]v1.Hash, []string) {
+	var foreignRows []string
 	// Liveness by held lock, judgeable for every row —
 	// foreign-version rows included (the lock has no format). A
 	// dead row is no root (the judge releases without unlink,
@@ -300,6 +366,39 @@ func (s *Store) rootSet(ctx context.Context) ([]v1.Hash, []string, error) {
 		}
 		roots = append(roots, o.pins...)
 	}
+	return roots, foreignRows
+}
+
+func (s *Store) rootSet(ctx context.Context) ([]v1.Hash, []string, error) {
+	if markHook != nil {
+		markHook()
+	}
+	var (
+		roots     []v1.Hash
+		mountRows []markedMount
+		opRows    []markedOp
+	)
+	err := viewContext(ctx, s.bk.db, func(rtx *pando.Tx) error {
+		var err error
+		roots, mountRows, opRows, err = snapshotRootRows(rtx)
+		return err
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	roots, foreignRows := s.finishRootSet(roots, mountRows, opRows)
+	return roots, foreignRows, nil
+}
+
+func (s *Store) rootSetTx(tx *pando.Tx) ([]v1.Hash, []string, error) {
+	if markHook != nil {
+		markHook()
+	}
+	roots, mountRows, opRows, err := snapshotRootRows(tx)
+	if err != nil {
+		return nil, nil, err
+	}
+	roots, foreignRows := s.finishRootSet(roots, mountRows, opRows)
 	return roots, foreignRows, nil
 }
 
@@ -317,6 +416,21 @@ func digestFromKey(k []byte) (v1.Hash, bool) {
 // what cannot be enumerated cannot mark, and self-heal territory
 // stays collectable only when unrooted.
 func (s *Store) reachableFrom(ctx context.Context, roots []v1.Hash) (map[string]bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var out map[string]bool
+	err := s.bk.db.View(func(rtx *pando.Tx) error {
+		out = s.reachableFromTx(rtx, roots)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (s *Store) reachableFromTx(tx *pando.Tx, roots []v1.Hash) map[string]bool {
 	reachable := map[string]bool{}
 	var walk func(h v1.Hash)
 	walk = func(h v1.Hash) {
@@ -362,7 +476,7 @@ func (s *Store) reachableFrom(ctx context.Context, roots []v1.Hash) (map[string]
 			lkey := ld.Digest.Algorithm + "\x00" + ld.Digest.Hex
 			reachable["oci\x00"+lkey] = true
 			reachable["layeridx\x00"+lkey] = true
-			l, err := s.bk.LayerIdxGet(ctx, ld.Digest)
+			l, err := layerIdxGetTx(tx, ld.Digest)
 			if err != nil {
 				continue
 			}
@@ -378,7 +492,7 @@ func (s *Store) reachableFrom(ctx context.Context, roots []v1.Hash) (map[string]
 	for _, r := range roots {
 		walk(r)
 	}
-	return reachable, nil
+	return reachable
 }
 
 // unreachableItems enumerates disk and row state the reachable set
@@ -429,19 +543,19 @@ func (s *Store) unreachableItems(ctx context.Context, reachable map[string]bool)
 		}
 	}
 	// layeridx rows.
-	err := s.bk.db.View(ctx, func(rtx *gmdb.ReadTx) error {
-		ks, err := rtx.OpenKeyspaceReadOnly(ksLayerIdx)
+	err := viewContext(ctx, s.bk.db, func(rtx *pando.Tx) error {
+		ks, err := rtx.Tree(ksLayerIdx)
 		if err != nil {
 			return err
 		}
-		for k := range ks.All() {
+		return walkTree(ks, func(k, _ []byte) error {
 			if h, ok := digestFromKey(k); ok {
 				if !reachable["layeridx\x00"+h.Algorithm+"\x00"+h.Hex] {
 					items = append(items, gcItem{tier: "layeridx", digest: h})
 				}
 			}
-		}
-		return nil
+			return nil
+		})
 	})
 	if err != nil {
 		return nil, err
@@ -484,7 +598,11 @@ func (s *Store) unreachableItems(ctx context.Context, reachable map[string]bool)
 			if s.mountClaimHeld(e.Name()) {
 				continue
 			}
-			if _, err := s.bk.MountGet(ctx, e.Name()); errors.Is(err, os.ErrNotExist) {
+			present, err := s.bk.MountRowPresent(ctx, e.Name())
+			if err != nil {
+				return nil, err
+			}
+			if !present {
 				items = append(items, gcItem{tier: "path", path: filepath.Join(s.path, "mounts", e.Name())})
 			}
 		}
@@ -521,19 +639,19 @@ func (s *Store) tempOwnedByLiveOp(ctx context.Context, p string) bool {
 		temps []string
 	}
 	var rows []opTemps
-	verr := dbView(ctx, s.bk.db, func(rtx *gmdb.ReadTx) error {
-		ks, err := rtx.OpenKeyspaceReadOnly(ksOps)
+	verr := dbView(ctx, s.bk.db, func(rtx *pando.Tx) error {
+		ks, err := rtx.Tree(ksOps)
 		if err != nil {
 			return err
 		}
-		for k, v := range ks.All() {
+		return walkTree(ks, func(k, v []byte) error {
 			rec, foreign := decodeOpRow(v)
 			if foreign {
-				continue // foreign temps unreadable: not matchable
+				return nil // foreign temps unreadable: not matchable
 			}
 			rows = append(rows, opTemps{id: string(k), temps: rec.Temps})
-		}
-		return nil
+			return nil
+		})
 	})
 	if verr != nil {
 		// An undecided read is never a destruction verdict
@@ -553,13 +671,13 @@ func (s *Store) tempOwnedByLiveOp(ctx context.Context, p string) bool {
 
 // pathReclaimed reports whether a path candidate has been re-owned
 // since enumeration: a mounts state directory whose id's claim is
-// now held, or a temporary an op row records (ownedTemps, one
-// snapshot per condemnation — never one read transaction per
-// candidate under the write grant; the caller defers everything
-// when the snapshot is undecided). Condemnation re-checks path
-// items with this exactly as it re-marks digests
-// (REQ-store-gc-safe).
-func (s *Store) pathReclaimed(p string, ownedTemps map[string]string) bool {
+// now held or whose ksMounts row now exists (leaving any dead row's
+// directory to ReclaimDeadMounts under its held claim lock and
+// detachStaleMount), or a temporary an op row records (ownedTemps,
+// one snapshot per condemnation — the caller defers everything when
+// the snapshot is undecided). Condemnation re-checks path items with
+// this exactly as it re-marks digests (REQ-store-gc-safe).
+func (s *Store) pathReclaimed(p string, mounts *pando.Tree, ownedTemps map[string]string) (bool, error) {
 	mountsRoot := filepath.Join(s.path, "mounts") + string(filepath.Separator)
 	if rest, ok := strings.CutPrefix(p, mountsRoot); ok {
 		id := rest
@@ -567,42 +685,48 @@ func (s *Store) pathReclaimed(p string, ownedTemps map[string]string) bool {
 			id = rest[:i]
 		}
 		if s.mountClaimHeld(id) {
-			return true
+			return true, nil
+		}
+		_, present, err := mounts.Get([]byte(id))
+		if err != nil {
+			return false, err
+		}
+		if present {
+			return true, nil
 		}
 	}
 	if op, ok := ownedTemps[p]; ok && s.opClaimHeld(op) {
-		return true
+		return true, nil
 	}
-	return false
+	return false, nil
 }
 
-// opsTempsSnapshot maps every recorded temporary to its op id —
-// one read pass, judged lazily per hit. A nil return means the
-// read was undecided.
-func (s *Store) opsTempsSnapshot(ctx context.Context) map[string]string {
+// opsTempsTx maps every recorded temporary in tx's ksOps tree to its
+// op id — reading tx directly so earlier closures in the same pando
+// group-commit batch are visible, no cross-process reader slot is
+// consumed under the write grant, and post-admission ctx cancellation
+// cannot split digest and path condemnation. Routed through dbView
+// (with nil db) only so the undecided-read test seam can inject a
+// failure; a nil return means the read was undecided.
+func (s *Store) opsTempsTx(ctx context.Context, tx *pando.Tx) map[string]string {
 	owned := map[string]string{}
-	err := dbView(ctx, s.bk.db, func(rtx *gmdb.ReadTx) error {
-		ks, err := rtx.OpenKeyspaceReadOnly(ksOps)
+	err := dbView(ctx, nil, func(*pando.Tx) error {
+		ks, err := tx.Tree(ksOps)
 		if err != nil {
 			return err
 		}
-		for k, v := range ks.All() {
+		return walkTree(ks, func(k, v []byte) error {
 			rec, foreign := decodeOpRow(v)
 			if foreign {
-				continue // foreign temps unreadable: not matchable
+				return nil // foreign temps unreadable: not matchable
 			}
 			for _, t := range rec.Temps {
 				owned[t] = string(k)
 			}
-		}
-		return nil
+			return nil
+		})
 	})
 	if err != nil {
-		// Reachable only on a transient: rootSet reads this same
-		// keyspace moments earlier in the same condemnation and
-		// propagates ITS failure as a hard error of the pass — that
-		// ordering is what bounds the deferral below; a reordering
-		// that drops the rootSet read would silently unbound it.
 		return nil
 	}
 	return owned
@@ -617,8 +741,8 @@ func (s *Store) applyGrace(ctx context.Context, candidates []gcItem, grace time.
 	}
 	now := time.Now().Unix()
 	var due []gcItem
-	err := s.bk.db.Update(ctx, func(tx *gmdb.Tx) error {
-		ks, err := tx.OpenKeyspace(ksGC)
+	err := s.bk.db.UpdateContext(ctx, func(tx *pando.Tx) error {
+		ks, err := tx.Tree(ksGC)
 		if err != nil {
 			return err
 		}
@@ -631,17 +755,17 @@ func (s *Store) applyGrace(ctx context.Context, candidates []gcItem, grace time.
 				continue
 			}
 			key := []byte(gcFirstSeenPrefix + c.key())
-			v, err := ks.Get(key)
-			if errors.Is(err, gmdb.ErrNotFound) {
+			v, ok, err := ks.Get(key)
+			if err != nil {
+				return err
+			}
+			if !ok {
 				w := &binWriter{}
 				w.i64(now)
 				if err := ks.Put(key, w.buf); err != nil {
 					return err
 				}
 				continue
-			}
-			if err != nil {
-				return err
 			}
 			r := &binReader{buf: v}
 			seen, derr := r.i64()
@@ -664,8 +788,8 @@ func (s *Store) applyGrace(ctx context.Context, candidates []gcItem, grace time.
 	return due, err
 }
 
-// markHook fires at the top of every mark (rootSet) — the seam
-// that lets a test assert condemn's re-mark runs UNDER the write
+// markHook fires at the top of every mark (rootSet / rootSetTx) — the
+// seam that lets a test assert condemn's re-mark runs UNDER the write
 // grant: hoisting the mark out of the transaction moves this hook
 // with it, and the test's probe write then succeeds where it must
 // fail. Never set outside tests.
@@ -680,7 +804,7 @@ var condemnHook func()
 // condemn re-marks and writes the condemned set INSIDE one write
 // transaction (REQ-store-gc-safe): the re-mark runs while this
 // transaction holds the database's write grant, so every root
-// publish is serialized either before it — a fresh read snapshot
+// publish is serialized either before it — the write transaction
 // under the grant sees all committed roots, and nothing new can
 // commit while it is held — or after the condemned rows exist,
 // where the publisher's consult refuses. No fence reasoning about
@@ -690,20 +814,21 @@ var condemnHook func()
 func (s *Store) condemn(ctx context.Context, sweepOp string, due []gcItem) ([]gcItem, []string, error) {
 	var out []gcItem
 	var deferredPaths []string
-	err := s.bk.db.Update(ctx, func(tx *gmdb.Tx) error {
-		roots, foreignRows, err := s.rootSet(ctx)
+	err := s.bk.db.UpdateContext(ctx, func(tx *pando.Tx) error {
+		roots, foreignRows, err := s.rootSetTx(tx)
 		if err != nil {
 			return err
 		}
 		if len(foreignRows) > 0 {
 			return nil // unjudgeable: condemn nothing
 		}
-		reachable, err := s.reachableFrom(ctx, roots)
+		reachable := s.reachableFromTx(tx, roots)
+		ownedTemps := s.opsTempsTx(ctx, tx)
+		mounts, err := tx.Tree(ksMounts)
 		if err != nil {
 			return err
 		}
-		ownedTemps := s.opsTempsSnapshot(ctx)
-		ks, err := tx.OpenKeyspace(ksGC)
+		ks, err := tx.Tree(ksGC)
 		if err != nil {
 			return err
 		}
@@ -725,7 +850,11 @@ func (s *Store) condemn(ctx context.Context, sweepOp string, due []gcItem) ([]gc
 					deferredPaths = append(deferredPaths, c.key())
 					continue
 				}
-				if s.pathReclaimed(c.path, ownedTemps) {
+				reclaimed, rerr := s.pathReclaimed(c.path, mounts, ownedTemps)
+				if rerr != nil {
+					return rerr
+				}
+				if reclaimed {
 					continue
 				}
 			}
@@ -742,27 +871,31 @@ func (s *Store) condemn(ctx context.Context, sweepOp string, due []gcItem) ([]gc
 // condemnedByLiveSweep reports whether the digest is condemned by a
 // LIVE sweeper — the consult every unleased root-publishing write
 // runs (REQ-store-gc-safe).
-func (s *Store) condemnedByLiveSweep(_ context.Context, tx *gmdb.Tx, h v1.Hash) (bool, error) {
-	gcks, err := tx.OpenKeyspace(ksGC)
+func (s *Store) condemnedByLiveSweep(_ context.Context, tx *pando.Tx, h v1.Hash) (bool, error) {
+	gcks, err := tx.Tree(ksGC)
 	if err != nil {
 		return false, err
 	}
-	ops, err := tx.OpenKeyspace(ksOps)
+	ops, err := tx.Tree(ksOps)
 	if err != nil {
 		return false, err
 	}
 	// A condemned export is keyed by path, never consulted here: the
 	// manifest's own condemnation is what an acquisition must see.
 	for _, tier := range []string{"oci", "cas", "layeridx"} {
-		v, err := gcks.Get([]byte(gcCondemnedPrefix + tier + "\x00" + h.Algorithm + "\x00" + h.Hex))
-		if errors.Is(err, gmdb.ErrNotFound) {
-			continue
-		}
+		v, ok, err := gcks.Get([]byte(gcCondemnedPrefix + tier + "\x00" + h.Algorithm + "\x00" + h.Hex))
 		if err != nil {
 			return false, err
 		}
+		if !ok {
+			continue
+		}
 		sweeper := string(v)
-		if _, err := ops.Get(v); errors.Is(err, gmdb.ErrNotFound) {
+		_, opOK, err := ops.Get([]byte(sweeper))
+		if err != nil {
+			return false, err
+		}
+		if !opOK {
 			// Row gone: a finished sweeper binds nobody, and its
 			// stale condemned rows are provably clearable without
 			// any lock — the same clearing rule as the dead arm.
@@ -770,8 +903,6 @@ func (s *Store) condemnedByLiveSweep(_ context.Context, tx *gmdb.Tx, h v1.Hash) 
 				return false, err
 			}
 			continue
-		} else if err != nil {
-			return false, err
 		}
 		// The sweeper's liveness is its claim lock — one probe,
 		// held through the clearing: a dead sweeper binds nobody,
@@ -809,11 +940,13 @@ const (
 // nobody without any lock probe; otherwise the claim lock decides,
 // non-blocking (this runs inside write transactions). The consult
 // probes-and-HOLDS instead, so it does not share this.
-func (s *Store) sweeperLiveness(ops *gmdb.Keyspace, sweeper string) (sweeperVerdict, error) {
-	if _, err := ops.Get([]byte(sweeper)); errors.Is(err, gmdb.ErrNotFound) {
-		return sweeperGone, nil
-	} else if err != nil {
+func (s *Store) sweeperLiveness(ops *pando.Tree, sweeper string) (sweeperVerdict, error) {
+	_, ok, err := ops.Get([]byte(sweeper))
+	if err != nil {
 		return sweeperLive, err
+	}
+	if !ok {
+		return sweeperGone, nil
 	}
 	verdict, l := judgeClaim(s.opLockPath(sweeper))
 	if verdict == claimDead {
@@ -825,22 +958,34 @@ func (s *Store) sweeperLiveness(ops *gmdb.Keyspace, sweeper string) (sweeperVerd
 
 // clearCondemnedOf deletes every condemned row a sweeper wrote —
 // the debris a dead sweeper leaves (its final holder disposes it).
-func clearCondemnedOf(gcks *gmdb.Keyspace, sweeper string) error {
+func clearCondemnedOf(gcks *pando.Tree, sweeper string) error {
 	var drop [][]byte
-	for k, v := range gcks.All() {
-		if strings.HasPrefix(string(k), gcCondemnedPrefix) && string(v) == sweeper {
+	c := gcks.Cursor()
+	for ok := c.SeekGE([]byte(gcCondemnedPrefix)); ok; ok = c.Next() {
+		k := c.Key()
+		if !bytes.HasPrefix(k, []byte(gcCondemnedPrefix)) {
+			break
+		}
+		v, err := c.Value()
+		if err != nil {
+			return err
+		}
+		if string(v) == sweeper {
 			drop = append(drop, append([]byte(nil), k...))
 		}
 	}
+	if err := c.Err(); err != nil {
+		return err
+	}
 	for _, k := range drop {
-		if err := gcks.Delete(k); err != nil {
+		if _, err := gcks.Delete(k); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (s *Store) deleteItem(ctx context.Context, it gcItem, res *GCResult) error {
+func (s *Store) deleteDiskItem(it gcItem, res *GCResult) error {
 	switch it.tier {
 	case "oci":
 		if err := os.Remove(s.ociBlobPath(it.digest)); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -852,21 +997,6 @@ func (s *Store) deleteItem(ctx context.Context, it gcItem, res *GCResult) error 
 		res.CollectedBlobs = append(res.CollectedBlobs, it.digest)
 	case "cas":
 		if err := os.Remove(s.cas.Path(it.digest)); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		res.CollectedBlobs = append(res.CollectedBlobs, it.digest)
-	case "layeridx":
-		if err := s.bk.db.Update(ctx, func(tx *gmdb.Tx) error {
-			ks, err := tx.OpenKeyspace(ksLayerIdx)
-			if err != nil {
-				return err
-			}
-			err = ks.Delete(layerKey(it.digest))
-			if errors.Is(err, gmdb.ErrNotFound) {
-				return nil
-			}
-			return err
-		}); err != nil {
 			return err
 		}
 		res.CollectedBlobs = append(res.CollectedBlobs, it.digest)
@@ -930,28 +1060,6 @@ func forceRemoveTree(p string) error {
 	return os.RemoveAll(p)
 }
 
-func (s *Store) clearCondemned(ctx context.Context, key string) error {
-	return s.gcDelete(ctx, gcCondemnedPrefix+key)
-}
-
-func (s *Store) clearFirstSeen(ctx context.Context, key string) error {
-	return s.gcDelete(ctx, gcFirstSeenPrefix+key)
-}
-
-func (s *Store) gcDelete(ctx context.Context, key string) error {
-	return s.bk.db.Update(ctx, func(tx *gmdb.Tx) error {
-		ks, err := tx.OpenKeyspace(ksGC)
-		if err != nil {
-			return err
-		}
-		err = ks.Delete([]byte(key))
-		if errors.Is(err, gmdb.ErrNotFound) {
-			return nil
-		}
-		return err
-	})
-}
-
 // removeMountState removes a dead mount's state directory — a
 // variable only so the reclamation deferral branch (removal
 // failure ⇒ row and lock file both survive) is testable on a
@@ -966,11 +1074,15 @@ var removeOpTemp = forceRemoveTree
 
 // dbView is the read-transaction entry every liveness-adjacent
 // verdict read goes through — a variable only so the
-// undecided-read arms (a failed View must never become a
-// destruction verdict) are testable on a healthy database. Never
-// reassigned outside tests.
-var dbView = func(ctx context.Context, db *gmdb.DB, fn func(*gmdb.ReadTx) error) error {
-	return db.View(ctx, fn)
+// undecided-read arms (a failed read must never become a
+// destruction verdict) are testable on a healthy database. When db is
+// nil, fn runs directly over an outer write transaction already in
+// hand. Never reassigned outside tests.
+var dbView = func(ctx context.Context, db *pando.DB, fn func(*pando.Tx) error) error {
+	if db == nil {
+		return fn(nil)
+	}
+	return viewContext(ctx, db, fn)
 }
 
 // ReclaimDeadMounts reclaims dead mounts' rows, state directories,
@@ -986,15 +1098,15 @@ var dbView = func(ctx context.Context, db *gmdb.DB, fn func(*gmdb.ReadTx) error)
 // Returns the reclaimed ids.
 func (s *Store) ReclaimDeadMounts(ctx context.Context) ([]string, error) {
 	var candidates []string
-	err := s.bk.db.View(ctx, func(rtx *gmdb.ReadTx) error {
-		ks, err := rtx.OpenKeyspaceReadOnly(ksMounts)
+	err := viewContext(ctx, s.bk.db, func(rtx *pando.Tx) error {
+		ks, err := rtx.Tree(ksMounts)
 		if err != nil {
 			return err
 		}
-		for k := range ks.All() {
+		return walkTree(ks, func(k, _ []byte) error {
 			candidates = append(candidates, string(k))
-		}
-		return nil
+			return nil
+		})
 	})
 	if err != nil {
 		return nil, err
@@ -1039,16 +1151,16 @@ func (s *Store) reclaimDeadOps(ctx context.Context, res *GCResult) error {
 		foreign bool
 	}
 	var rows []opRow
-	err := s.bk.db.View(ctx, func(rtx *gmdb.ReadTx) error {
-		ks, err := rtx.OpenKeyspaceReadOnly(ksOps)
+	err := viewContext(ctx, s.bk.db, func(rtx *pando.Tx) error {
+		ks, err := rtx.Tree(ksOps)
 		if err != nil {
 			return err
 		}
-		for k, v := range ks.All() {
+		return walkTree(ks, func(k, v []byte) error {
 			rec, foreign := decodeOpRow(v)
 			rows = append(rows, opRow{id: string(k), temps: rec.Temps, foreign: foreign})
-		}
-		return nil
+			return nil
+		})
 	})
 	if err != nil {
 		return err
@@ -1085,15 +1197,12 @@ func (s *Store) reclaimDeadOps(ctx context.Context, res *GCResult) error {
 			l.Close()
 			continue
 		}
-		err := s.bk.db.Update(ctx, func(tx *gmdb.Tx) error {
-			ks, err := tx.OpenKeyspace(ksOps)
+		err := s.bk.db.UpdateContext(ctx, func(tx *pando.Tx) error {
+			ks, err := tx.Tree(ksOps)
 			if err != nil {
 				return err
 			}
-			err = ks.Delete([]byte(d.id))
-			if errors.Is(err, gmdb.ErrNotFound) {
-				return nil
-			}
+			_, err = ks.Delete([]byte(d.id))
 			return err
 		})
 		if err != nil {
@@ -1194,17 +1303,17 @@ func (s *Store) gcRowHygiene(ctx context.Context, candidates []gcItem) error {
 	for _, c := range candidates {
 		cand[c.key()] = true
 	}
-	return s.bk.db.Update(ctx, func(tx *gmdb.Tx) error {
-		ks, err := tx.OpenKeyspace(ksGC)
+	return s.bk.db.UpdateContext(ctx, func(tx *pando.Tx) error {
+		ks, err := tx.Tree(ksGC)
 		if err != nil {
 			return err
 		}
-		ops, err := tx.OpenKeyspace(ksOps)
+		ops, err := tx.Tree(ksOps)
 		if err != nil {
 			return err
 		}
 		var drop [][]byte
-		for k, v := range ks.All() {
+		if err := walkTree(ks, func(k, v []byte) error {
 			key := string(k)
 			switch {
 			case strings.HasPrefix(key, gcFirstSeenPrefix):
@@ -1220,9 +1329,12 @@ func (s *Store) gcRowHygiene(ctx context.Context, candidates []gcItem) error {
 					drop = append(drop, append([]byte(nil), k...))
 				}
 			}
+			return nil
+		}); err != nil {
+			return err
 		}
 		for _, k := range drop {
-			if err := ks.Delete(k); err != nil {
+			if _, err := ks.Delete(k); err != nil {
 				return err
 			}
 		}

@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/greatliontech/gmdb"
-	"github.com/greatliontech/gmdb/oslock"
+	"github.com/greatliontech/oslock"
+	"github.com/greatliontech/pando"
 )
 
 // The locks tier (docs/specs/store.md REQ-store-layout, held-lock
@@ -141,17 +141,17 @@ func (s *Store) mountClaimHeld(id string) bool {
 // row is residue exactly like a native one.
 func (s *Store) rowExists(ctx context.Context, keyspace, id string) bool {
 	exists := true
-	err := dbView(ctx, s.bk.db, func(rtx *gmdb.ReadTx) error {
-		ks, err := rtx.OpenKeyspaceReadOnly(keyspace)
+	err := dbView(ctx, s.bk.db, func(rtx *pando.Tx) error {
+		ks, err := rtx.Tree(keyspace)
 		if err != nil {
 			return err
 		}
-		_, err = ks.Get([]byte(id))
-		if errors.Is(err, gmdb.ErrNotFound) {
-			exists = false
-			return nil
+		_, ok, err := ks.Get([]byte(id))
+		if err != nil {
+			return err
 		}
-		return err
+		exists = ok
+		return nil
 	})
 	return exists || err != nil
 }

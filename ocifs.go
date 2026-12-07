@@ -378,12 +378,15 @@ func (o *OCIFS) Resolve(ctx context.Context, imageRef string, opts ...ResolveOpt
 func (o *OCIFS) Keychain() authn.Keychain { return o.authn }
 
 // Close releases the store's coordination resources — the
-// bookkeeping database's reader slots, heartbeat, and writer
-// coordination (docs/specs/store.md REQ-store-bookkeeping). Live
-// mounts are unaffected by construction-state release; a consumer
-// done with the handle closes it, and a process-lifetime handle may
-// equally leave it to exit — the database is crash-safe either way.
+// bookkeeping database's reader slots and writer coordination
+// (docs/specs/store.md REQ-store-bookkeeping). Live mounts are
+// unaffected by construction-state release; a consumer done with the
+// handle closes it, and a process-lifetime handle may equally leave
+// it to exit — the database is crash-safe either way.
 func (o *OCIFS) Close() error {
+	if o == nil || o.store == nil {
+		return nil
+	}
 	return o.store.Close()
 }
 

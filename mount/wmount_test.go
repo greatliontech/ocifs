@@ -22,9 +22,9 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/tarball"
-	"github.com/greatliontech/gmdb/oslock"
 	"github.com/greatliontech/ocifs"
 	"github.com/greatliontech/ocifs/internal/scratchtest"
+	"github.com/greatliontech/oslock"
 )
 
 var wfixMtime = time.Date(2022, 5, 6, 7, 8, 9, 0, time.UTC)
@@ -86,6 +86,7 @@ func writableFixtureEnv(t *testing.T, scratchName string, extra ...ocifs.Option)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { ofs.Close() })
 	return ofs, refStr
 }
 

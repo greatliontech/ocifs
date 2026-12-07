@@ -33,8 +33,8 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/types"
 
-	"github.com/greatliontech/gmdb"
-	"github.com/greatliontech/gmdb/oslock"
+	"github.com/greatliontech/oslock"
+	"github.com/greatliontech/pando"
 
 	"github.com/greatliontech/ocifs/internal/projection"
 
@@ -204,6 +204,7 @@ func newTestStore(t *testing.T, policy PullPolicy, rt http.RoundTripper) (*Store
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { s.Close() })
 	return s, dir
 }
 
@@ -237,11 +238,11 @@ func descriptorCount(t *testing.T, storeDir string) int {
 	return len(idx.Manifests)
 }
 
-// refRows snapshots every refs row (key=value) through a read-only
-// database handle — a concurrent reader like any inspecting process.
+// refRows snapshots every refs row (key=value) through a concurrent
+// cross-process database handle — a reader like any inspecting process.
 func refRows(t testing.TB, storeDir string) map[string]string {
 	t.Helper()
-	db, err := gmdb.Open(context.Background(), filepath.Join(storeDir, "bookkeeping", "db"), gmdb.Options{ReadOnly: true})
+	db, err := pando.Open(filepath.Join(storeDir, "bookkeeping", "db"), bkOptions())
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return map[string]string{}
@@ -250,15 +251,15 @@ func refRows(t testing.TB, storeDir string) map[string]string {
 	}
 	defer db.Close()
 	rows := map[string]string{}
-	err = db.View(context.Background(), func(rtx *gmdb.ReadTx) error {
-		ks, err := rtx.OpenKeyspaceReadOnly(ksRefs)
+	err = db.View(func(rtx *pando.Tx) error {
+		ks, err := rtx.Tree(ksRefs)
 		if err != nil {
 			return err
 		}
-		for k, v := range ks.All() {
+		return walkTree(ks, func(k, v []byte) error {
 			rows[string(k)] = string(v)
-		}
-		return nil
+			return nil
+		})
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -279,20 +280,17 @@ func refFiles(t *testing.T, storeDir string) []string {
 // read-write database handle — the damage self-heal recovers from.
 func deleteLayerIdxRow(t testing.TB, storeDir string, ld v1.Hash) {
 	t.Helper()
-	db, err := gmdb.Open(context.Background(), filepath.Join(storeDir, "bookkeeping", "db"), gmdb.Options{})
+	db, err := pando.Open(filepath.Join(storeDir, "bookkeeping", "db"), bkOptions())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if err := db.Update(context.Background(), func(tx *gmdb.Tx) error {
-		ks, err := tx.OpenKeyspace(ksLayerIdx)
+	if err := db.UpdateContext(context.Background(), func(tx *pando.Tx) error {
+		ks, err := tx.Tree(ksLayerIdx)
 		if err != nil {
 			return err
 		}
-		err = ks.Delete(layerKey(ld))
-		if errors.Is(err, gmdb.ErrNotFound) {
-			return nil
-		}
+		_, err = ks.Delete(layerKey(ld))
 		return err
 	}); err != nil {
 		t.Fatal(err)
@@ -303,13 +301,13 @@ func deleteLayerIdxRow(t testing.TB, storeDir string, ld v1.Hash) {
 // or foreign-format state self-heal must not serve.
 func writeLayerIdxRow(t testing.TB, storeDir string, ld v1.Hash, raw []byte) {
 	t.Helper()
-	db, err := gmdb.Open(context.Background(), filepath.Join(storeDir, "bookkeeping", "db"), gmdb.Options{})
+	db, err := pando.Open(filepath.Join(storeDir, "bookkeeping", "db"), bkOptions())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if err := db.Update(context.Background(), func(tx *gmdb.Tx) error {
-		ks, err := tx.OpenKeyspace(ksLayerIdx)
+	if err := db.UpdateContext(context.Background(), func(tx *pando.Tx) error {
+		ks, err := tx.Tree(ksLayerIdx)
 		if err != nil {
 			return err
 		}
@@ -323,26 +321,17 @@ func writeLayerIdxRow(t testing.TB, storeDir string, ld v1.Hash, raw []byte) {
 // database handle — a concurrent writer like any other process.
 func clearRefRows(t testing.TB, storeDir string) {
 	t.Helper()
-	db, err := gmdb.Open(context.Background(), filepath.Join(storeDir, "bookkeeping", "db"), gmdb.Options{})
+	db, err := pando.Open(filepath.Join(storeDir, "bookkeeping", "db"), bkOptions())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if err := db.Update(context.Background(), func(tx *gmdb.Tx) error {
-		ks, err := tx.OpenKeyspace(ksRefs)
+	if err := db.UpdateContext(context.Background(), func(tx *pando.Tx) error {
+		ks, err := tx.Tree(ksRefs)
 		if err != nil {
 			return err
 		}
-		var keys [][]byte
-		for k := range ks.All() {
-			keys = append(keys, append([]byte(nil), k...))
-		}
-		for _, k := range keys {
-			if err := ks.Delete(k); err != nil {
-				return err
-			}
-		}
-		return nil
+		return ks.DeleteRange(nil, nil)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -620,6 +609,7 @@ func TestRelocatedStoreServesFully(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { s1.Close() })
 	if _, err := s1.Image(context.Background(), refStr, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -640,6 +630,7 @@ func TestRelocatedStoreServesFully(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { s2.Close() })
 	img, err := s2.Image(context.Background(), refStr, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -793,6 +784,7 @@ func TestConcurrentInstancesOneRoot(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { s.Close() })
 		stores[i] = s
 	}
 
@@ -959,6 +951,7 @@ func TestCrashedFirstCreationHeals(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { s.Close() })
 	if n := descriptorCount(t, dir); n != 0 {
 		t.Fatalf("healed index has %d descriptors, want 0", n)
 	}
@@ -1078,13 +1071,13 @@ func TestLayerIndexBinaryRoundTrip(t *testing.T) {
 	// A foreign-version record heals as missing — write one directly
 	// through a second handle, as a future format would leave it.
 	foreign := append([]byte{layerIdxVersion + 1}, encodeLayer(in)[1:]...)
-	db2, err := gmdb.Open(context.Background(), filepath.Join(bk.dir, "db"), gmdb.Options{})
+	db2, err := pando.Open(filepath.Join(bk.dir, "db"), bkOptions())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db2.Close()
-	if err := db2.Update(context.Background(), func(tx *gmdb.Tx) error {
-		ks, err := tx.OpenKeyspace(ksLayerIdx)
+	if err := db2.UpdateContext(context.Background(), func(tx *pando.Tx) error {
+		ks, err := tx.Tree(ksLayerIdx)
 		if err != nil {
 			return err
 		}
@@ -1119,6 +1112,211 @@ func TestPreDatabaseStoreRejected(t *testing.T) {
 	if _, err := os.Stat(sentinel); err != nil {
 		t.Fatalf("refusal touched the old store's state: %v", err)
 	}
+}
+
+// TestPrePandoStoreRejected pins REQ-store-adopt's refusal of a
+// pre-pando or unrecognized bookkeeping database (a foreign, empty,
+// or truncated database file, a foreign or empty orphaned lock
+// sidecar, directory collisions, legacy WAL sidecars, or a
+// non-directory bookkeeping entry) without modifying or deleting its
+// files or creating locks/ or other store tiers — while accepting
+// valid pando stores with a torn meta slot 0 or a mid-init/crashed
+// zeroed db.lock sidecar.
+func TestPrePandoStoreRejected(t *testing.T) {
+	assertNoStoreSkeleton := func(t *testing.T, dir string) {
+		t.Helper()
+		for _, tier := range []string{"locks", "oci", "blobs", "mounts", "exports", "uppers"} {
+			if _, err := os.Stat(filepath.Join(dir, tier)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("refusal created %s/ tier: %v", tier, err)
+			}
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"foreign-db-file", []byte("GMDB\x00\x00\x01\x00legacy-bookkeeping-header")},
+		{"empty-db-file", nil},
+		{"truncated-db-file", []byte("pando")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := scratchDir(t)
+			bkDir := filepath.Join(dir, "bookkeeping")
+			if err := os.MkdirAll(bkDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			dbFile := filepath.Join(bkDir, "db")
+			if err := os.WriteFile(dbFile, tc.data, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := NewStore(Config{Path: dir, Auth: nil, PullPolicy: PullNever}); !errors.Is(err, ErrPrePandoStore) {
+				t.Fatalf("NewStore over %s: %v, want ErrPrePandoStore", tc.name, err)
+			}
+			got, err := os.ReadFile(dbFile)
+			if err != nil || !bytes.Equal(got, tc.data) {
+				t.Fatalf("refusal mutated bookkeeping/db: (%q, %v)", got, err)
+			}
+			assertNoStoreSkeleton(t, dir)
+		})
+	}
+
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"foreign-lock-sidecar", []byte("mdblock2\x00\x10\x00\x00legacy-lock-header")},
+		{"empty-orphaned-lock-sidecar", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := scratchDir(t)
+			bkDir := filepath.Join(dir, "bookkeeping")
+			if err := os.MkdirAll(bkDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			lockFile := filepath.Join(bkDir, "db.lock")
+			if err := os.WriteFile(lockFile, tc.data, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := NewStore(Config{Path: dir, Auth: nil, PullPolicy: PullNever}); !errors.Is(err, ErrPrePandoStore) {
+				t.Fatalf("NewStore over %s: %v, want ErrPrePandoStore", tc.name, err)
+			}
+			got, err := os.ReadFile(lockFile)
+			if err != nil || !bytes.Equal(got, tc.data) {
+				t.Fatalf("refusal mutated bookkeeping/db.lock: (%q, %v)", got, err)
+			}
+			assertNoStoreSkeleton(t, dir)
+		})
+	}
+
+	for _, entry := range []string{"db", "db.lock"} {
+		t.Run(entry+"-is-dir", func(t *testing.T) {
+			dir := scratchDir(t)
+			target := filepath.Join(dir, "bookkeeping", entry)
+			if err := os.MkdirAll(target, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := NewStore(Config{Path: dir, Auth: nil, PullPolicy: PullNever}); !errors.Is(err, ErrPrePandoStore) {
+				t.Fatalf("NewStore over dir %s: %v, want ErrPrePandoStore", entry, err)
+			}
+			if st, err := os.Stat(target); err != nil || !st.IsDir() {
+				t.Fatalf("refusal altered dir %s: %v", entry, err)
+			}
+			assertNoStoreSkeleton(t, dir)
+		})
+	}
+
+	t.Run("legacy-wal-sidecar", func(t *testing.T) {
+		dir := scratchDir(t)
+		bkDir := filepath.Join(dir, "bookkeeping")
+		if err := os.MkdirAll(bkDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		walFile := filepath.Join(bkDir, "db.wal")
+		if err := os.WriteFile(walFile, []byte("legacy-wal"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := NewStore(Config{Path: dir, Auth: nil, PullPolicy: PullNever}); !errors.Is(err, ErrPrePandoStore) {
+			t.Fatalf("NewStore over bookkeeping/db.wal: %v, want ErrPrePandoStore", err)
+		}
+		if _, err := os.Stat(walFile); err != nil {
+			t.Fatalf("refusal removed bookkeeping/db.wal: %v", err)
+		}
+		assertNoStoreSkeleton(t, dir)
+	})
+
+	t.Run("bookkeeping-not-dir", func(t *testing.T) {
+		dir := scratchDir(t)
+		bkFile := filepath.Join(dir, "bookkeeping")
+		if err := os.WriteFile(bkFile, []byte("not-a-dir"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := NewStore(Config{Path: dir, Auth: nil, PullPolicy: PullNever}); !errors.Is(err, ErrPrePandoStore) {
+			t.Fatalf("NewStore over non-dir bookkeeping: %v, want ErrPrePandoStore", err)
+		}
+		if _, err := os.Stat(bkFile); err != nil {
+			t.Fatalf("refusal removed bookkeeping file: %v", err)
+		}
+		assertNoStoreSkeleton(t, dir)
+	})
+
+	t.Run("valid-pando-heals-torn-slot0-and-mid-init-zero-lock", func(t *testing.T) {
+		dir := scratchDir(t)
+		s1, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Advance past commit 1 so slot 1 holds the newest valid pando commit.
+		ref, err := name.ParseReference("r.io/adopt/heal:v1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("ab", 32)}
+		if err := s1.bk.RefPut(context.Background(), ref, want); err != nil {
+			t.Fatal(err)
+		}
+		if err := s1.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Tear slot 0's magic and replace db.lock with a 131,136-byte all-zero
+		// mid-init sidecar (the exact crash/race state during pando's
+		// initEmptyLockFileLocked before magic publication).
+		dbFile := filepath.Join(dir, "bookkeeping", "db")
+		f, err := os.OpenFile(dbFile, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var zeros [8]byte
+		if _, err := f.WriteAt(zeros[:], 0); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		_ = f.Close()
+		if err := os.WriteFile(filepath.Join(dir, "bookkeeping", "db.lock"), make([]byte, 131136), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		s2, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+		if err != nil {
+			t.Fatalf("NewStore rejected valid pando store with torn slot 0 + mid-init db.lock: %v", err)
+		}
+		defer s2.Close()
+		got, ok, err := s2.bk.RefGet(context.Background(), ref)
+		if err != nil || !ok || got != want {
+			t.Fatalf("RefGet after reopen = (%v, %v, %v), want (%v, true, nil)", got, ok, err, want)
+		}
+	})
+
+	t.Run("reopen-succeeds-when-all-reader-slots-occupied", func(t *testing.T) {
+		dir := scratchDir(t)
+		bkDir := filepath.Join(dir, "bookkeeping")
+		if err := os.MkdirAll(bkDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		smallOpts := pando.Options{
+			MaxSize:      bkMaxSize,
+			CrossProcess: &pando.CrossProcessOptions{MaxReaders: 1},
+		}
+		seed, err := pando.OpenOrCreate(filepath.Join(bkDir, "db"), smallOpts, initBookkeepingTrees)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer seed.Close()
+		snap, err := seed.Snapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer snap.Close()
+
+		// All 1 reader slots in db.lock are now pinned by snap; NewStore
+		// must fall back from db.View(ErrReadersFull) to UpdateContext.
+		s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+		if err != nil {
+			t.Fatalf("NewStore failed when cross-process reader slots were full: %v", err)
+		}
+		defer s.Close()
+	})
 }
 
 // TestCloseLifecycle pins the Close counterpart of construction
@@ -1629,8 +1827,8 @@ func TestRootSetJudgesByLock(t *testing.T) {
 	}
 	t.Cleanup(claim.release)
 	foreign := append([]byte{mountRecVersion + 1}, encodeMountRecord(MountRecord{Owner: deadIdentity()})[1:]...)
-	if err := s.bk.db.Update(context.Background(), func(tx *gmdb.Tx) error {
-		ks, err := tx.OpenKeyspace(ksMounts)
+	if err := s.bk.db.UpdateContext(context.Background(), func(tx *pando.Tx) error {
+		ks, err := tx.Tree(ksMounts)
 		if err != nil {
 			return err
 		}
@@ -1705,21 +1903,21 @@ func TestRootSetJudgesByLock(t *testing.T) {
 // foreign-version rows.
 func opsRowsRaw(t testing.TB, storeDir string) map[string][]byte {
 	t.Helper()
-	db, err := gmdb.Open(context.Background(), filepath.Join(storeDir, "bookkeeping", "db"), gmdb.Options{ReadOnly: true})
+	db, err := pando.Open(filepath.Join(storeDir, "bookkeeping", "db"), bkOptions())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
 	rows := map[string][]byte{}
-	err = db.View(context.Background(), func(rtx *gmdb.ReadTx) error {
-		ks, err := rtx.OpenKeyspaceReadOnly(ksOps)
+	err = db.View(func(rtx *pando.Tx) error {
+		ks, err := rtx.Tree(ksOps)
 		if err != nil {
 			return err
 		}
-		for k, v := range ks.All() {
+		return walkTree(ks, func(k, v []byte) error {
 			rows[string(k)] = append([]byte(nil), v...)
-		}
-		return nil
+			return nil
+		})
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1729,25 +1927,25 @@ func opsRowsRaw(t testing.TB, storeDir string) map[string][]byte {
 
 func opsRows(t testing.TB, storeDir string) map[string]OpRecord {
 	t.Helper()
-	db, err := gmdb.Open(context.Background(), filepath.Join(storeDir, "bookkeeping", "db"), gmdb.Options{ReadOnly: true})
+	db, err := pando.Open(filepath.Join(storeDir, "bookkeeping", "db"), bkOptions())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
 	rows := map[string]OpRecord{}
-	err = db.View(context.Background(), func(rtx *gmdb.ReadTx) error {
-		ks, err := rtx.OpenKeyspaceReadOnly(ksOps)
+	err = db.View(func(rtx *pando.Tx) error {
+		ks, err := rtx.Tree(ksOps)
 		if err != nil {
 			return err
 		}
-		for k, v := range ks.All() {
+		return walkTree(ks, func(k, v []byte) error {
 			rec, derr := decodeOpRecord(v)
 			if derr != nil {
 				t.Fatalf("undecodable op row %q: %v", k, derr)
 			}
 			rows[string(k)] = rec
-		}
-		return nil
+			return nil
+		})
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1822,13 +2020,13 @@ func TestIngestLease(t *testing.T) {
 
 func writeRawOpRow(t testing.TB, storeDir, id string, raw []byte) error {
 	t.Helper()
-	db, err := gmdb.Open(context.Background(), filepath.Join(storeDir, "bookkeeping", "db"), gmdb.Options{})
+	db, err := pando.Open(filepath.Join(storeDir, "bookkeeping", "db"), bkOptions())
 	if err != nil {
 		return err
 	}
 	defer db.Close()
-	return db.Update(context.Background(), func(tx *gmdb.Tx) error {
-		ks, err := tx.OpenKeyspace(ksOps)
+	return db.UpdateContext(context.Background(), func(tx *pando.Tx) error {
+		ks, err := tx.Tree(ksOps)
 		if err != nil {
 			return err
 		}
@@ -1838,13 +2036,13 @@ func writeRawOpRow(t testing.TB, storeDir, id string, raw []byte) error {
 
 func writeOpRow(t testing.TB, storeDir, id string, rec OpRecord) error {
 	t.Helper()
-	db, err := gmdb.Open(context.Background(), filepath.Join(storeDir, "bookkeeping", "db"), gmdb.Options{})
+	db, err := pando.Open(filepath.Join(storeDir, "bookkeeping", "db"), bkOptions())
 	if err != nil {
 		return err
 	}
 	defer db.Close()
-	return db.Update(context.Background(), func(tx *gmdb.Tx) error {
-		ks, err := tx.OpenKeyspace(ksOps)
+	return db.UpdateContext(context.Background(), func(tx *pando.Tx) error {
+		ks, err := tx.Tree(ksOps)
 		if err != nil {
 			return err
 		}

@@ -50,7 +50,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/tarball"
 	"github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/google/uuid"
-	"github.com/greatliontech/gmdb/oslock"
+	"github.com/greatliontech/oslock"
 
 	"github.com/greatliontech/ocifs/internal/atomicfile"
 	"github.com/greatliontech/ocifs/internal/cas"
@@ -69,6 +69,12 @@ var ErrPreLayoutStore = errors.New("work directory holds a pre-layout ocifs stor
 // rather than the bookkeeping database (REQ-store-adopt refuses,
 // never migrates: every record in those tiers is regenerable).
 var ErrPreDatabaseStore = errors.New("work directory holds a pre-database ocifs store; delete it and re-pull")
+
+// ErrPrePandoStore reports a work directory whose bookkeeping/ tier
+// holds a pre-pando database (REQ-store-adopt refuses without
+// modifying or deleting unrecognized state: delete the directory when
+// no mounts are live and re-pull).
+var ErrPrePandoStore = errors.New("work directory holds a pre-pando bookkeeping database; delete it and re-pull")
 
 // errIncomplete classifies the read-only assembly pass finding local
 // state missing or unreadable; the caller retries with a mutating
@@ -219,6 +225,9 @@ func NewStore(cfg Config) (*Store, error) {
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return nil, err
 		}
+	}
+	if err := checkPrePandoBookkeeping(path, filepath.Join(path, "bookkeeping")); err != nil {
+		return nil, err
 	}
 	// Locking soundness is a stated precondition, not an assumption
 	// (REQ-store-adopt): the locks tier goes first and the probe
@@ -795,22 +804,37 @@ func (s *Store) assemble(ctx context.Context, req request, top v1.Hash, f *fetch
 		}
 	}
 
-	layers := make([]layer.Layer, len(m.Layers))
-	for i, ld := range m.Layers {
-		l, err := s.bk.LayerIdxGet(ctx, ld.Digest)
-		if err != nil || !s.blobsPresent(l) {
-			// Missing or unreadable index, or an index naming a
-			// content blob that is gone: re-derive both from the
-			// retained compressed layer (REQ-store-self-heal).
-			if f == nil {
+	var layers []layer.Layer
+	if f == nil {
+		digests := make([]v1.Hash, len(m.Layers))
+		for i, ld := range m.Layers {
+			digests[i] = ld.Digest
+		}
+		batch, err := s.bk.LayerIdxGetBatch(ctx, digests)
+		if err != nil {
+			return nil, errIncomplete
+		}
+		for _, l := range batch {
+			if !s.blobsPresent(l) {
 				return nil, errIncomplete
 			}
-			l, err = s.unpackLayer(ctx, ld.Digest)
-			if err != nil {
-				return nil, fmt.Errorf("unpack layer %s: %w", ld.Digest, err)
-			}
 		}
-		layers[i] = l
+		layers = batch
+	} else {
+		layers = make([]layer.Layer, len(m.Layers))
+		for i, ld := range m.Layers {
+			l, err := s.bk.LayerIdxGet(ctx, ld.Digest)
+			if err != nil || !s.blobsPresent(l) {
+				// Missing or unreadable index, or an index naming a
+				// content blob that is gone: re-derive both from the
+				// retained compressed layer (REQ-store-self-heal).
+				l, err = s.unpackLayer(ctx, ld.Digest)
+				if err != nil {
+					return nil, fmt.Errorf("unpack layer %s: %w", ld.Digest, err)
+				}
+			}
+			layers[i] = l
+		}
 	}
 
 	return &Image{h: child, conf: conf, layers: layers}, nil
@@ -1093,9 +1117,12 @@ func (s *Store) extractTar(ctx context.Context, r io.Reader) (layer.Layer, error
 }
 
 // Close releases the store's coordination resources — the
-// bookkeeping database's reader slots, heartbeat, and writer
-// coordination. Content tiers need no closing; a store left open
-// until process exit is crash-safe by the database's own contract.
+// bookkeeping database's reader slots and writer coordination.
+// Content tiers need no closing; a store left open until process
+// exit is crash-safe by the database's own contract.
 func (s *Store) Close() error {
+	if s == nil || s.bk == nil {
+		return nil
+	}
 	return s.bk.Close()
 }

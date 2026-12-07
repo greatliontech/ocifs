@@ -9,8 +9,8 @@ import (
 
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
-	"github.com/greatliontech/gmdb"
-	"github.com/greatliontech/gmdb/oslock"
+	"github.com/greatliontech/oslock"
+	"github.com/greatliontech/pando"
 )
 
 // Removal severs roots (api.md REQ-api-remove): content becomes
@@ -24,15 +24,12 @@ func (s *Store) RemoveRef(ctx context.Context, refStr string) error {
 	if err != nil {
 		return err
 	}
-	err = s.bk.db.Update(ctx, func(tx *gmdb.Tx) error {
-		ks, err := tx.OpenKeyspace(ksRefs)
+	err = s.bk.db.UpdateContext(ctx, func(tx *pando.Tx) error {
+		ks, err := tx.Tree(ksRefs)
 		if err != nil {
 			return err
 		}
-		err = ks.Delete(refKey(ref))
-		if errors.Is(err, gmdb.ErrNotFound) {
-			return nil
-		}
+		_, err = ks.Delete(refKey(ref))
 		return err
 	})
 	if err != nil {
@@ -58,41 +55,47 @@ type liveMounts struct {
 // cannot read pins what it cannot report; collection halts visibly
 // under it (REQ-store-bookkeeping), which is where it is reported.
 // Liveness is the claim's, judged as for mounts.
-func (s *Store) liveOpPins(tx *gmdb.Tx) (map[v1.Hash]bool, error) {
+func (s *Store) liveOpPins(tx *pando.Tx) (map[v1.Hash]bool, error) {
 	pinned := map[v1.Hash]bool{}
-	ops, err := tx.OpenKeyspace(ksOps)
+	ops, err := tx.Tree(ksOps)
 	if err != nil {
 		return nil, err
 	}
-	for k, v := range ops.All() {
+	if err := walkTree(ops, func(k, v []byte) error {
 		rec, foreign := decodeOpRow(v)
 		if foreign || !s.opClaimHeld(string(k)) {
-			continue
+			return nil
 		}
 		for _, p := range rec.Pins {
 			pinned[p] = true
 		}
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 	return pinned, nil
 }
 
-func (s *Store) liveMounts(tx *gmdb.Tx) (liveMounts, error) {
+func (s *Store) liveMounts(tx *pando.Tx) (liveMounts, error) {
 	live := liveMounts{served: map[v1.Hash][]string{}}
-	mounts, err := tx.OpenKeyspace(ksMounts)
+	mounts, err := tx.Tree(ksMounts)
 	if err != nil {
 		return live, err
 	}
-	for k, v := range mounts.All() {
+	if err := walkTree(mounts, func(k, v []byte) error {
 		id := string(k)
 		rec, foreign := decodeMountRow(v)
 		if !s.mountClaimHeld(id) {
-			continue
+			return nil
 		}
 		if foreign {
 			live.foreign = append(live.foreign, id)
-			continue
+			return nil
 		}
 		live.served[rec.Image] = append(live.served[rec.Image], id)
+		return nil
+	}); err != nil {
+		return live, err
 	}
 	return live, nil
 }
@@ -101,7 +104,7 @@ func (s *Store) liveMounts(tx *gmdb.Tx) (liveMounts, error) {
 // live mount serves is refused, as is one a live mount row this
 // version cannot read may serve.
 func (s *Store) RemoveImage(ctx context.Context, manifest v1.Hash) error {
-	err := s.bk.db.Update(ctx, func(tx *gmdb.Tx) error {
+	err := s.bk.db.UpdateContext(ctx, func(tx *pando.Tx) error {
 		live, err := s.liveMounts(tx)
 		if err != nil {
 			return err
@@ -112,30 +115,32 @@ func (s *Store) RemoveImage(ctx context.Context, manifest v1.Hash) error {
 		if len(live.foreign) > 0 {
 			return fmt.Errorf("image %s removal refused: live mount row %q is unreadable to this version", manifest, live.foreign[0])
 		}
-		ks, err := tx.OpenKeyspace(ksLocalImages)
+		ks, err := tx.Tree(ksLocalImages)
 		if err != nil {
 			return err
 		}
-		err = ks.Delete(layerKey(manifest))
-		if err != nil && !errors.Is(err, gmdb.ErrNotFound) {
+		if _, err := ks.Delete(layerKey(manifest)); err != nil {
 			return err
 		}
 		// Acquisition of a committed image records a local-namespace
 		// refs row (REQ-store-gc-roots digest-form rooting); removal
 		// severs those resolution rows too, or the image would stay
 		// rooted by its own past mounts (api.md REQ-api-remove).
-		refs, err := tx.OpenKeyspace(ksRefs)
+		refs, err := tx.Tree(ksRefs)
 		if err != nil {
 			return err
 		}
 		var stale [][]byte
-		for k, v := range refs.All() {
+		if err := walkTree(refs, func(k, v []byte) error {
 			if strings.HasPrefix(string(k), LocalRegistry+"\x00") && string(v) == manifest.String() {
 				stale = append(stale, append([]byte(nil), k...))
 			}
+			return nil
+		}); err != nil {
+			return err
 		}
 		for _, k := range stale {
-			if err := refs.Delete(k); err != nil {
+			if _, err := refs.Delete(k); err != nil {
 				return err
 			}
 		}
@@ -168,15 +173,12 @@ func (s *Store) RemoveUpper(ctx context.Context, upperName string) error {
 	if err != nil {
 		return fmt.Errorf("upper %q claim: %w", upperName, err)
 	}
-	err = s.bk.db.Update(ctx, func(tx *gmdb.Tx) error {
-		ks, err := tx.OpenKeyspace(ksUppers)
+	err = s.bk.db.UpdateContext(ctx, func(tx *pando.Tx) error {
+		ks, err := tx.Tree(ksUppers)
 		if err != nil {
 			return err
 		}
-		err = ks.Delete([]byte(upperName))
-		if errors.Is(err, gmdb.ErrNotFound) {
-			return nil
-		}
+		_, err = ks.Delete([]byte(upperName))
 		return err
 	})
 	if err != nil {
@@ -209,7 +211,7 @@ func (s *Store) RemoveUpper(ctx context.Context, upperName string) error {
 // bindings: they are the explicit act's to remove.
 func (s *Store) RemoveAll(ctx context.Context) ([]v1.Hash, error) {
 	var kept []v1.Hash
-	err := s.bk.db.Update(ctx, func(tx *gmdb.Tx) error {
+	err := s.bk.db.UpdateContext(ctx, func(tx *pando.Tx) error {
 		kept = nil
 		live, err := s.liveMounts(tx)
 		if err != nil {
@@ -220,33 +222,30 @@ func (s *Store) RemoveAll(ctx context.Context) ([]v1.Hash, error) {
 			return err
 		}
 		served := func(h v1.Hash) bool { return len(live.foreign) > 0 || len(live.served[h]) > 0 }
-		refs, err := tx.OpenKeyspace(ksRefs)
+		refs, err := tx.Tree(ksRefs)
+		if err != nil {
+			return err
+		}
+		if err := refs.DeleteRange(nil, nil); err != nil {
+			return err
+		}
+		images, err := tx.Tree(ksLocalImages)
 		if err != nil {
 			return err
 		}
 		var keys [][]byte
-		for k := range refs.All() {
-			keys = append(keys, append([]byte(nil), k...))
-		}
-		for _, k := range keys {
-			if err := refs.Delete(k); err != nil {
-				return err
-			}
-		}
-		images, err := tx.OpenKeyspace(ksLocalImages)
-		if err != nil {
-			return err
-		}
-		keys = keys[:0]
-		for k := range images.All() {
+		if err := walkTree(images, func(k, _ []byte) error {
 			if h, ok := digestFromKey(k); ok && served(h) {
 				kept = append(kept, h)
-				continue
+				return nil
 			}
 			keys = append(keys, append([]byte(nil), k...))
+			return nil
+		}); err != nil {
+			return err
 		}
 		for _, k := range keys {
-			if err := images.Delete(k); err != nil {
+			if _, err := images.Delete(k); err != nil {
 				return err
 			}
 		}

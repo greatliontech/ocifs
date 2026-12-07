@@ -12,10 +12,10 @@ import (
 	"path/filepath"
 
 	v1 "github.com/google/go-containerregistry/pkg/v1"
-	"github.com/greatliontech/gmdb/oslock"
 	"github.com/greatliontech/ocifs"
 	"github.com/greatliontech/ocifs/internal/projection"
 	"github.com/greatliontech/ocifs/internal/store"
+	"github.com/greatliontech/oslock"
 )
 
 // Report, ReportEntry, Disposition, and Reason expose the projection

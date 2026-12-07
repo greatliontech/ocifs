@@ -35,9 +35,9 @@ entry's bytes. Header strings are arbitrary bytes (names, link
 targets, xattr keys and values may be non-UTF-8 or binary) and
 round-trip byte-exactly.
 
-**bookkeeping database** (term): The single gmdb database under the
+**bookkeeping database** (term): The single pando database under the
 store root holding every ocifs-interpreted record, transactional
-and cross-process (one writer, any readers, per gmdb's own
+and cross-process (one writer, any readers, per pando's own
 coordination).
 
 ## Disk layout
@@ -67,7 +67,7 @@ transient soundness-probe file of a store open (REQ-store-adopt) —
 crash-orphaned probe files are ordinary unheld entries for the
 sweep; and
 `bookkeeping/` — the bookkeeping database file and its
-coordination artifacts, owned entirely by gmdb. A tier earns
+coordination artifacts, owned entirely by pando. A tier earns
 filesystem residence only by
 direct kernel/foreign-tool consumption or a wire contract; every
 record only ocifs interprets lives in the bookkeeping database,
@@ -192,7 +192,8 @@ foreign-version conservatism.
 **REQ-store-adopt** (behavior): Store initialization MUST refuse a
 work directory holding store state it does not recognize as this
 layout — including stores written by ocifs versions predating the
-bookkeeping database — with an error directing deletion, and
+bookkeeping database or predating pando — with an error directing
+deletion, and
 refusing a filesystem whose advisory locking is unsound (probed at
 open: a second open file description's try-lock against a held
 lock conflicts, or the store is refused — and a probe that can
