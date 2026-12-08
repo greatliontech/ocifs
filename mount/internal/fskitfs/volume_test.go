@@ -379,6 +379,8 @@ func TestEveryMutatingOperationReturnsEROFS(t *testing.T) {
 	ops["Rename"] = err
 	_, err = vol.Write(zeta, 0, []byte("dirt"))
 	ops["Write"] = err
+	ops["SetXattr"] = vol.SetXattr(zeta, "user.k", []byte("v"), 0)
+	ops["RemoveXattr"] = vol.SetXattr(zeta, "user.k", nil, 0)
 
 	for op, err := range ops {
 		if !errors.Is(err, fskit.EROFS) {
@@ -411,5 +413,87 @@ func TestCapabilitiesDeclareCaseSensitive(t *testing.T) {
 	}
 	if pc := vol.PathConf(); pc.MaxNameLength != -1 {
 		t.Fatalf("PathConf = %+v", pc)
+	}
+}
+
+func TestXattrs(t *testing.T) {
+	blobDir := scratchtest.Dir(t, "fskitfs-xattrs")
+	body := []byte("xattr-file")
+	d := digestFor(body)
+	if err := os.WriteFile(filepath.Join(blobDir, d.Hex), body, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	view, err := layer.Unify([]layer.Layer{{
+		{
+			Header: tar.Header{
+				Name:     "tagged",
+				Typeflag: tar.TypeReg,
+				Mode:     0o644,
+				Size:     int64(len(body)),
+				PAXRecords: map[string]string{
+					"SCHILY.xattr.user.color":       "blue",
+					"SCHILY.xattr.user.empty":       "",
+					"SCHILY.xattr.user.ocifs.owner": "0:0",
+				},
+				Xattrs: map[string]string{ //nolint:staticcheck // legacy xattr coverage
+					"user.legacy":     "v1",
+					"user.ocifs.mode": "777",
+				},
+			},
+			Digest: d,
+		},
+		{
+			Header: tar.Header{Name: "plain", Typeflag: tar.TypeReg, Mode: 0o644, Size: int64(len(body))},
+			Digest: d,
+		},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proj, err := projection.New(view, nil, Capabilities())
+	if err != nil {
+		t.Fatal(err)
+	}
+	vol := New(proj, func(h v1.Hash) string { return filepath.Join(blobDir, h.Hex) })
+	root := rootOf(t, vol)
+	tagged := lookup(t, vol, root, "tagged")
+	plain := lookup(t, vol, root, "plain")
+
+	names, err := vol.ListXattrs(tagged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(names, ",") != "user.color,user.empty,user.legacy" {
+		t.Fatalf("ListXattrs = %v, want [user.color user.empty user.legacy]", names)
+	}
+	if plainNames, err := vol.ListXattrs(plain); err != nil || len(plainNames) != 0 {
+		t.Fatalf("ListXattrs(plain) = %v, %v, want empty", plainNames, err)
+	}
+
+	got, err := vol.GetXattr(tagged, "user.color")
+	if err != nil || string(got) != "blue" {
+		t.Fatalf("GetXattr(user.color) = %q, %v", got, err)
+	}
+	gotEmpty, err := vol.GetXattr(tagged, "user.empty")
+	if err != nil || len(gotEmpty) != 0 {
+		t.Fatalf("GetXattr(user.empty) = %q, %v, want empty value with nil error", gotEmpty, err)
+	}
+	gotLegacy, err := vol.GetXattr(tagged, "user.legacy")
+	if err != nil || string(gotLegacy) != "v1" {
+		t.Fatalf("GetXattr(user.legacy) = %q, %v", gotLegacy, err)
+	}
+	for _, hidden := range []string{"user.ocifs.owner", "user.ocifs.mode", "user.missing"} {
+		if _, err := vol.GetXattr(tagged, hidden); !errors.Is(err, fskit.ENOATTR) {
+			t.Fatalf("GetXattr(%q) = %v, want ENOATTR", hidden, err)
+		}
+	}
+	if err := vol.SetXattr(tagged, "user.color", []byte("red"), 0); !errors.Is(err, fskit.EROFS) {
+		t.Fatalf("SetXattr = %v, want EROFS", err)
+	}
+	if _, err := vol.GetXattr("foreign", "user.color"); !errors.Is(err, fskit.EINVAL) {
+		t.Fatalf("GetXattr(foreign) = %v, want EINVAL", err)
+	}
+	if _, err := vol.ListXattrs("foreign"); !errors.Is(err, fskit.EINVAL) {
+		t.Fatalf("ListXattrs(foreign) = %v, want EINVAL", err)
 	}
 }

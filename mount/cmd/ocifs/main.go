@@ -118,18 +118,30 @@ func rootCmdRunE(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to mount OciFS: %w", err)
 	}
 
+	done := make(chan struct{})
+	sigDone := make(chan struct{})
 	go func() {
-		for range sigs {
-			if err := im.Unmount(); err == nil {
+		defer close(sigDone)
+		for {
+			select {
+			case <-done:
 				return
-			} else {
-				slog.Error("Failed to unmount", "error", err)
+			case <-sigs:
+				if err := im.Unmount(); err == nil {
+					return
+				} else {
+					slog.Error("Failed to unmount", "error", err)
+				}
 			}
 		}
 	}()
 
-	// Serve the filesystem until unmounted
+	// Serve the filesystem until unmounted, then stop and drain the signal
+	// handler before defer ofs.Close() closes the underlying store.
 	im.Wait()
+	signal.Stop(sigs)
+	close(done)
+	<-sigDone
 
 	return nil
 }

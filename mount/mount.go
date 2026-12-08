@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/greatliontech/ocifs"
@@ -72,6 +73,9 @@ type ImageMount struct {
 	// liveness): acquired before the registry row, held for the
 	// serve, retired at deregistration.
 	claim *store.MountClaim
+
+	unmountMu    sync.Mutex
+	deregistered bool
 }
 
 // Digest returns the materialized child manifest digest served by the mount.
@@ -83,25 +87,46 @@ func (im *ImageMount) ConfigFile() *v1.ConfigFile {
 	return im.img.ConfigFile()
 }
 
+func (im *ImageMount) deregisterLocked() error {
+	if im.deregistered {
+		return nil
+	}
+	if err := im.st.DeregisterMount(context.Background(), im.id, im.claim); err != nil {
+		return err
+	}
+	im.claim = nil
+	im.deregistered = true
+	// Unmount is a garbage-creating transition (REQ-store-gc-collect).
+	im.st.AutoCollect(context.Background())
+	return nil
+}
+
+// Wait blocks until the mount server exits and any associated deregistration
+// completes (also deregistering the mount if it was unmounted externally).
 func (im *ImageMount) Wait() {
 	im.server.Wait()
+	im.unmountMu.Lock()
+	if !im.deregistered {
+		_ = im.deregisterLocked()
+	}
+	im.unmountMu.Unlock()
 }
 
 func (im *ImageMount) Unmount() error {
+	im.unmountMu.Lock()
+	defer im.unmountMu.Unlock()
+	if im.deregistered {
+		return nil
+	}
 	err := im.server.Unmount()
 	// Deregistration only when the mount actually stopped serving —
 	// a failed unmount keeps the row and the held claim, and with
 	// them the named upper's one-writable-mount refusal, in force
 	// (REQ-store-mount-registry).
-	if err == nil {
-		if derr := im.st.DeregisterMount(context.Background(), im.id, im.claim); derr != nil {
-			return derr
-		}
-		// Unmount is a garbage-creating transition
-		// (REQ-store-gc-collect).
-		im.st.AutoCollect(context.Background())
+	if err != nil {
+		return err
 	}
-	return err
+	return im.deregisterLocked()
 }
 
 func (im *ImageMount) MountPoint() string {

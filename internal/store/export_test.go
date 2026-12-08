@@ -11,9 +11,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 
+	"github.com/greatliontech/ocifs/internal/export"
 	"pgregory.net/rapid"
 )
 
@@ -423,5 +425,117 @@ func TestExportCancelLeavesNoResidue(t *testing.T) {
 		if strings.HasPrefix(e.Name(), ".export-") {
 			t.Fatalf("temporary residue after canceled export: %s", e.Name())
 		}
+	}
+}
+
+func TestExportVerifiedConcurrentDirtyRacePreservesWinner(t *testing.T) {
+	reg := newTestRegistry()
+	refStr := testHost + "/export/dirtyrace:v1"
+	exportFixture(t, reg, refStr)
+
+	s, dir := newTestStore(t, PullIfNotPresent, reg)
+	img, err := s.Image(context.Background(), refStr, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	view, err := img.Unify()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	final, err := s.ExportVerified(t.Context(), img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Dirty the cached export, then race 8 concurrent ExportVerified callers.
+	if err := os.WriteFile(filepath.Join(final, "plain"), []byte("tampered!"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	const racers = 8
+	start := make(chan struct{})
+	errs := make(chan error, racers)
+	var wg sync.WaitGroup
+	for range racers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			out, err := s.ExportVerified(t.Context(), img)
+			if err != nil {
+				errs <- err
+				return
+			}
+			// Verify the tree returned to this caller is actually present and readable.
+			data, rerr := os.ReadFile(filepath.Join(out, "plain"))
+			if rerr != nil {
+				errs <- fmt.Errorf("read returned export: %w", rerr)
+				return
+			}
+			if string(data) != "other" {
+				errs <- fmt.Errorf("returned export plain = %q, want %q", data, "other")
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+
+	root, err := os.OpenRoot(final)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := export.Verify(t.Context(), root, view); err != nil {
+		t.Fatalf("final export failed Verify after concurrent dirty race: %v", err)
+	}
+
+	// Neither condemned temp directories nor per-digest export locks may linger.
+	tierEnts, err := os.ReadDir(filepath.Dir(final))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range tierEnts {
+		if strings.HasPrefix(e.Name(), ".export-") {
+			t.Fatalf("leaked export temp %q", e.Name())
+		}
+	}
+	lockEnts, err := os.ReadDir(filepath.Join(dir, "locks"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range lockEnts {
+		if strings.HasPrefix(e.Name(), "export-") {
+			t.Fatalf("leaked export lock file %q", e.Name())
+		}
+	}
+}
+
+func TestDecodeLayerCorruptStringMapCountRejectsWithoutAlloc(t *testing.T) {
+	w := &binWriter{}
+	w.byteVal(layerIdxVersion)
+	w.u64(1) // 1 entry
+	// Encode one minimal entry with an impossibly huge PAXRecords map count.
+	w.byteVal(tar.TypeReg)
+	w.str("a")
+	w.str("")
+	w.i64(0o644)
+	w.i64(0)
+	w.i64(0)
+	w.str("")
+	w.str("")
+	w.i64(0)
+	for range 6 {
+		w.i64(0)
+	}
+	w.i64(0)
+	w.i64(0)
+	w.u64(1 << 60) // corrupt map count
+
+	if _, err := decodeLayer(w.buf); !errors.Is(err, errBinTruncated) {
+		t.Fatalf("decodeLayer(corrupt map count) = %v, want errBinTruncated", err)
 	}
 }

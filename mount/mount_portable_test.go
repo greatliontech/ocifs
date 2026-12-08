@@ -11,16 +11,21 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/registry"
+	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/empty"
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/tarball"
 	"github.com/greatliontech/ocifs"
 	"github.com/greatliontech/ocifs/internal/scratchtest"
+	"github.com/greatliontech/ocifs/internal/store"
 )
 
 // TestReportTypesNameable pins that Report, ReportEntry, Disposition,
@@ -135,5 +140,157 @@ func TestMountAndReportValidationGuards(t *testing.T) {
 	}
 	if _, err := os.Stat(escaped); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("rejected WithNamedUpper created %s outside store: %v", escaped, err)
+	}
+}
+
+type fakeMountServer struct {
+	unmountCalls   atomic.Int32
+	failOnce       atomic.Bool
+	unmountStarted chan struct{}
+	releaseUnmount chan struct{}
+	done           chan struct{}
+	once           sync.Once
+}
+
+func (f *fakeMountServer) Wait() { <-f.done }
+func (f *fakeMountServer) Unmount() error {
+	f.unmountCalls.Add(1)
+	if f.failOnce.CompareAndSwap(true, false) {
+		return errors.New("device busy")
+	}
+	f.once.Do(func() { close(f.done) })
+	if f.unmountStarted != nil {
+		close(f.unmountStarted)
+	}
+	if f.releaseUnmount != nil {
+		<-f.releaseUnmount
+	}
+	return nil
+}
+
+func TestImageMountWaitAndUnmountSynchronization(t *testing.T) {
+	scratch := scratchtest.In(t, filepath.Join(".scratch", "mount-unmount-sync"))
+	ofs, err := ocifs.New(ocifs.WithWorkDir(filepath.Join(scratch, "work")), ocifs.WithPullPolicy(ocifs.PullNever))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ofs.Close()
+	st, _, _ := ofs.MountState(store.Internal{})
+
+	// 1. Concurrent Unmount + Wait: server.Unmount unblocks server.Wait before
+	// deregistration runs. Wait must stay blocked on unmountMu until Unmount
+	// finishes deregistration, and repeated Unmount calls must be idempotent.
+	id1, lock1, err := st.ClaimMount("sync-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateDir1, mountDir1, err := st.NewMountStateClaimed(id1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim1, err := st.RegisterMountRecordClaimed(t.Context(), id1, v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("a", 64)}, "", mountDir1, stateDir1, lock1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv1 := &fakeMountServer{
+		done:           make(chan struct{}),
+		unmountStarted: make(chan struct{}),
+		releaseUnmount: make(chan struct{}),
+	}
+	im1 := &ImageMount{st: st, id: id1, server: srv1, claim: claim1}
+
+	waitDone := make(chan error, 1)
+	go func() {
+		im1.Wait()
+		// As soon as Wait returns, deregistration must already be complete.
+		_, recErr := st.MountRecord(t.Context(), id1)
+		waitDone <- recErr
+	}()
+	unmountDone := make(chan error, 1)
+	go func() {
+		unmountDone <- im1.Unmount()
+	}()
+
+	// Wait until server.Unmount closed srv1.done (releasing server.Wait) while
+	// still holding unmountMu before deregistration.
+	<-srv1.unmountStarted
+	select {
+	case recErr := <-waitDone:
+		t.Fatalf("Wait returned before Unmount finished deregistration (record err=%v)", recErr)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(srv1.releaseUnmount)
+
+	if err := <-unmountDone; err != nil {
+		t.Fatalf("first Unmount: %v", err)
+	}
+	select {
+	case recErr := <-waitDone:
+		if !errors.Is(recErr, os.ErrNotExist) {
+			t.Fatalf("MountRecord immediately after Wait = %v, want os.ErrNotExist", recErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Wait did not return after Unmount")
+	}
+	if err := im1.Unmount(); err != nil {
+		t.Fatalf("second Unmount: %v", err)
+	}
+	if srv1.unmountCalls.Load() != 1 {
+		t.Fatalf("server.Unmount called %d times, want 1", srv1.unmountCalls.Load())
+	}
+
+	// 2. External unmount (server.Wait unblocks directly without Unmount):
+	// Wait deregisters the mount cleanly before returning.
+	id2, lock2, err := st.ClaimMount("sync-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateDir2, mountDir2, err := st.NewMountStateClaimed(id2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim2, err := st.RegisterMountRecordClaimed(t.Context(), id2, v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("b", 64)}, "", mountDir2, stateDir2, lock2, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv2 := &fakeMountServer{done: make(chan struct{})}
+	im2 := &ImageMount{st: st, id: id2, server: srv2, claim: claim2}
+	close(srv2.done)
+	im2.Wait()
+	if _, err := st.MountRecord(t.Context(), id2); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("MountRecord after external unmount = %v, want os.ErrNotExist", err)
+	}
+
+	// 3. Busy server.Unmount error preserves the mount row and held claim so a
+	// subsequent Unmount retry can succeed and deregister cleanly.
+	id3, lock3, err := st.ClaimMount("sync-3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateDir3, mountDir3, err := st.NewMountStateClaimed(id3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim3, err := st.RegisterMountRecordClaimed(t.Context(), id3, v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("c", 64)}, "", mountDir3, stateDir3, lock3, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv3 := &fakeMountServer{done: make(chan struct{})}
+	srv3.failOnce.Store(true)
+	im3 := &ImageMount{st: st, id: id3, server: srv3, claim: claim3}
+	if err := im3.Unmount(); err == nil || !strings.Contains(err.Error(), "device busy") {
+		t.Fatalf("busy Unmount = %v, want device busy error", err)
+	}
+	if _, err := st.MountRecord(t.Context(), id3); err != nil {
+		t.Fatalf("MountRecord lost after busy Unmount failure: %v", err)
+	}
+	if _, _, err := st.ClaimMount(id3); err == nil {
+		t.Fatal("mount claim released after busy Unmount failure")
+	}
+	if err := im3.Unmount(); err != nil {
+		t.Fatalf("retry Unmount: %v", err)
+	}
+	if _, err := st.MountRecord(t.Context(), id3); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("MountRecord after retry Unmount = %v, want os.ErrNotExist", err)
 	}
 }

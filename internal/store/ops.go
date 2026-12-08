@@ -212,7 +212,7 @@ func (s *Store) BeginOp(ctx context.Context, kind string, pins []v1.Hash, temps 
 	if err != nil {
 		return nil, fmt.Errorf("op %s claim: %w", id, err)
 	}
-	err = s.bk.db.UpdateContext(ctx, func(tx *pando.Tx) error {
+	err = s.bk.db.Update(ctx, func(tx *pando.Tx) error {
 		for _, p := range pins {
 			if cond, cerr := s.condemnedByLiveSweep(ctx, tx, p); cerr != nil {
 				return cerr
@@ -248,7 +248,7 @@ func (s *Store) EndOp(ctx context.Context, claim *OpClaim) error {
 	if claim == nil {
 		return nil
 	}
-	err := s.bk.db.UpdateContext(ctx, func(tx *pando.Tx) error {
+	err := s.bk.db.Update(ctx, func(tx *pando.Tx) error {
 		ks, err := tx.Tree(ksOps)
 		if err != nil {
 			return err

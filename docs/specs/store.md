@@ -130,9 +130,10 @@ is safe in one direction only: a re-mark re-derives first-seen
 conservatively later (extending retention, never shrinking safety), and
 a lost condemned set merely aborts an in-progress sweep.
 **Held-lock liveness** (every claim: `mounts` and `ops` rows, the ingest
-lease, a named upper's writable serve): a claim is alive exactly while
-its holder keeps an advisory file lock on the claim's lock file under
-`locks/` — `mount-<id>`, `upper-<name>`, `op-<id>`, `ingest`. The kernel
+lease, a named upper's writable serve, and per-digest verified-export
+serialization): a claim is alive exactly while its holder keeps an
+advisory file lock on the claim's lock file under `locks/` — `mount-<id>`,
+`upper-<name>`, `op-<id>`, `export-<algorithm>-<hex>`, `ingest`. The kernel
 releases the lock at process death (SIGKILL included), and any
 participant in the store's locking domain — the set of openers among
 whom the filesystem makes advisory locks conflict; one host's processes

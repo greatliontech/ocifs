@@ -225,7 +225,7 @@ func openBookkeeping(root string) (*bookkeeping, error) {
 		return nil, fmt.Errorf("bookkeeping keyspaces: %w", err)
 	}
 	if len(missing) > 0 {
-		if err := db.UpdateContext(context.Background(), func(tx *pando.Tx) error {
+		if err := db.Update(context.Background(), func(tx *pando.Tx) error {
 			cfg := bkTreeConfig()
 			for _, name := range missing {
 				if _, err := tx.CreateTree(name, cfg); err != nil && !errors.Is(err, pando.ErrTreeExists) {
@@ -321,7 +321,7 @@ func (b *bookkeeping) RefGet(ctx context.Context, ref name.Reference) (v1.Hash, 
 // to be: a row over a missing blob is the absence self-heal
 // re-derives or re-fetches (REQ-store-self-heal).
 func (b *bookkeeping) RefPut(ctx context.Context, ref name.Reference, hash v1.Hash) error {
-	return b.db.UpdateContext(ctx, func(tx *pando.Tx) error {
+	return b.db.Update(ctx, func(tx *pando.Tx) error {
 		// A root over a digest a live sweep is deleting must back
 		// out to acquisition (REQ-store-gc-safe): this write may
 		// run unleased (cached-content publication), so the
@@ -345,7 +345,7 @@ func (b *bookkeeping) RefPut(ctx context.Context, ref name.Reference, hash v1.Ha
 // for validation.
 func (b *bookkeeping) UpperBind(ctx context.Context, name string, base v1.Hash) (v1.Hash, error) {
 	var recorded v1.Hash
-	err := b.db.UpdateContext(ctx, func(tx *pando.Tx) error {
+	err := b.db.Update(ctx, func(tx *pando.Tx) error {
 		ks, err := tx.Tree(ksUppers)
 		if err != nil {
 			return err
@@ -398,7 +398,7 @@ const localImageVersion = 1
 // LocalImagePut records a committed image — the root that keeps it
 // reachable (REQ-store-gc-roots) until explicitly removed.
 func (b *bookkeeping) LocalImagePut(ctx context.Context, manifest v1.Hash, createdUnix int64) error {
-	return b.db.UpdateContext(ctx, func(tx *pando.Tx) error {
+	return b.db.Update(ctx, func(tx *pando.Tx) error {
 		// The row is a root: consult the condemned set like every
 		// root-publishing write (REQ-store-gc-safe). Commit holds
 		// the ingest lease here, which already excludes the sweep —

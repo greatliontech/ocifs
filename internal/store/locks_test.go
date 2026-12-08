@@ -52,11 +52,12 @@ func TestLocksTierCreatedAtInit(t *testing.T) {
 func TestClaimLockPaths(t *testing.T) {
 	s := &Store{path: "/store"}
 	for want, got := range map[string]string{
-		"/store/locks/mount-m1": s.mountLockPath("m1"),
-		"/store/locks/upper-u1": s.upperLockPath("u1"),
-		"/store/locks/op-op-x":  s.opLockPath("op-x"),
-		"/store/locks/ingest":   s.ingestLockPath(),
-		"/store/locks":          s.locksDir(),
+		"/store/locks/mount-m1":              s.mountLockPath("m1"),
+		"/store/locks/upper-u1":              s.upperLockPath("u1"),
+		"/store/locks/op-op-x":               s.opLockPath("op-x"),
+		"/store/locks/export-sha256-deadbee": s.exportLockPath(v1.Hash{Algorithm: "sha256", Hex: "deadbee"}),
+		"/store/locks/ingest":                s.ingestLockPath(),
+		"/store/locks":                       s.locksDir(),
 	} {
 		if got != filepath.FromSlash(want) {
 			t.Fatalf("path %q, want %q", got, want)
@@ -208,7 +209,9 @@ func TestLockTierSweep(t *testing.T) {
 
 	// Stranded, residue-free files: acquire-then-close leaves the
 	// unheld file a crash or refused registration would.
-	for _, p := range []string{s.mountLockPath("gone"), s.upperLockPath("gone"), filepath.Join(s.locksDir(), "probe-stranded")} {
+	strandedExport := s.exportLockPath(v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("aa", 32)})
+	heldExportPath := s.exportLockPath(v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("bb", 32)})
+	for _, p := range []string{s.mountLockPath("gone"), s.upperLockPath("gone"), strandedExport, filepath.Join(s.locksDir(), "probe-stranded")} {
 		l, err := oslock.TryAcquire(p)
 		if err != nil {
 			t.Fatal(err)
@@ -229,7 +232,7 @@ func TestLockTierSweep(t *testing.T) {
 	// undecodable to this binary — existence, not decodability,
 	// keeps the file.
 	foreign := append([]byte{mountRecVersion + 1}, encodeMountRecord(MountRecord{})[1:]...)
-	if err := s.bk.db.UpdateContext(ctx, func(tx *pando.Tx) error {
+	if err := s.bk.db.Update(ctx, func(tx *pando.Tx) error {
 		ks, err := tx.Tree(ksMounts)
 		if err != nil {
 			return err
@@ -243,16 +246,21 @@ func TestLockTierSweep(t *testing.T) {
 	} else {
 		l.Close()
 	}
-	// A held file: live, untouched.
+	// Held files: live, untouched.
 	held, err := oslock.TryAcquire(s.mountLockPath("livehold"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer held.Close()
+	heldExport, err := oslock.TryAcquire(heldExportPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer heldExport.Close()
 
 	s.sweepLockTier(ctx)
 
-	for _, gone := range []string{s.mountLockPath("gone"), s.upperLockPath("gone"), filepath.Join(s.locksDir(), "probe-stranded")} {
+	for _, gone := range []string{s.mountLockPath("gone"), s.upperLockPath("gone"), strandedExport, filepath.Join(s.locksDir(), "probe-stranded")} {
 		requireRetired(t, gone)
 	}
 	if _, err := os.Stat(s.mountLockPath("deferred")); err != nil {
@@ -263,6 +271,9 @@ func TestLockTierSweep(t *testing.T) {
 	}
 	if _, err := os.Stat(s.mountLockPath("livehold")); err != nil {
 		t.Fatalf("held lock file swept: %v", err)
+	}
+	if _, err := os.Stat(heldExportPath); err != nil {
+		t.Fatalf("held export lock file swept: %v", err)
 	}
 }
 

@@ -177,6 +177,12 @@ func readStringMap(r *binReader) (map[string]string, error) {
 	if n == 0 {
 		return nil, nil
 	}
+	// Each map entry encodes two varint length prefixes (at least 2 bytes), so
+	// reject impossibly large counts before allocating to prevent OOM panics on
+	// corrupt layeridx rows and trigger self-heal re-unpack.
+	if n > uint64(len(r.buf))/2 {
+		return nil, errBinTruncated
+	}
 	m := make(map[string]string, n)
 	for i := uint64(0); i < n; i++ {
 		k, err := r.str()
@@ -270,7 +276,7 @@ func (b *bookkeeping) LayerIdxGetBatch(ctx context.Context, digests []v1.Hash) (
 
 // LayerIdxPut publishes the index for layerDigest.
 func (b *bookkeeping) LayerIdxPut(ctx context.Context, layerDigest v1.Hash, l layer.Layer) error {
-	return b.db.UpdateContext(ctx, func(tx *pando.Tx) error {
+	return b.db.Update(ctx, func(tx *pando.Tx) error {
 		ks, err := tx.Tree(ksLayerIdx)
 		if err != nil {
 			return err

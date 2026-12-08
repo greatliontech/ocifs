@@ -20,12 +20,14 @@ import (
 	"io"
 	"math"
 	"os"
+	"sort"
 	"time"
 
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	fskit "github.com/greatliontech/fskit-go"
 
 	"github.com/greatliontech/ocifs/internal/projection"
+	"github.com/greatliontech/ocifs/internal/upper"
 )
 
 // Capabilities is the FSKit fidelity envelope (REQ-proj-fidelity):
@@ -54,6 +56,7 @@ func New(proj *projection.Projection, blobPath func(v1.Hash) string) *Volume {
 
 var _ fskit.Volume = (*Volume)(nil)
 var _ fskit.ReadWriter = (*Volume)(nil)
+var _ fskit.XattrHandler = (*Volume)(nil)
 
 // asEntry rejects items this volume never returned.
 func asEntry(item fskit.Item) (*projection.Entry, error) {
@@ -301,4 +304,40 @@ func (vol *Volume) Read(item fskit.Item, offset int64, buf []byte) (int, error) 
 
 func (vol *Volume) Write(item fskit.Item, offset int64, data []byte) (int, error) {
 	return 0, fskit.EROFS
+}
+
+// GetXattr serves recorded extended attributes from the base image header with
+// the reserved user.ocifs.* machinery namespace stripped (REQ-proj-fidelity).
+func (vol *Volume) GetXattr(item fskit.Item, name string) ([]byte, error) {
+	e, err := asEntry(item)
+	if err != nil {
+		return nil, err
+	}
+	h := e.Header()
+	v, ok := upper.PresentedBaseXattrs(&h)[name]
+	if !ok {
+		return nil, fskit.ENOATTR
+	}
+	return []byte(v), nil
+}
+
+// ListXattrs returns the sorted extended attribute names recorded on item,
+// excluding the reserved user.ocifs.* machinery namespace.
+func (vol *Volume) ListXattrs(item fskit.Item) ([]string, error) {
+	e, err := asEntry(item)
+	if err != nil {
+		return nil, err
+	}
+	h := e.Header()
+	xs := upper.PresentedBaseXattrs(&h)
+	names := make([]string, 0, len(xs))
+	for k := range xs {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	return names, nil
+}
+
+func (vol *Volume) SetXattr(item fskit.Item, name string, value []byte, policy fskit.XattrPolicy) error {
+	return fskit.EROFS
 }

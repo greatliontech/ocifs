@@ -53,6 +53,16 @@ func (m *Merged) baseVisibleBeneath(dir string) bool {
 // base-visible content (itself or beneath) returns ErrCrossDevice —
 // userspace falls back to copy-and-delete.
 func (m *Merged) Rename(srcDir *Node, srcName string, dstDir *Node, dstName string) error {
+	return m.rename(srcDir, srcName, dstDir, dstName, false)
+}
+
+// RenameNoReplace is Rename with POSIX RENAME_NOREPLACE semantics checked
+// atomically under wmu so a concurrent creator cannot race the existence test.
+func (m *Merged) RenameNoReplace(srcDir *Node, srcName string, dstDir *Node, dstName string) error {
+	return m.rename(srcDir, srcName, dstDir, dstName, true)
+}
+
+func (m *Merged) rename(srcDir *Node, srcName string, dstDir *Node, dstName string, noReplace bool) error {
 	if err := m.writable(); err != nil {
 		return err
 	}
@@ -76,6 +86,9 @@ func (m *Merged) Rename(srcDir *Node, srcName string, dstDir *Node, dstName stri
 	sp := src.Path()
 	dp := childPath(dstDir.path, dstName)
 	if sp == dp {
+		if noReplace {
+			return ErrExists
+		}
 		return nil
 	}
 	if strings.HasPrefix(dp, sp+"/") {
@@ -88,6 +101,9 @@ func (m *Merged) Rename(srcDir *Node, srcName string, dstDir *Node, dstName stri
 	}
 	if dstOK {
 		defer dst.Close()
+		if noReplace {
+			return ErrExists
+		}
 	}
 
 	srcBaseVisible := m.baseVisibleAt(sp)

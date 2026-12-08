@@ -14,6 +14,7 @@ import (
 
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/uuid"
+	"github.com/greatliontech/oslock"
 
 	"github.com/greatliontech/ocifs/internal/export"
 	"github.com/greatliontech/ocifs/internal/layer"
@@ -65,7 +66,7 @@ func (s *Store) Export(ctx context.Context, img *Image) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := s.materializeAt(ctx, view, final, img.Hash()); err != nil {
+	if err := s.materializeAt(ctx, view, final, img.Hash(), false); err != nil {
 		// Two exporters of one digest race benignly: the loser's
 		// rename fails against the winner's complete directory, and
 		// immutability makes the winner's tree the same tree.
@@ -132,6 +133,25 @@ func (s *Store) ExportVerified(ctx context.Context, img *Image) (string, error) 
 	final := filepath.Join(s.path, "exports", h.Algorithm, h.Hex)
 
 	presentInitial, cleanInitial, err := verifyExistingExport(ctx, final, view)
+	if err != nil {
+		return "", err
+	}
+	if presentInitial && cleanInitial {
+		return final, nil
+	}
+
+	// Serialize verify+condemn+swap per manifest digest so two concurrent
+	// ExportVerified callers racing on a dirty export cannot condemn and delete
+	// each other's freshly published pristine tree.
+	exportLock, err := oslock.Acquire(ctx, s.exportLockPath(h))
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = exportLock.Retire() }()
+
+	// Re-check under the per-digest lock: a peer that held exportLock ahead of
+	// us may have already published a pristine tree at final.
+	presentInitial, cleanInitial, err = verifyExistingExport(ctx, final, view)
 	if err != nil {
 		return "", err
 	}
@@ -246,12 +266,7 @@ func (s *Store) exportTo(ctx context.Context, view *layer.View, targetDir string
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	if verify {
-		if err := s.verifyCASBlobs(ctx, view); err != nil {
-			return err
-		}
-	}
-	return s.materializeAt(ctx, view, targetDir, pin)
+	return s.materializeAt(ctx, view, targetDir, pin, verify)
 }
 
 func (s *Store) verifyCASBlobs(ctx context.Context, view *layer.View) error {
@@ -313,26 +328,31 @@ func verifyCASFile(ctx context.Context, path string, want v1.Hash) error {
 // final and renames it into place, so a directory observable at the
 // final path is complete — a crash leaves no directory or a stale
 // temporary, never a partial tree (REQ-export-atomic).
-func (s *Store) materializeAt(ctx context.Context, view *layer.View, final string, pin v1.Hash) error {
+func (s *Store) materializeAt(ctx context.Context, view *layer.View, final string, pin v1.Hash, verify bool) error {
 	parent := filepath.Dir(final)
-	if err := os.MkdirAll(parent, 0o755); err != nil {
-		return err
-	}
 	uid, err := uuid.NewRandom()
 	if err != nil {
 		return err
 	}
 	tmp := filepath.Join(parent, ".export-"+uid.String())
 	// The op row pins the source image (a collection root while
-	// live) and owns the temporary — registered BEFORE the
-	// directory exists, so no window shows an unowned temporary to
-	// a concurrent debris sweep (REQ-store-gc-collect: every window
-	// sits inside a fence or a live ops row).
+	// live) and owns the temporary — registered BEFORE verification
+	// and BEFORE the directory exists, so CAS blobs stay pinned
+	// across verifyCASBlobs and no window shows an unowned temporary
+	// to a concurrent debris sweep.
 	opClaim, err := s.BeginOp(ctx, opKindExport, []v1.Hash{pin}, []string{tmp})
 	if err != nil {
 		return err
 	}
 	defer func() { _ = s.EndOp(context.WithoutCancel(ctx), opClaim) }()
+	if verify {
+		if err := s.verifyCASBlobs(ctx, view); err != nil {
+			return err
+		}
+	}
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		return err
+	}
 	if err := os.Mkdir(tmp, 0o755); err != nil {
 		return err
 	}

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/uuid"
 	"github.com/greatliontech/oslock"
 	"github.com/greatliontech/pando"
@@ -60,6 +61,13 @@ func (s *Store) upperLockPath(name string) string {
 // row and owned temporaries (REQ-store-bookkeeping ops clause).
 func (s *Store) opLockPath(id string) string {
 	return s.claimLockPath("op", id)
+}
+
+// exportLockPath serializes ExportVerified verification, condemnation, and
+// atomic replacement for a single manifest digest so concurrent racers cannot
+// condemn a freshly published pristine cached export.
+func (s *Store) exportLockPath(h v1.Hash) string {
+	return s.claimLockPath("export", h.Algorithm+"-"+h.Hex)
 }
 
 // ingestLockPath is the ingest lease itself — not a row at all

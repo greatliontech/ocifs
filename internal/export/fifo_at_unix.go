@@ -1,3 +1,5 @@
+//go:build linux || openbsd || netbsd
+
 package export
 
 import (
@@ -7,11 +9,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// mkfifo creates a FIFO node at name inside root. os.Root offers no
-// FIFO constructor, so the parent directory — itself reached through
-// the traversal-safe root handle — anchors an *at call; the final
-// component cannot traverse anything because mkfifoat never follows
-// it (it creates or fails).
+// mkfifo creates a FIFO node at name inside root. os.Root offers no FIFO
+// constructor, so the parent directory — reached through the traversal-safe
+// root handle — anchors an *at call. The final component cannot traverse
+// anything because mkfifoat never follows it.
 func mkfifo(root *os.Root, name string) error {
 	dir, err := root.Open(dirOf(name))
 	if err != nil {

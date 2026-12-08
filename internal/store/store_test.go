@@ -285,7 +285,7 @@ func deleteLayerIdxRow(t testing.TB, storeDir string, ld v1.Hash) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if err := db.UpdateContext(context.Background(), func(tx *pando.Tx) error {
+	if err := db.Update(context.Background(), func(tx *pando.Tx) error {
 		ks, err := tx.Tree(ksLayerIdx)
 		if err != nil {
 			return err
@@ -306,7 +306,7 @@ func writeLayerIdxRow(t testing.TB, storeDir string, ld v1.Hash, raw []byte) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if err := db.UpdateContext(context.Background(), func(tx *pando.Tx) error {
+	if err := db.Update(context.Background(), func(tx *pando.Tx) error {
 		ks, err := tx.Tree(ksLayerIdx)
 		if err != nil {
 			return err
@@ -326,7 +326,7 @@ func clearRefRows(t testing.TB, storeDir string) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if err := db.UpdateContext(context.Background(), func(tx *pando.Tx) error {
+	if err := db.Update(context.Background(), func(tx *pando.Tx) error {
 		ks, err := tx.Tree(ksRefs)
 		if err != nil {
 			return err
@@ -1076,7 +1076,7 @@ func TestLayerIndexBinaryRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db2.Close()
-	if err := db2.UpdateContext(context.Background(), func(tx *pando.Tx) error {
+	if err := db2.Update(context.Background(), func(tx *pando.Tx) error {
 		ks, err := tx.Tree(ksLayerIdx)
 		if err != nil {
 			return err
@@ -1310,7 +1310,7 @@ func TestPrePandoStoreRejected(t *testing.T) {
 		defer snap.Close()
 
 		// All 1 reader slots in db.lock are now pinned by snap; NewStore
-		// must fall back from db.View(ErrReadersFull) to UpdateContext.
+		// must fall back from db.View(ErrReadersFull) to Update.
 		s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
 		if err != nil {
 			t.Fatalf("NewStore failed when cross-process reader slots were full: %v", err)
@@ -1827,7 +1827,7 @@ func TestRootSetJudgesByLock(t *testing.T) {
 	}
 	t.Cleanup(claim.release)
 	foreign := append([]byte{mountRecVersion + 1}, encodeMountRecord(MountRecord{Owner: deadIdentity()})[1:]...)
-	if err := s.bk.db.UpdateContext(context.Background(), func(tx *pando.Tx) error {
+	if err := s.bk.db.Update(context.Background(), func(tx *pando.Tx) error {
 		ks, err := tx.Tree(ksMounts)
 		if err != nil {
 			return err
@@ -2025,7 +2025,7 @@ func writeRawOpRow(t testing.TB, storeDir, id string, raw []byte) error {
 		return err
 	}
 	defer db.Close()
-	return db.UpdateContext(context.Background(), func(tx *pando.Tx) error {
+	return db.Update(context.Background(), func(tx *pando.Tx) error {
 		ks, err := tx.Tree(ksOps)
 		if err != nil {
 			return err
@@ -2041,7 +2041,7 @@ func writeOpRow(t testing.TB, storeDir, id string, rec OpRecord) error {
 		return err
 	}
 	defer db.Close()
-	return db.UpdateContext(context.Background(), func(tx *pando.Tx) error {
+	return db.Update(context.Background(), func(tx *pando.Tx) error {
 		ks, err := tx.Tree(ksOps)
 		if err != nil {
 			return err

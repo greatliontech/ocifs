@@ -170,7 +170,7 @@ func decodeMountRecord(data []byte) (MountRecord, error) {
 
 // MountPut writes the mount's record.
 func (b *bookkeeping) MountPut(ctx context.Context, id string, rec MountRecord) error {
-	return b.db.UpdateContext(ctx, func(tx *pando.Tx) error {
+	return b.db.Update(ctx, func(tx *pando.Tx) error {
 		ks, err := tx.Tree(ksMounts)
 		if err != nil {
 			return err
@@ -231,7 +231,7 @@ func (b *bookkeeping) MountRowPresent(ctx context.Context, id string) (bool, err
 // residuals never races another field; republication is an
 // idempotent set.
 func (b *bookkeeping) MountUpdateReport(ctx context.Context, id string, rep projection.Report) error {
-	return b.db.UpdateContext(ctx, func(tx *pando.Tx) error {
+	return b.db.Update(ctx, func(tx *pando.Tx) error {
 		ks, err := tx.Tree(ksMounts)
 		if err != nil {
 			return err
@@ -271,7 +271,7 @@ func newMountRecord(image v1.Hash, upperName, mountpoint string) MountRecord {
 // DeleteMountRecord removes the mount's record — a failed mount
 // attempt leaves no row (REQ-store-mount-registry).
 func (s *Store) DeleteMountRecord(ctx context.Context, id string) error {
-	return s.bk.db.UpdateContext(ctx, func(tx *pando.Tx) error {
+	return s.bk.db.Update(ctx, func(tx *pando.Tx) error {
 		ks, err := tx.Tree(ksMounts)
 		if err != nil {
 			return err
@@ -412,7 +412,7 @@ func (s *Store) RegisterMountRecordArbitrated(ctx context.Context, id string, im
 // concurrent remount.
 func (s *Store) RegisterMountRecordClaimed(ctx context.Context, id string, image v1.Hash, upperName, mountpoint, cleanupStateDir string, mountLock, upper *oslock.Lock) (*MountClaim, error) {
 	claim := &MountClaim{mount: mountLock, upper: upper}
-	err := s.bk.db.UpdateContext(ctx, func(tx *pando.Tx) error {
+	err := s.bk.db.Update(ctx, func(tx *pando.Tx) error {
 		ks, err := tx.Tree(ksMounts)
 		if err != nil {
 			return err

@@ -178,7 +178,7 @@ func (s *Store) Collect(ctx context.Context, opts CollectOpts) (*GCResult, error
 	}
 	if len(succeededKeys)+len(failedKeys)+len(layerIdxItems) > 0 {
 		cleanCtx := context.WithoutCancel(ctx)
-		if uerr := s.bk.db.UpdateContext(cleanCtx, func(tx *pando.Tx) error {
+		if uerr := s.bk.db.Update(cleanCtx, func(tx *pando.Tx) error {
 			gcks, err := tx.Tree(ksGC)
 			if err != nil {
 				return err
@@ -224,7 +224,7 @@ func (s *Store) Collect(ctx context.Context, opts CollectOpts) (*GCResult, error
 				res.CollectedBlobs = append(res.CollectedBlobs, it.digest)
 			}
 			if len(succeededKeys)+len(layerIdxItems) > 0 {
-				_, _ = s.bk.db.CompactStep(64)
+				_, _ = s.bk.db.CompactStep(cleanCtx, 64)
 			}
 		}
 	}
@@ -741,7 +741,7 @@ func (s *Store) applyGrace(ctx context.Context, candidates []gcItem, grace time.
 	}
 	now := time.Now().Unix()
 	var due []gcItem
-	err := s.bk.db.UpdateContext(ctx, func(tx *pando.Tx) error {
+	err := s.bk.db.Update(ctx, func(tx *pando.Tx) error {
 		ks, err := tx.Tree(ksGC)
 		if err != nil {
 			return err
@@ -814,7 +814,7 @@ var condemnHook func()
 func (s *Store) condemn(ctx context.Context, sweepOp string, due []gcItem) ([]gcItem, []string, error) {
 	var out []gcItem
 	var deferredPaths []string
-	err := s.bk.db.UpdateContext(ctx, func(tx *pando.Tx) error {
+	err := s.bk.db.Update(ctx, func(tx *pando.Tx) error {
 		roots, foreignRows, err := s.rootSetTx(tx)
 		if err != nil {
 			return err
@@ -1197,7 +1197,7 @@ func (s *Store) reclaimDeadOps(ctx context.Context, res *GCResult) error {
 			l.Close()
 			continue
 		}
-		err := s.bk.db.UpdateContext(ctx, func(tx *pando.Tx) error {
+		err := s.bk.db.Update(ctx, func(tx *pando.Tx) error {
 			ks, err := tx.Tree(ksOps)
 			if err != nil {
 				return err
@@ -1303,7 +1303,7 @@ func (s *Store) gcRowHygiene(ctx context.Context, candidates []gcItem) error {
 	for _, c := range candidates {
 		cand[c.key()] = true
 	}
-	return s.bk.db.UpdateContext(ctx, func(tx *pando.Tx) error {
+	return s.bk.db.Update(ctx, func(tx *pando.Tx) error {
 		ks, err := tx.Tree(ksGC)
 		if err != nil {
 			return err

@@ -544,7 +544,7 @@ func writeRawMountRow(t testing.TB, storeDir, id string, raw []byte) error {
 		return err
 	}
 	defer db.Close()
-	return db.UpdateContext(context.Background(), func(tx *pando.Tx) error {
+	return db.Update(context.Background(), func(tx *pando.Tx) error {
 		ks, err := tx.Tree(ksMounts)
 		if err != nil {
 			return err
@@ -744,7 +744,7 @@ func TestCondemnMarksUnderWriteGrant(t *testing.T) {
 		// holds (pando's serialized committer). Never remove.
 		short, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 		defer cancel()
-		hookErr = s.bk.db.UpdateContext(short, func(tx *pando.Tx) error { return nil })
+		hookErr = s.bk.db.Update(short, func(tx *pando.Tx) error { return nil })
 	}
 	defer func() { markHook = nil }()
 
@@ -987,7 +987,7 @@ func writeGCRow(t testing.TB, storeDir, key string, val []byte) error {
 		return err
 	}
 	defer db.Close()
-	return db.UpdateContext(context.Background(), func(tx *pando.Tx) error {
+	return db.Update(context.Background(), func(tx *pando.Tx) error {
 		ks, err := tx.Tree(ksGC)
 		if err != nil {
 			return err
@@ -1647,7 +1647,7 @@ func TestCondemnSeesSameBatchOpTemps(t *testing.T) {
 	releaseBlocker := make(chan struct{})
 	blockerDone := make(chan error, 1)
 	go func() {
-		blockerDone <- s.bk.db.Update(func(*pando.Tx) error {
+		blockerDone <- s.bk.db.Update(context.Background(), func(*pando.Tx) error {
 			close(inBlocker)
 			<-releaseBlocker
 			return nil
@@ -1662,7 +1662,7 @@ func TestCondemnSeesSameBatchOpTemps(t *testing.T) {
 
 	opDone := make(chan error, 1)
 	go func() {
-		opDone <- s.bk.db.UpdateContext(ctx, func(tx *pando.Tx) error {
+		opDone <- s.bk.db.Update(ctx, func(tx *pando.Tx) error {
 			ks, err := tx.Tree(ksOps)
 			if err != nil {
 				return err
@@ -1742,7 +1742,7 @@ func TestDeferredForeignDeadMountStateSurvivesCollect(t *testing.T) {
 		Mountpoint: filepath.Join(stateDir, "mnt"),
 	})
 	raw[0] = mountRecVersion + 1
-	if err := s.bk.db.UpdateContext(context.Background(), func(tx *pando.Tx) error {
+	if err := s.bk.db.Update(context.Background(), func(tx *pando.Tx) error {
 		ks, err := tx.Tree(ksMounts)
 		if err != nil {
 			return err

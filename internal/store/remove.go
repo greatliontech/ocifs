@@ -24,7 +24,7 @@ func (s *Store) RemoveRef(ctx context.Context, refStr string) error {
 	if err != nil {
 		return err
 	}
-	err = s.bk.db.UpdateContext(ctx, func(tx *pando.Tx) error {
+	err = s.bk.db.Update(ctx, func(tx *pando.Tx) error {
 		ks, err := tx.Tree(ksRefs)
 		if err != nil {
 			return err
@@ -104,7 +104,7 @@ func (s *Store) liveMounts(tx *pando.Tx) (liveMounts, error) {
 // live mount serves is refused, as is one a live mount row this
 // version cannot read may serve.
 func (s *Store) RemoveImage(ctx context.Context, manifest v1.Hash) error {
-	err := s.bk.db.UpdateContext(ctx, func(tx *pando.Tx) error {
+	err := s.bk.db.Update(ctx, func(tx *pando.Tx) error {
 		live, err := s.liveMounts(tx)
 		if err != nil {
 			return err
@@ -173,7 +173,7 @@ func (s *Store) RemoveUpper(ctx context.Context, upperName string) error {
 	if err != nil {
 		return fmt.Errorf("upper %q claim: %w", upperName, err)
 	}
-	err = s.bk.db.UpdateContext(ctx, func(tx *pando.Tx) error {
+	err = s.bk.db.Update(ctx, func(tx *pando.Tx) error {
 		ks, err := tx.Tree(ksUppers)
 		if err != nil {
 			return err
@@ -211,7 +211,7 @@ func (s *Store) RemoveUpper(ctx context.Context, upperName string) error {
 // bindings: they are the explicit act's to remove.
 func (s *Store) RemoveAll(ctx context.Context) ([]v1.Hash, error) {
 	var kept []v1.Hash
-	err := s.bk.db.UpdateContext(ctx, func(tx *pando.Tx) error {
+	err := s.bk.db.Update(ctx, func(tx *pando.Tx) error {
 		kept = nil
 		live, err := s.liveMounts(tx)
 		if err != nil {
