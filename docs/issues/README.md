@@ -26,8 +26,7 @@
   `gc_transition_test.go`, and portable `export_test.go` are ungated
   using `requireRetired` (with Unix-only export tests in
   `export_unix_test.go`) and cross-compile for darwin and windows.
-  Lands: when they execute green on the windows and darwin CI rows after
-  `docs/issues/public-pando-oslock-release.md`.
+  Lands: when they execute green on the windows and darwin CI rows.
 - `docs/issues/projfs-fskit-write-arms.md` — writable mounts are
   FUSE-only, and the ProjFS/FSKit backends need write-engine glue plus
   platform fidelity mechanics. Lands: per backend, when its platform
@@ -51,8 +50,3 @@
   against a daemon using the containerd image store loads an
   `OCILayout` archive and its reported ID is compared with the
   manifest digest returned, the log banked beside the issue.
-- `docs/issues/public-pando-oslock-release.md` — local `main` depends on
-  sibling checkouts of unpublished `oslock` and private `pando` (`xaes`)
-  via local `replace` directives, so `ocifs` commits stay local until
-  those modules are published on GitHub. Lands: user trigger when
-  `oslock`, `xaes`, and `pando` are ready to be published.

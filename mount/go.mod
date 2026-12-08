@@ -15,20 +15,12 @@ require (
 	pgregory.net/rapid v1.3.0
 )
 
-replace (
-	github.com/greatliontech/ocifs => ..
-	github.com/greatliontech/oslock => ../../oslock
-	github.com/greatliontech/pando => ../../pando
-)
-
 require (
 	github.com/Microsoft/go-winio v0.6.2 // indirect
 	github.com/docker/cli v29.7.2+incompatible // indirect
 	github.com/docker/docker-credential-helpers v0.9.3 // indirect
 	github.com/google/uuid v1.6.0 // indirect
-	github.com/greatliontech/hamt v0.1.2 // indirect
-	github.com/greatliontech/pando v0.1.1 // indirect
-	github.com/greatliontech/xaes v0.1.0 // indirect
+	github.com/greatliontech/gmdb v0.5.4 // indirect
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
 	github.com/klauspost/compress v1.19.2 // indirect
 	github.com/klauspost/cpuid/v2 v2.2.10 // indirect

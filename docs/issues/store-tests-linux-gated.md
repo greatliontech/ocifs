@@ -6,7 +6,7 @@ export tests now live in `export_unix_test.go` under `//go:build unix`)
 and all retired lock-file assertions in `gc_test.go` now go through
 `requireRetired`. Cross-compilation passes for linux, darwin, freebsd,
 and windows, while live execution on the macOS and Windows CI rows
-awaits publication of `pando` and `oslock`.
+awaits the next CI run on `main`.
 
 Lands: when the ungated store GC and export tests execute green on the
-windows and darwin CI rows after `docs/issues/public-pando-oslock-release.md`.
+windows and darwin CI rows.

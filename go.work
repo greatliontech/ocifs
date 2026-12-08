@@ -4,8 +4,3 @@ use (
 	.
 	./mount
 )
-
-replace (
-	github.com/greatliontech/oslock => ../oslock
-	github.com/greatliontech/pando => ../pando
-)
