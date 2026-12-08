@@ -9,13 +9,13 @@ beside this issue.
 
 `Image.Archive` (`docs/specs/api.md` REQ-api-archive) states that the
 containerd image store names a loaded image by its manifest's
-digest, the one the OCI layout's index names; the classic store's
+digest, the one the OCI layout's index names. The classic store's
 form and identity were witnessed on a daemon (overlay2, Docker
 29.8.1: a hand-made docker-archive loaded, `Loaded image ID:` the
-configuration's digest), the containerd store's only reasoned from
-how that store imports a layout. The descriptor the index carries
-names the image's platform from its configuration; whether that
+configuration's digest), while the containerd store's is only reasoned
+from how that store imports a layout. The descriptor the index carries
+names the image's platform from its configuration, and whether that
 store's load filters by platform or names the image otherwise is
 what the witness settles. A mismatch is no silent fault for a
-consumer that holds the reported ID to the digest returned, as pb's
-docker runner does: the run refuses, naming both.
+consumer that holds the reported ID to the digest returned: the load
+check refuses, naming both.

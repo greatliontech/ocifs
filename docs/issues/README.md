@@ -1,7 +1,7 @@
 # Issues
 
 - `docs/issues/fskit-darwin-validation.md` — the FSKit backend's
-  portable core is linux-pinned; the platform half (signed appex,
+  portable core is linux-pinned, while the platform half (signed appex,
   bridge dispatch, orchestrated mount) awaits a darwin Tier-2 run.
   Lands: when the darwin mount validation reports back and its
   findings are dispositioned.
@@ -29,7 +29,7 @@
   Lands: when they execute green on the windows and darwin CI rows after
   `docs/issues/public-pando-oslock-release.md`.
 - `docs/issues/projfs-fskit-write-arms.md` — writable mounts are
-  FUSE-only; the ProjFS/FSKit backends need write-engine glue plus
+  FUSE-only, and the ProjFS/FSKit backends need write-engine glue plus
   platform fidelity mechanics. Lands: per backend, when its platform
   validation findings are dispositioned and a writable mount there
   is first needed.
@@ -42,7 +42,7 @@
 - `docs/issues/concurrent-test-runs-collide-on-scratch-paths.md` —
   deterministic scratch paths make concurrent same-package test runs
   mutually destructive (tree removal and stale-mount reaping hit the
-  other run's live state); two incidents recorded, oslock now offers
+  other run's live state). Two incidents are recorded, and oslock now offers
   the fix mechanism. Lands: user decision.
 - `docs/issues/oci-layout-identity-unwitnessed.md` — the OCI layout's
   identity under the containerd image store (the manifest's digest,

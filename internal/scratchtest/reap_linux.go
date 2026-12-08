@@ -33,7 +33,7 @@ func MountTable(base string) ([]string, error) {
 
 // reapMounts lazily detaches every mount whose mountpoint lies under
 // (or is) dir, then verifies none remain. A test process killed
-// mid-mount leaves kernel FUSE mounts whose server is gone; any path
+// mid-mount leaves kernel FUSE mounts whose server is gone. Any path
 // operation on such a mountpoint blocks in the kernel until the
 // connection dies (a leaked fd holder can keep it alive
 // indefinitely), so the sweep consults only the mount table — it
@@ -53,7 +53,7 @@ func reapMounts(dir string) error {
 	// shallowest target's path traverses only plain directories,
 	// and its lazy detach takes the whole subtree with it. The
 	// tolerance below then treats detached-with-parent children as
-	// success; the post-loop verification is the contract.
+	// success. The post-loop verification is the contract.
 	sort.Slice(targets, func(i, j int) bool { return len(targets[i]) < len(targets[j]) })
 	for _, mp := range targets {
 		derr := detach(mp)
@@ -61,7 +61,7 @@ func reapMounts(dir string) error {
 			continue
 		}
 		// A child already taken out by its parent's recursive lazy
-		// detach is success; only a mount still in the table is a
+		// detach is success. Only a mount still in the table is a
 		// failure.
 		still, err := mountTable(base)
 		if err != nil {
@@ -114,7 +114,7 @@ func canonicalBase(dir string) (string, error) {
 		// base (a dir holding a mount is not removable) — the
 		// unresolved path is then safely equivalent. Any other
 		// resolution failure would silently forgo canonicalization
-		// and could miss a stale mount; surface it instead.
+		// and could miss a stale mount. Surface it instead.
 		if os.IsNotExist(err) {
 			return abs, nil
 		}

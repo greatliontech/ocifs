@@ -52,7 +52,7 @@ type shared struct {
 }
 
 // node serves one projected entry. All state lives in the immutable
-// kernel; nodes are stateless views over it.
+// kernel. Nodes are stateless views over it.
 type node struct {
 	fs.Inode
 	s *shared

@@ -21,7 +21,7 @@ import (
 )
 
 // Writer accumulates a pending file. Exactly one of Commit or Abort
-// must be called; both close the temporary.
+// must be called, and both close the temporary.
 type Writer struct {
 	f *os.File
 }
@@ -64,7 +64,7 @@ func (w *Writer) CommitNew(path string, perm os.FileMode) error {
 		return err
 	}
 	linkErr := os.Link(w.f.Name(), path)
-	// The temporary's name goes after the link; where the platform
+	// The temporary's name goes after the link. Where the platform
 	// refuses (windows, the one file now open under its published
 	// name by a reader with no delete sharing), the publication stands
 	// and the dot-temporary is an inert second name the orphan sweep
@@ -74,7 +74,7 @@ func (w *Writer) CommitNew(path string, perm os.FileMode) error {
 }
 
 // prepare fsyncs, sets permissions, closes the temporary, and creates
-// path's parent directories; on failure the temporary is removed.
+// path's parent directories. On failure the temporary is removed.
 func (w *Writer) prepare(path string, perm os.FileMode) error {
 	if err := w.f.Sync(); err != nil {
 		w.Abort()
@@ -109,8 +109,8 @@ func Write(path string, r io.Reader, perm os.FileMode) error {
 }
 
 // WriteNew publishes r's bytes at path atomically unless path
-// already exists; then nothing is written and the error satisfies
-// errors.Is(err, fs.ErrExist).
+// already exists. When path exists, nothing is written and the error
+// satisfies errors.Is(err, fs.ErrExist).
 func WriteNew(path string, r io.Reader, perm os.FileMode) error {
 	return write(path, r, perm, (*Writer).CommitNew)
 }

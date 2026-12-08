@@ -63,7 +63,7 @@ import (
 type Error = export.Error
 
 // ErrPreLayoutStore reports a work directory written by an ocifs
-// version predating the tiered store layout; its blobs/ tier mixed
+// version predating the tiered store layout. Its blobs/ tier mixed
 // layer indexes into the content keyspace, so it cannot be adopted.
 // The store is a cache: delete the directory (safe with no live
 // mounts) and re-pull.
@@ -82,7 +82,7 @@ const ErrPreDatabaseStore Error = "work directory holds a pre-database ocifs sto
 const ErrPrePandoStore Error = "work directory holds a pre-pando bookkeeping database; delete it and re-pull"
 
 // errIncomplete classifies the read-only assembly pass finding local
-// state missing or unreadable; the caller retries with a mutating
+// state missing or unreadable. The caller retries with a mutating
 // pass that may fetch and unpack. Never returned by a mutating pass.
 const errIncomplete Error = "store state incomplete"
 
@@ -94,12 +94,12 @@ type Store struct {
 	bk              *bookkeeping
 	cas             *cas.CAS
 	ociDir          string
-	// transport overrides the registry transport when non-nil; the
-	// injection seam that lets the test harness serve a registry
+	// transport overrides the registry transport when non-nil, serving
+	// as the injection seam that lets the test harness serve a registry
 	// in-process with no sockets.
 	transport http.RoundTripper
-	// verifier is the consumer's verification hook; nil means no
-	// verification and every resolvable image is served
+	// verifier is the consumer's verification hook. When nil, no
+	// verification runs and every resolvable image is served
 	// (verification-seam.md REQ-seam-optional).
 	verifier Verifier
 
@@ -112,9 +112,9 @@ type Store struct {
 	ingestMu      *sync.Mutex
 	ingestLockKey string
 	ingestClosed  sync.Once
-	// autoGC and gcGrace configure automatic collection
-	// (REQ-store-gc-collect); construction-time knobs
-	// (api.md REQ-api-construction).
+	// autoGC and gcGrace are construction-time knobs
+	// (api.md REQ-api-construction) configuring automatic collection
+	// (REQ-store-gc-collect).
 	autoGC              bool
 	gcGrace             time.Duration
 	verifyCachedExports bool
@@ -214,12 +214,12 @@ type Config struct {
 	// A nil Verifier disables the verification seam
 	// (verification-seam.md REQ-seam-optional).
 	Verifier Verifier
-	// AutoGC turns automatic collection on; GCGrace is the grace it
+	// AutoGC turns automatic collection on. GCGrace is the grace it
 	// collects under, consulted by nothing else. Unset, the store
 	// collects nothing on its own.
 	AutoGC  bool
 	GCGrace time.Duration
-	// Transport carries every registry round trip; nil is the
+	// Transport carries every registry round trip. A nil value uses the
 	// registry client's own transport, which wraps a given one for
 	// its retries as well.
 	Transport http.RoundTripper
@@ -230,7 +230,7 @@ type Config struct {
 	VerifyCachedExports bool
 }
 
-// NewStore opens or creates the store at cfg.Path; a Config naming
+// NewStore opens or creates the store at cfg.Path. A Config naming
 // no pull policy is refused.
 func NewStore(cfg Config) (*Store, error) {
 	if err := checkPolicy(cfg.PullPolicy); err != nil {
@@ -348,7 +348,7 @@ func NewStore(cfg Config) (*Store, error) {
 // NewMountState creates the per-mount state directory mounts/<id> —
 // the mount's bookkeeping beside its mnt/ mountpoint subdirectory
 // (REQ-store-layout), a sibling layout so a live mount cannot shadow
-// its own state. An empty id draws a random one; a supplied id must
+// its own state. An empty id draws a random one. A supplied id must
 // be a single path element — no separators, not "." or ".." — so no
 // id can place the state outside the mounts/ tier
 // (api.md REQ-api-mount-id).
@@ -424,7 +424,7 @@ func validMountID(id string) bool {
 
 // BlobPath returns the on-disk path of the content-CAS blob a
 // unified-view entry names by digest. The blob may not exist if the
-// store was damaged; consumers surface read errors.
+// store was damaged. Consumers surface read errors.
 func (s *Store) BlobPath(h v1.Hash) string {
 	return s.cas.Path(h)
 }
@@ -433,11 +433,11 @@ func (s *Store) BlobPath(h v1.Hash) string {
 // given, its digest identity when the reference is digest-form (the
 // digest is then the resolution — no policy, no network), and the
 // platform with its explicitness (nil platform at the API boundary
-// means the configured default; only explicit requests constrain a
+// means the configured default, only explicit requests constrain a
 // direct manifest).
 type request struct {
-	// ref parses the reference as the consumer requested it;
-	// ref.String() returns that original spelling — the seam's
+	// ref parses the reference as the consumer requested it.
+	// Calling ref.String() returns that original spelling — the seam's
 	// Reference input (verification-seam.md REQ-seam-input) — while
 	// name resolution uses the parsed form.
 	ref      name.Reference
@@ -535,7 +535,7 @@ func (s *Store) Resolve(ctx context.Context, imageRef string) (v1.Hash, error) {
 // itself alone (REQ-api-resolve): a consumer re-resolving a reference
 // it holds cached asks Always of the one call. A store held at Never
 // is its consumer's word that it dials for nothing, so a call asks
-// nothing past it; a value that is none of the three is refused.
+// nothing past it. A value that is none of the three is refused.
 func (s *Store) ResolveUnder(ctx context.Context, imageRef string, policy PullPolicy) (v1.Hash, error) {
 	if err := checkPolicy(policy); err != nil {
 		return emptyHash, err
@@ -567,7 +567,7 @@ func (s *Store) imageAttempt(ctx context.Context, req request, lg *leaseGuard) (
 	}
 
 	// The verification seam sits between top-level resolution and any
-	// materialization for this request (REQ-seam-position); a
+	// materialization for this request (REQ-seam-position). A
 	// rejection returns before assemble touches layer content and
 	// before the reference-cache record below (REQ-seam-abort).
 	if err := s.verify(ctx, req, top, lg); err != nil {
@@ -780,7 +780,7 @@ func (s *Store) assemble(ctx context.Context, req request, top v1.Hash, f *fetch
 		return nil, fmt.Errorf("manifest %s: %w", child, err)
 	}
 	// A descriptor without a digest would resolve to the blob tier's
-	// directory itself; reject the malformed manifest outright.
+	// directory itself. Reject the malformed manifest outright.
 	if m.Config.Digest.Algorithm == "" || m.Config.Digest.Hex == "" {
 		return nil, fmt.Errorf("manifest %s: config descriptor has no digest", child)
 	}
@@ -800,7 +800,7 @@ func (s *Store) assemble(ctx context.Context, req request, top v1.Hash, f *fetch
 	}
 
 	// Only an explicit platform constrains a direct manifest
-	// (REQ-store-platform-strict); an index child was already
+	// (REQ-store-platform-strict). An index child was already
 	// selected by its index descriptor.
 	if topKind == kindManifest && req.explicit {
 		if !configMatchesPlatform(req.platform, conf) {
@@ -897,7 +897,7 @@ func (s *Store) ociBlobPath(h v1.Hash) string {
 
 // ensureManifest returns the manifest-or-index bytes at h from oci/,
 // fetching and retaining them by digest when absent and the pass may
-// mutate. The registry's manifest endpoint serves them; the fetch is
+// mutate. The registry's manifest endpoint serves them. The fetch is
 // digest-verified before anything is written
 // (REQ-store-ingest-verified).
 func (s *Store) ensureManifest(ctx context.Context, f *fetcher, h v1.Hash) ([]byte, error) {
@@ -1085,7 +1085,7 @@ func (s *Store) appendDescriptor(desc v1.Descriptor) error {
 }
 
 // blobsPresent reports whether every content blob a layer index
-// names exists in the CAS; a false answer is a self-heal trigger.
+// names exists in the CAS. A false answer is a self-heal trigger.
 func (s *Store) blobsPresent(l layer.Layer) bool {
 	for _, e := range l {
 		if e.Digest == (v1.Hash{}) {
@@ -1100,7 +1100,7 @@ func (s *Store) blobsPresent(l layer.Layer) bool {
 
 // unpackLayer extracts the retained compressed layer at ld into the
 // content CAS and publishes its layer index, returning the recorded
-// entries. Serves both ingest and self-heal; the caller has ensured
+// entries. Serves both ingest and self-heal. The caller has ensured
 // the oci/ blob exists. Compression is detected from the bytes
 // (gzip, zstd, or none), not the manifest's media type — the digest
 // already fixed the bytes, and the bytes carry their own framing.
@@ -1169,7 +1169,7 @@ func (s *Store) extractTar(ctx context.Context, r io.Reader) (layer.Layer, error
 
 // Close releases the store's coordination resources — the
 // bookkeeping database's reader slots and writer coordination.
-// Content tiers need no closing; a store left open until process
+// Content tiers need no closing. A store left open until process
 // exit is crash-safe by the database's own contract.
 func (s *Store) Close() error {
 	if s == nil {

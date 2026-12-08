@@ -1,7 +1,3 @@
-// Package mount serves OCI images acquired by github.com/greatliontech/ocifs
-// as live read-only or writable filesystem projections (FUSE on Linux,
-// appex-mediated FSKit on macOS, ProjFS on Windows; docs/specs/projection.md,
-// docs/specs/writable.md, docs/specs/api.md).
 package mount
 
 import (
@@ -66,7 +62,7 @@ type ImageMount struct {
 	upperDir   string
 	upperName  string
 	// upperRoot is the resolved upper the mount serves ("" for a
-	// read-only mount); the named upper's one-writable-mount
+	// read-only mount). The named upper's one-writable-mount
 	// arbitration is the upper claim lock inside claim.
 	upperRoot string
 	// claim is the mount's held claim (store.md held-lock
@@ -167,7 +163,7 @@ func WithContext(ctx context.Context) Option {
 	}
 }
 
-// WithPlatform mounts an explicit platform; selection semantics
+// WithPlatform mounts an explicit platform. Selection semantics
 // match ocifs.PullWithPlatform.
 func WithPlatform(p v1.Platform) Option {
 	return func(s *mountSettings) {
@@ -176,7 +172,7 @@ func WithPlatform(p v1.Platform) Option {
 }
 
 // WithUpperDir serves the writable merged projection over a
-// caller-supplied upper directory (writable.md); the upper outlives
+// caller-supplied upper directory (writable.md). The upper outlives
 // the mount — unmount leaves it intact for remounting or commit
 // (REQ-api-mount-writable).
 func WithUpperDir(dir string) Option {
@@ -187,7 +183,7 @@ func WithUpperDir(dir string) Option {
 
 // WithNamedUpper serves the writable merged projection over a
 // store-managed upper, created on first use and bound to the mounted
-// image's digest; a mount against a different base is refused
+// image's digest. A mount against a different base is refused
 // (REQ-api-mount-writable, REQ-writable-base-binding).
 func WithNamedUpper(name string) Option {
 	return func(s *mountSettings) {

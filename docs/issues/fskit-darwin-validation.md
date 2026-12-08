@@ -20,7 +20,7 @@ experiment: the binding's bootstrap and ocifs's module together.
 To validate, on macOS 15.4+ with a paid Apple Developer team:
 
 1. Register an app group and adjust the group id in
-   `packaging/darwin/*-entitlements.plist`; provision an App ID with
+   `packaging/darwin/*-entitlements.plist`. Provision an App ID with
    the FSKit Module capability for `tech.greatlion.ocifs.OcifsFS` —
    and enable the App Groups capability on BOTH App IDs (host and
    extension) and their profiles: the host app carries the group
@@ -32,7 +32,7 @@ To validate, on macOS 15.4+ with a paid Apple Developer team:
    install per the script's closing instructions, enable the
    extension in System Settings.
 3. Pull an image with the CLI using a work directory inside the
-   group container, then mount and read through the volume; capture
+   group container, then mount and read through the volume. Capture
    the appex's stderr (Console.app) and report everything observed.
 4. Also mount once with a deliberately case-mismatched mountpoint
    path (e.g. `MNT` for an on-disk `mnt` on case-insensitive APFS):
@@ -48,7 +48,7 @@ FSKit appex — registrant death releases the claim and a sweeper
 would reclaim state under a live appex serve. The identity scheme
 this replaced judged the same registrant, so nothing regressed,
 but the spec's held-lock model assumes claim holder = serving
-process; darwin needs the claim held by (or handed to) the appex,
+process. Darwin needs the claim held by (or handed to) the appex,
 or a spec-stated exception.
 
 Lands: when the darwin mount validation reports back and its

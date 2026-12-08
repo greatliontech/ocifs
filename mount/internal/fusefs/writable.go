@@ -46,14 +46,14 @@ type wshared struct {
 
 	// mu is a leaf lock protecting nodes (never acquires any other lock).
 	// Weak pointers avoid retaining a wnode discarded by go-fuse's addNewNode
-	// on a Lookup/Forget race; live inodes remain rooted by go-fuse itself.
+	// on a Lookup/Forget race. Live inodes remain rooted by go-fuse itself.
 	mu    sync.Mutex
 	nodes map[fs.StableAttr]weak.Pointer[wnode]
 }
 
 // wnode serves one presented entry of the merge. n is the current
-// point-in-time presentation, re-pointed under mu after mutation;
-// open handles register here so a copy-up can swap their backing.
+// point-in-time presentation, re-pointed under mu after mutation.
+// Open handles register here so a copy-up can swap their backing.
 type wnode struct {
 	fs.Inode
 	s       *wshared
@@ -263,7 +263,7 @@ var _ = (fs.NodeOnForgetter)((*wnode)(nil))
 func (w *wnode) OnForget() {
 	// If go-fuse revived this inode between removeRefInner and OnForget (for
 	// instance via a racing Lookup/Link), preserve its live pin and registry
-	// entry; a subsequent Forget will call OnForget again.
+	// entry. A subsequent Forget will call OnForget again.
 	if w.mounted.Load() && !w.Forgotten() {
 		return
 	}
@@ -395,7 +395,7 @@ func (w *wnode) newChild(ctx context.Context, name string, n *projection.Node, o
 			if existing := w.s.nodes[sa].Value(); existing != nil && existing != cn {
 				w.s.mu.Unlock()
 				if existing.repointIfLive(n) {
-					// cn was never exposed to go-fuse's identity table;
+					// cn was never exposed to go-fuse's identity table, and
 					// existing now owns n and its upper pin.
 					cn.mu.Lock()
 					cn.n = nil
@@ -695,7 +695,7 @@ func (w *wnode) Setattr(ctx context.Context, fh fs.FileHandle, in *fuse.SetAttrI
 				return errno(err)
 			}
 			// Unlinked: attrs served from the descriptor where live
-			// (size, times via the pin); mode/owner of an unlinked file
+			// (size, times via the pin). Mode/owner of an unlinked file
 			// are best-effort in the reply.
 		}
 	}
@@ -884,7 +884,7 @@ func (w *wnode) Link(ctx context.Context, target fs.InodeEmbedder, name string, 
 	}
 	// The link target migrated to the shared upper-born identity
 	// (REQ-writable-hardlink): re-resolve it so its node carries the
-	// new ID; the kernel re-looks-up on its own cadence.
+	// new ID. The kernel re-looks-up on its own cadence.
 	_ = tn.refresh()
 	return w.newChild(ctx, name, n, out, false), fs.OK
 }

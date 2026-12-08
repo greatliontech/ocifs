@@ -21,8 +21,8 @@ import (
 // dialect steps whose orderings keep each crash prefix a coherent
 // tree (REQ-writable-crash), followed by an exact incremental index
 // update — the index stays a cache a fresh Walk reproduces
-// (REQ-proj-upper-truth; the property test asserts the equality).
-// Writes serialize on wmu; index updates take mu.Lock briefly so
+// (REQ-proj-upper-truth, the property test asserts the equality).
+// Writes serialize on wmu. Index updates take mu.Lock briefly so
 // readers never block on write-path I/O.
 
 // writeState is present on writable merges only.
@@ -314,7 +314,7 @@ func (m *Merged) restoreSpineTimes(made []string, skip string) error {
 // content from the CAS, recorded attributes preserved, overrides
 // where the host refuses — atomically: the published node appears
 // fully formed or not at all. limit caps copied file bytes (for
-// truncate); < 0 copies everything.
+// truncate), and a negative limit copies everything.
 func (m *Merged) copyUpEntry(p string, ve *Entry, limit int64) error {
 	h := ve.Header()
 	xattrs := upper.PresentedBaseXattrs(&h)
@@ -369,7 +369,7 @@ func (m *Merged) copyUpEntry(p string, ve *Entry, limit int64) error {
 }
 
 // ensureUpper copies a presented entry up if the upper does not
-// hold it yet, spine included; idempotent. Returns whether a
+// hold it yet, spine included, idempotent. Returns whether a
 // copy-up happened and the spine dirs made.
 func (m *Merged) ensureUpper(p string, limit int64) (bool, []string, error) {
 	if _, ok, err := upper.Stat(m.upperRoot, p); err != nil {
@@ -406,7 +406,7 @@ func (m *Merged) finishOp(made []string, skipTime string, paths ...string) error
 // Create publishes an empty regular file at name under dir and
 // returns the node plus an open read-write handle on the upper
 // file. The parent directory's natural new modification time is
-// kept (POSIX); other spine dirs restore presented times.
+// kept (POSIX). Other spine dirs restore presented times.
 func (m *Merged) Create(dir *Node, name string, mode uint32) (*Node, *os.File, error) {
 	if err := m.writable(); err != nil {
 		return nil, nil, err
@@ -446,7 +446,7 @@ func (m *Merged) Create(dir *Node, name string, mode uint32) (*Node, *os.File, e
 	return n, f, nil
 }
 
-// Mkdir creates a directory at name under dir; over a whiteout it
+// Mkdir creates a directory at name under dir. Over a whiteout it
 // creates beside the marker (REQ-writable-delete's recreation rule).
 func (m *Merged) Mkdir(dir *Node, name string, mode uint32) (*Node, error) {
 	if err := m.writable(); err != nil {
@@ -569,7 +569,7 @@ func (m *Merged) Unlink(dir *Node, name string) error {
 }
 
 // Rmdir removes the directory at name under dir: the merged
-// directory must present empty; a base-visible directory earns its
+// directory must present empty. A base-visible directory earns its
 // whiteout before the upper directory dismantles beneath it
 // (REQ-writable-delete's ordering — hide, then dismantle).
 func (m *Merged) Rmdir(dir *Node, name string) error {
@@ -742,7 +742,7 @@ func (m *Merged) Truncate(n *Node, size int64) error {
 	return m.finishOp(made, "", append(made, p, path.Dir(p))...)
 }
 
-// SetMode applies permission bits; the root routes through the root
+// SetMode applies permission bits. The root routes through the root
 // record (REQ-writable-dialect).
 func (m *Merged) SetMode(n *Node, mode uint32) error {
 	if err := m.writable(); err != nil {
@@ -825,7 +825,7 @@ func (m *Merged) SetOwner(n *Node, uid, gid int) error {
 	return m.finishOp(made, "", append(made, p, path.Dir(p))...)
 }
 
-// SetTimes applies a modification time; the root routes through the
+// SetTimes applies a modification time. The root routes through the
 // root record.
 func (m *Merged) SetTimes(n *Node, mtime time.Time) error {
 	if err := m.writable(); err != nil {

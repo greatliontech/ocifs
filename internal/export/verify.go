@@ -41,7 +41,7 @@ func VerifyWithRootMode(ctx context.Context, root *os.Root, view *layer.View, ob
 }
 
 // VerifyReadOnly performs Verify without temporarily lifting permissions on
-// mode-0000/0111 entries; callers running unlocked fast-path checks use this
+// mode-0000/0111 entries. Callers running unlocked fast-path checks use this
 // so they never mutate modes concurrently with another verifier.
 func VerifyReadOnly(ctx context.Context, root *os.Root, view *layer.View) error {
 	return verify(ctx, root, view, false, nil)

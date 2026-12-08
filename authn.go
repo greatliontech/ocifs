@@ -72,8 +72,8 @@ func (o *ocifsKeychain) Resolve(res authn.Resource) (authn.Authenticator, error)
 }
 
 // ResolveContext picks the credential whose configured registry or
-// registry/repository prefix is the longest match for the target;
-// with no match, the ambient default keychain applies when enabled —
+// registry/repository prefix is the longest match for the target.
+// With no match, the ambient default keychain applies when enabled —
 // honoring ctx cancellation and output bounds across credential
 // helper subprocesses — else anonymous (REQ-api-keychain).
 func (o *ocifsKeychain) ResolveContext(ctx context.Context, res authn.Resource) (authn.Authenticator, error) {
@@ -156,7 +156,7 @@ func (o *ocifsKeychain) resolveAmbientKeychain(ctx context.Context, target authn
 		cfg, err := loadDockerConfigFile(cfgPath)
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
-				// Ambient config disappeared between Stat and Open; skip it.
+				// Ambient config disappeared between Stat and Open. Skip it.
 				continue
 			}
 			return nil, err
@@ -378,11 +378,11 @@ func matchFileAuth(auths map[string]dockerAuthEntry, normTarget string) (authn.A
 }
 
 // normalizeAuthKey canonicalizes Docker/Podman config keys:
-//   - strips http(s):// schemes (case-insensitively) and trailing slashes;
+//   - strips http(s):// schemes (case-insensitively) and trailing slashes.
 //   - strips legacy /v1 or /v2 API suffixes ONLY when the key carried an
 //     http(s):// scheme or trailing slash (so a scheme-less repository key
-//     such as "r.io/v2" never widens to registry-wide "r.io");
-//   - lowercases the registry hostname while preserving repository path case;
+//     such as "r.io/v2" never widens to registry-wide "r.io").
+//   - lowercases the registry hostname while preserving repository path case.
 //   - unifies Docker Hub's historical hostnames onto index.docker.io.
 func normalizeAuthKey(k string) string {
 	s := strings.TrimSpace(k)

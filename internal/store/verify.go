@@ -12,8 +12,8 @@ import (
 // (docs/specs/verification-seam.md REQ-seam-input): the reference as
 // the consumer requested it, the top-level digest it resolved to,
 // and the top-level artifact's bytes. For a multi-platform image the
-// bytes are the image index — the artifact signatures are made over;
-// platform selection happens only after the seam passes, so a
+// bytes are the image index — the artifact signatures are made over.
+// Platform selection happens only after the seam passes, so a
 // verifier targeting per-platform children derives their digests
 // from these bytes.
 type ResolvedIdentity struct {
@@ -37,8 +37,8 @@ type ResolvedIdentity struct {
 // against the consumer's trust policy. ocifs never ships an
 // implementation and never interprets the policy — a nil Verifier
 // means every resolvable image is served (REQ-seam-optional). It
-// runs on every acquisition and resolution request, cached or not;
-// caching verdicts is the verifier's own concern. A non-nil error
+// runs on every acquisition and resolution request, cached or not.
+// Caching verdicts is the verifier's own concern. A non-nil error
 // aborts the request (REQ-seam-abort).
 type Verifier func(ctx context.Context, id ResolvedIdentity) error
 
@@ -78,7 +78,7 @@ func (s *Store) verify(ctx context.Context, req request, top v1.Hash, lg *leaseG
 	if errors.Is(err, errIncomplete) {
 		f := s.newFetcher(req)
 		// A heal writes the content tiers: lease before mutex
-		// (REQ-store-single-writer; the reverse order deadlocks
+		// (REQ-store-single-writer, the reverse order deadlocks
 		// against the commit path).
 		if lerr := lg.ensure(ctx); lerr != nil {
 			return lerr

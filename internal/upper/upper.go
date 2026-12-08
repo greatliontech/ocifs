@@ -45,7 +45,7 @@ const (
 	// one attribute, so the record lands atomically.
 	XattrOwner = XattrNS + "owner"
 	// XattrMode records a presented mode that would deny the
-	// provider its own dialect access (octal); the host node then
+	// provider its own dialect access (octal). The host node then
 	// keeps the presented mode plus the provider-access bits.
 	XattrMode = XattrNS + "mode"
 	// XattrEscapePrefix + <real name> records an extended attribute
@@ -75,7 +75,7 @@ type Rdev struct {
 // Entry is one abstract upper entry: the presented truth of a
 // dialect node, overrides resolved, machinery stripped
 // (REQ-writable-fidelity). HostPath locates the backing node for
-// content access; for a stand-in it backs nothing but the record.
+// content access, while for a stand-in it backs nothing but the record.
 type Entry struct {
 	// Path is the cleaned upper-root-relative path.
 	Path string
@@ -102,7 +102,7 @@ type Entry struct {
 	// (projection.md REQ-proj-identity).
 	Ino uint64
 	// Xattrs are the presented extended attributes: native ones plus
-	// escaped ones under their real names; never the machinery
+	// escaped ones under their real names, never the machinery
 	// namespace.
 	Xattrs map[string]string
 	// HostPath is the node's absolute path in the upper.
@@ -124,7 +124,7 @@ type State struct {
 	// Opaque holds every directory path carrying the opaque marker.
 	Opaque map[string]bool
 	// Root is the upper root's presented attributes when a root
-	// record exists (REQ-writable-dialect); nil otherwise — the
+	// record exists (REQ-writable-dialect), nil otherwise — the
 	// root then presents the base root.
 	Root *Entry
 }

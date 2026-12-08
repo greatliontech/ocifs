@@ -34,7 +34,7 @@ func ExportWithTargetPath(dir string) ExportOption {
 	}
 }
 
-// ExportWithPlatform exports an explicit platform; selection
+// ExportWithPlatform exports an explicit platform. Selection
 // semantics match PullWithPlatform.
 func ExportWithPlatform(p v1.Platform) ExportOption {
 	return func(r *exportReq) {
@@ -88,7 +88,7 @@ func (o *OCIFS) Export(ctx context.Context, imageRef string, opts ...ExportOptio
 // store-managed export cache and returns the export root (served
 // as-is when the entry already exists unless WithVerifyCachedExports
 // was configured at construction, REQ-export-cache). The image
-// was resolved and verified when it was acquired; nothing is
+// was resolved and verified when it was acquired. Nothing is
 // resolved or verified again (REQ-api-export). The handle is a
 // snapshot of that acquisition: content collected from under it
 // since fails the export rather than being fetched again.
@@ -121,7 +121,7 @@ const (
 // configuration's digest under DockerArchive, the manifest's under
 // OCILayout — which the daemon reports as the loaded image's ID
 // (REQ-api-archive). As for Export, the acquisition that produced
-// the image is the only one; the image is pinned for the archive's
+// the image is the only one. The image is pinned for the archive's
 // span, and one a collection took before fails as ErrGone, nothing
 // written.
 func (i *Image) Archive(ctx context.Context, w io.Writer, form ArchiveForm) (v1.Hash, error) {

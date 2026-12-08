@@ -231,7 +231,7 @@ func (m *Merged) rename(srcDir *Node, srcName string, dstDir *Node, dstName stri
 		}
 	default:
 		// Upper-born source (files and renameable directories): one
-		// native swap; an existing upper destination non-directory is
+		// native swap. An existing upper destination non-directory is
 		// replaced atomically.
 		if err := m.write.w.Rename(sp, dp); err != nil {
 			return err
@@ -250,8 +250,8 @@ func (m *Merged) rename(srcDir *Node, srcName string, dstDir *Node, dstName stri
 		m.markWhiteout(dp)
 	}
 
-	// Interior markers and opaque flags moved with a directory swap;
-	// rebuild their index projection for the subtree.
+	// Interior markers and opaque flags moved with a directory swap.
+	// Rebuild their index projection for the subtree.
 	if src.Kind() == KindDir {
 		m.mu.Lock()
 		m.idx.moveSubtree(sp, dp, m.upperRoot)
@@ -357,7 +357,7 @@ func (m *Merged) Link(target *Node, dir *Node, name string) (*Node, error) {
 
 // Mknod creates a FIFO or socket natively, and a device stand-in
 // (REQ-writable-fidelity: an unprivileged writer cannot create the
-// real node; presentation follows the record).
+// real node, presentation follows the record).
 func (m *Merged) Mknod(dir *Node, name string, kind Kind, mode uint32, rdev upper.Rdev) (*Node, error) {
 	if err := m.writable(); err != nil {
 		return nil, err
@@ -463,7 +463,7 @@ func (m *Merged) SetXattr(n *Node, name string, value []byte, flags uint32) erro
 			errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.EOPNOTSUPP)
 		if !refused {
 			// A caller's invalid argument (or any other failure)
-			// surfaces — never silently escaped; only host refusal
+			// surfaces — never silently escaped. Only host refusal
 			// of a valid store routes to the record.
 			m.syncTouchedOnErr(made, p, path.Dir(p))
 			return err
@@ -496,7 +496,7 @@ func (m *Merged) SetXattr(n *Node, name string, value []byte, flags uint32) erro
 }
 
 // RemoveXattr removes a presented extended attribute — native or
-// escaped; machinery names are unforgeable.
+// escaped. Machinery names are unforgeable.
 func (m *Merged) RemoveXattr(n *Node, name string) error {
 	if err := m.writable(); err != nil {
 		return err

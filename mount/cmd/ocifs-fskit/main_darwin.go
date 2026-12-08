@@ -3,7 +3,7 @@
 // Command ocifs-fskit is the FSKit app-extension binary: a pure-Go
 // FSKit module serving ocifs projections (docs/specs/projection.md,
 // docs/specs/api.md REQ-api-mount-darwin). The platform spawns it
-// when an ocifs volume is mounted; its entire configuration arrives
+// when an ocifs volume is mounted. Its entire configuration arrives
 // declaratively through the mount resource and options
 // (REQ-proj-server), and it serves cached store content only.
 //

@@ -1,7 +1,7 @@
 // Package layer is the semantic core of ocifs: it turns a stack of
 // OCI layers into the unified view every consumer (mount backends,
 // export, commit) presents. The contract it implements is
-// docs/specs/layer-semantics.md; this comment records the mechanism
+// docs/specs/layer-semantics.md. This comment records the mechanism
 // choices the spec deliberately leaves to the code.
 //
 // Unification is implemented bottom-up, base layer first, as a direct
@@ -13,12 +13,12 @@
 // marker/content ordering inside a layer cannot matter. Earlier
 // implementations were top-down with shadow-masking — an optimization
 // of these semantics — and every defect found in them lived in the
-// masking bookkeeping; at the entry counts of real images the
+// masking bookkeeping. At the entry counts of real images the
 // optimization bought nothing, so it is gone.
 //
 // The package is pure: no filesystem, no network, no store. Entries
 // name regular-file content by digest, and resolving a digest to
-// bytes is the consumer's concern. Headers are held by value; input
+// bytes is the consumer's concern. Headers are held by value. Input
 // slices are never mutated.
 //
 // The unified view is complete: directories a layer only implied
@@ -39,12 +39,12 @@ import (
 // Entry is one filesystem object in a layer or in the unified view.
 // Header is held by value, so unification never mutates caller
 // memory — but tar.Header contains maps (PAXRecords, Xattrs) that
-// value copies share; the package treats them as read-only. Name is
+// value copies share. The package treats them as read-only. Name is
 // the entry's cleaned, root-relative path once the entry is part of
 // a unified view.
 type Entry struct {
 	Header tar.Header
-	// Digest is the content-CAS key of the entry's bytes; zero for
+	// Digest is the content-CAS key of the entry's bytes, zero for
 	// anything but regular files.
 	Digest v1.Hash
 }

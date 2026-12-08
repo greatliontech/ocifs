@@ -13,7 +13,7 @@ import (
 // O_NONBLOCK) FIFOs pin through a read-only descriptor, symlinks
 // through O_SYMLINK. A NATIVE socket cannot be opened with open(2)
 // on darwin (stand-ins are regular files and pin normally — the
-// caller passes their host kind); the native-socket pin is deferred
+// caller passes their host kind). The native-socket pin is deferred
 // with the FSKit write arm — an explicit non-goal of the current
 // writable stage — and returns no handle.
 func openPin(hostPath string, kind upper.Kind) (*os.File, error) {

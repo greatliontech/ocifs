@@ -20,13 +20,13 @@ type ArchiveForm int
 const (
 	// DockerArchive is the form the daemon's classic image store
 	// loads: a `manifest.json` naming the image's configuration at
-	// `<hex>.json` and each layer at `<hex>/layer.tar`, no tag; the
+	// `<hex>.json` and each layer at `<hex>/layer.tar`, no tag. The
 	// image's identity there is its configuration's digest.
 	DockerArchive ArchiveForm = iota
 	// OCILayout is the form the daemon's containerd image store
 	// loads: an OCI image layout, `oci-layout` and an `index.json`
 	// naming the image's manifest, the manifest, configuration and
-	// layers under `blobs/`; the image's identity there is the
+	// layers under `blobs/`. The image's identity there is the
 	// manifest's digest, the acquisition's own.
 	OCILayout
 )
@@ -35,11 +35,11 @@ const (
 // (REQ-api-archive): the configuration's and each layer's bytes as
 // retained under oci/ — a pulled image's as the registry served
 // them, compressed, which the daemon reads by the bytes' framing as
-// the store's own unpack does; a committed image's its plain tar —
-// and the identity the daemon reports for the form returned. The
+// the store's own unpack does, while a committed image's is its plain
+// tar — and the identity the daemon reports for the form returned. The
 // op row pins the image for the archive's span, a collection root
 // while live (REQ-store-gc-collect), so every blob found before the
-// first byte is written is read whole; an image a collection took
+// first byte is written is read whole. An image a collection took
 // before the pin, or condemned by a live sweep, fails the archive
 // as gone (ErrGone), nothing written. The tar is the same bytes for
 // the same image: entries in manifest order, root-owned, at the

@@ -19,7 +19,7 @@ import (
 )
 
 // Writer applies dialect mutations to an upper root. Every mutation
-// is a sequence of atomic filesystem steps; when a step hook is set
+// is a sequence of atomic filesystem steps. When a step hook is set
 // (tests only), it runs before each step and an error aborts the
 // mutation there — so a crash-prefix property test exercises the
 // code's real step order, not a re-derivation of it
@@ -99,7 +99,7 @@ func (w *Writer) PublishFile(rel string, content io.Reader, mode uint32, mtime t
 		os.Remove(tmp)
 		return err
 	}
-	// The umask may have stripped bits; restore the full unix mode
+	// The umask may have stripped bits. Restore the full unix mode
 	// including special bits on the not-yet-published temporary. A
 	// mode denying the provider its own access lands as the record,
 	// with the host keeping the access bits
@@ -119,7 +119,7 @@ func (w *Writer) PublishFile(rel string, content io.Reader, mode uint32, mtime t
 		if err := unix.Lsetxattr(tmp, name, []byte(val), 0); err != nil {
 			// A host-refused non-machinery attribute records its
 			// escape on the temporary, pre-rename, so the published
-			// node appears fully formed (REQ-writable-fidelity;
+			// node appears fully formed (REQ-writable-fidelity,
 			// copy-up's untouched-or-fully-copied atomicity).
 			refused := errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES) ||
 				errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.EOPNOTSUPP) ||
@@ -140,7 +140,7 @@ func (w *Writer) PublishFile(rel string, content io.Reader, mode uint32, mtime t
 		}
 	}
 	// A gate abort simulates a crash and leaves the orphan exactly
-	// as a crash would; only real failures clean up.
+	// as a crash would. Only real failures clean up.
 	if err := w.gate("publish " + rel); err != nil {
 		return err
 	}
@@ -161,7 +161,7 @@ func (w *Writer) Mkdir(rel string, mode uint32) error {
 	if err := os.Mkdir(tmp, fs.FileMode(mode&0o777)); err != nil {
 		return err
 	}
-	// Full mode (umask-proof) lands on the invisible temporary; one
+	// Full mode (umask-proof) lands on the invisible temporary. One
 	// rename publishes the fully-formed directory. Provider-denying
 	// modes land as the record (REQ-writable-fidelity).
 	hm, rec := hostModeFor(mode, true)
@@ -302,7 +302,7 @@ func (w *Writer) SetNativeXattr(rel, name string, value []byte) error {
 }
 
 // RemoveXattrRecord removes both stored forms of a presented
-// attribute — the native copy and the escape record; absent copies
+// attribute — the native copy and the escape record. Absent copies
 // are no-ops. removed reports whether anything went.
 func (w *Writer) RemoveXattrRecord(rel, name string) (bool, error) {
 	if strings.HasPrefix(name, XattrNS) {
@@ -327,7 +327,7 @@ func (w *Writer) RemoveXattrRecord(rel, name string) (bool, error) {
 }
 
 // Link creates a hardlink to an existing upper entry — one atomic
-// step (REQ-writable-hardlink; the copy-up of a base-visible target
+// step (REQ-writable-hardlink, the copy-up of a base-visible target
 // is the caller's prior mutation).
 func (w *Writer) Link(oldRel, newRel string) error {
 	if err := checkName(oldRel); err != nil {
@@ -342,7 +342,7 @@ func (w *Writer) Link(oldRel, newRel string) error {
 	return os.Link(w.host(oldRel), w.host(newRel))
 }
 
-// Rename renames within the upper — one atomic step; the
+// Rename renames within the upper — one atomic step. The
 // destination-first composition with whiteouts is the caller's
 // ordering (REQ-writable-rename).
 func (w *Writer) Rename(oldRel, newRel string) error {
@@ -371,7 +371,7 @@ func (w *Writer) Remove(rel string) error {
 }
 
 // Whiteout records the deletion of the base entry at rel — one
-// atomic marker create, idempotent (markers are scoped-monotone;
+// atomic marker create, idempotent (markers are scoped-monotone,
 // re-creating an existing marker is a no-op).
 func (w *Writer) Whiteout(rel string) error {
 	// The target is an ordinary presented path: reserved basenames
@@ -385,7 +385,7 @@ func (w *Writer) Whiteout(rel string) error {
 	}
 	f, err := os.OpenFile(marker, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o000)
 	if errors.Is(err, fs.ErrExist) {
-		return nil // markers are idempotent; re-opening a 0-mode file would EACCES
+		return nil // markers are idempotent, re-opening a 0-mode file would EACCES
 	}
 	if err != nil {
 		return err
@@ -395,7 +395,7 @@ func (w *Writer) Whiteout(rel string) error {
 
 // RemoveMarker unlinks the whiteout marker for rel — legal only
 // beneath a directory whose own whiteout exists (the rmdir
-// dismantling arm, REQ-writable-delete); the caller owns that
+// dismantling arm, REQ-writable-delete). The caller owns that
 // ordering.
 func (w *Writer) RemoveMarker(rel string) error {
 	if err := checkName(rel); err != nil {
@@ -407,7 +407,7 @@ func (w *Writer) RemoveMarker(rel string) error {
 	return os.Remove(w.host(path.Join(path.Dir(rel), WhiteoutPrefix+path.Base(rel))))
 }
 
-// RemoveDir removes an empty upper directory — one atomic step; the
+// RemoveDir removes an empty upper directory — one atomic step. The
 // hide-before-dismantle ordering is the caller's
 // (REQ-writable-delete).
 func (w *Writer) RemoveDir(rel string) error {
@@ -447,7 +447,7 @@ func (e Error) Error() string { return string(e) }
 
 // ErrNeedsStandIn reports an override the node kind cannot carry
 // natively (the kernel refuses user xattrs on symlinks, FIFOs, and
-// sockets); the caller converts the node first (ConvertToStandIn)
+// sockets). The caller converts the node first (ConvertToStandIn)
 // and retries.
 const ErrNeedsStandIn Error = "upper: node kind cannot carry overrides; convert to a stand-in"
 
@@ -455,7 +455,7 @@ const ErrNeedsStandIn Error = "upper: node kind cannot carry overrides; convert 
 // otherwise as override xattrs on the caller-owned node — clearing
 // setuid/setgid exactly as a native chown would
 // (REQ-writable-fidelity). Symlinks, FIFOs, and sockets cannot carry
-// the override; ErrNeedsStandIn tells the caller to convert.
+// the override. ErrNeedsStandIn tells the caller to convert.
 func (w *Writer) SetOwner(rel string, uid, gid int) error {
 	host := w.host(rel)
 	// A mode record's special bits clear exactly as a native chown
@@ -817,9 +817,9 @@ func (w *Writer) PublishFifo(rel string, mode uint32, mtime time.Time) error {
 
 // SetMode applies permission bits (including special bits) to an
 // upper node — a provider-denying mode lands as the record over
-// accessible host bits; a mode returning to accessible values drops
+// accessible host bits. A mode returning to accessible values drops
 // the record mode-first, so the crash intermediate presents the old
-// mode (REQ-writable-fidelity). Symlinks carry no mode; callers
+// mode (REQ-writable-fidelity). Symlinks carry no mode. Callers
 // never pass one.
 func (w *Writer) SetMode(rel string, mode uint32) error {
 	if err := checkName(rel); err != nil {
@@ -877,7 +877,7 @@ func (w *Writer) SetMode(rel string, mode uint32) error {
 
 // RemoveOpaque removes a directory's opaque marker — legal only
 // while dismantling beneath the directory's own whiteout
-// (REQ-writable-delete's scoped monotonicity; the caller orders).
+// (REQ-writable-delete's scoped monotonicity, the caller orders).
 func (w *Writer) RemoveOpaque(rel string) error {
 	if err := checkName(rel); err != nil {
 		return err
@@ -909,7 +909,7 @@ func (w *Writer) RecordRoot(uid, gid int) error {
 
 // SetRootMode applies permission bits to the host root directory —
 // presented (and committed) only once the root record exists. The
-// same mode-record dance as SetMode applies; callers stamp the
+// same mode-record dance as SetMode applies. Callers stamp the
 // owner record first (machinery on the root without it is damage).
 func (w *Writer) SetRootMode(mode uint32) error {
 	hm, rec := hostModeFor(mode, true)
@@ -959,7 +959,7 @@ func (w *Writer) SetRootTimes(mtime time.Time) error {
 
 // SetTimes applies a modification time to an upper node without
 // following symlinks — one atomic step (the write path's utimens
-// arm; also what normalizes directory times after child churn).
+// arm, also what normalizes directory times after child churn).
 func (w *Writer) SetTimes(rel string, mtime time.Time) error {
 	if err := checkName(rel); err != nil {
 		return err

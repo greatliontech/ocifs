@@ -20,7 +20,7 @@ import (
 // runs a second time against the committed image's ocifs.local
 // identity — a verifier that only accepts registry-anchored
 // identities will reject every commit result. Committing an upper
-// under concurrent writes yields a point-in-time result; quiescence
+// under concurrent writes yields a point-in-time result. Quiescence
 // is the caller's to arrange.
 func (o *OCIFS) Commit(ctx context.Context, baseRef string, opts ...CommitOption) (*Image, error) {
 	var r commitReq

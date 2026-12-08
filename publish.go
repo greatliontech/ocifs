@@ -44,7 +44,7 @@ type PlatformTree struct {
 // BuildRequest specifies a deterministic multi-platform OCI image
 // index build without requiring a container engine.
 type BuildRequest struct {
-	// Entrypoint is the image's process argv; Entrypoint[0] must be a
+	// Entrypoint is the image's process argv. Entrypoint[0] must be a
 	// clean absolute slash path ("/...") naming a regular file present
 	// in every platform tree.
 	Entrypoint []string
@@ -55,8 +55,8 @@ type BuildRequest struct {
 	// Platforms maps `<os>/<arch>` to its PlatformTree.
 	Platforms map[string]PlatformTree
 	// Transport and Keychain reach base registries when PlatformTree.Base
-	// is set; nil uses the default transport and ocifs's ctx-cancellable
-	// ambient keychain.
+	// is set. A nil value uses the default transport and ocifs's
+	// ctx-cancellable ambient keychain.
 	Transport http.RoundTripper
 	Keychain  authn.Keychain
 }
@@ -79,12 +79,12 @@ type BuiltIndex struct {
 // explicit tag reference.
 type PublishRequest struct {
 	// Reference is a full explicit tag reference (e.g.
-	// `ghcr.io/org/plugin:v1.0.0`); implicit registries or implicit
+	// `ghcr.io/org/plugin:v1.0.0`). Implicit registries or implicit
 	// `:latest` tags are rejected.
 	Reference string
 	BuildRequest
 	// Force permits overwriting an existing tag that points to a
-	// different digest; when false (default), tag collisions fail with
+	// different digest. When false (default), tag collisions fail with
 	// ErrTagTaken.
 	Force bool
 }

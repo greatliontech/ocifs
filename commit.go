@@ -22,8 +22,8 @@ type commitReq struct {
 	platform  *v1.Platform
 }
 
-// CommitWithUpperDir commits the caller-supplied upper directory;
-// the caller owns the base pairing (docs/specs/writable.md
+// CommitWithUpperDir commits the caller-supplied upper directory.
+// The caller owns the base pairing (docs/specs/writable.md
 // REQ-writable-base-binding).
 func CommitWithUpperDir(dir string) CommitOption {
 	return func(r *commitReq) {
@@ -31,7 +31,7 @@ func CommitWithUpperDir(dir string) CommitOption {
 	}
 }
 
-// CommitWithNamedUpper commits a store-managed upper; its base
+// CommitWithNamedUpper commits a store-managed upper. Its base
 // binding is validated against the resolved base image.
 func CommitWithNamedUpper(name string) CommitOption {
 	return func(r *commitReq) {
@@ -39,8 +39,8 @@ func CommitWithNamedUpper(name string) CommitOption {
 	}
 }
 
-// CommitWithPlatform resolves the base with an explicit platform;
-// selection semantics match PullWithPlatform.
+// CommitWithPlatform resolves the base with an explicit platform.
+// Selection semantics match PullWithPlatform.
 func CommitWithPlatform(p v1.Platform) CommitOption {
 	return func(r *commitReq) {
 		r.platform = &p

@@ -24,12 +24,12 @@ import (
 // condemn what is unreachable and past the retention grace inside
 // the sweeper's write transaction, then delete files and rows. The
 // whole sweep runs under the ingest lease, so every leased writer
-// (ingest, commit) is excluded structurally; unleased root
+// (ingest, commit) is excluded structurally. Unleased root
 // publishes consult the condemned set (REQ-store-gc-safe).
 
 // gc keyspace rows. First-seen rows ground the retention grace:
 // losing them re-derives conservatively later. Condemned rows carry
-// the sweeping op's id; a dead sweeper's condemned rows bind
+// the sweeping op's id. A dead sweeper's condemned rows bind
 // nobody.
 const (
 	gcFirstSeenPrefix = "seen\x00"
@@ -57,15 +57,15 @@ type GCResult struct {
 	// Deferred lists items whose deletion failed this pass, each in
 	// its keyed form — `<tier>\x00<algorithm>\x00<hex>` for a digest
 	// tier (oci, cas, layeridx), `path\x00<path>` for a temporary or
-	// mount state, `export\x00<path>` for a cached export; they stay
+	// mount state, `export\x00<path>` for a cached export. They stay
 	// condemnation-eligible and retry next pass.
 	Deferred []string
 }
 
 // CollectOpts configures one pass.
 type CollectOpts struct {
-	// Grace overrides the store's configured retention grace;
-	// negative means ignore the grace entirely (the wipe-now
+	// Grace overrides the store's configured retention grace.
+	// Negative means ignore the grace entirely (the wipe-now
 	// operator intent).
 	Grace time.Duration
 }
@@ -109,7 +109,7 @@ func (s *Store) Collect(ctx context.Context, opts CollectOpts) (*GCResult, error
 	if len(foreignRows) > 0 {
 		// A live foreign-version mounts or ops row makes the mark
 		// unjudgeable: its image or pins are unreadable to this
-		// binary. Debris was reclaimed above; image-tier collection
+		// binary. Debris was reclaimed above. Image-tier collection
 		// stops here, visibly (REQ-store-gc-safe: false-dead — and
 		// false-unrooted — never destroys served content).
 		res.ForeignVersionRows = foreignRows
@@ -136,7 +136,7 @@ func (s *Store) Collect(ctx context.Context, opts CollectOpts) (*GCResult, error
 	}
 
 	// Grace: an unreachable item younger than the grace is retained
-	// (its first-seen row recorded); older items proceed to
+	// (its first-seen row recorded). Older items proceed to
 	// condemnation. Grace is pure retention policy —
 	// REQ-store-gc-collect.
 	due, err := s.applyGrace(ctx, candidates, opts.Grace)
@@ -151,7 +151,7 @@ func (s *Store) Collect(ctx context.Context, opts CollectOpts) (*GCResult, error
 	}
 
 	// Condemn inside one write transaction, re-verifying roots
-	// (REQ-store-gc-safe); then delete files; then clear rows in one
+	// (REQ-store-gc-safe), then delete files, then clear rows in one
 	// batched write transaction and compact freed tail units.
 	condemned, deferredPaths, condemnForeign, err := s.condemn(ctx, sweepOp.ID, due)
 	if err != nil {
@@ -266,7 +266,7 @@ func (s *Store) Collect(ctx context.Context, opts CollectOpts) (*GCResult, error
 // gcItem is one collectible: a digest in a tier, or a path.
 type gcItem struct {
 	// digest items: tier is "oci" or "cas" or "layeridx" or
-	// "export"; path items: tier is "path", path set.
+	// "export". Path items: tier is "path", path set.
 	tier   string
 	digest v1.Hash
 	path   string
@@ -369,7 +369,7 @@ func (s *Store) finishRootSet(roots []v1.Hash, mountRows []markedMount, opRows [
 	// Liveness by held lock, judgeable for every row —
 	// foreign-version rows included (the lock has no format). A
 	// dead row is no root (the judge releases without unlink,
-	// leaving disposal to the sweep); held and UNDECIDED both read
+	// leaving disposal to the sweep). Held and UNDECIDED both read
 	// live — for a readable row its image roots, for a foreign row
 	// it halts image-tier collection visibly
 	// (REQ-store-bookkeeping's one irreducible foreign-version
@@ -387,7 +387,7 @@ func (s *Store) finishRootSet(roots []v1.Hash, mountRows []markedMount, opRows [
 	// Ops rows: identical treatment — a LIVE foreign-version op row
 	// pins digests this binary cannot read, so it halts image-tier
 	// collection exactly like a live foreign mounts row
-	// (REQ-store-bookkeeping); dead rows pin nothing.
+	// (REQ-store-bookkeeping). Dead rows pin nothing.
 	for _, o := range opRows {
 		if !s.opClaimHeld(o.id) {
 			continue
@@ -478,7 +478,7 @@ func (s *Store) reachableFromTx(tx *pando.Tx, roots []v1.Hash) map[string]bool {
 		// Index detection must not depend on the OPTIONAL mediaType
 		// field (OCI 1.0 indexes may omit it in the body): a
 		// document with a manifests array and no config is an
-		// index; misreading one as a manifest would strand a live
+		// index. Misreading one as a manifest would strand a live
 		// root's children unmarked and collect them.
 		var probe struct {
 			MediaType string          `json:"mediaType"`
@@ -752,7 +752,7 @@ func (s *Store) pathReclaimed(p string, mounts *pando.Tree, ownedTemps map[strin
 // consumed under the write grant, and post-admission ctx cancellation
 // cannot split digest and path condemnation. Routed through dbView
 // (with nil db) only so the undecided-read test seam can inject a
-// failure; a nil return means the read was undecided.
+// failure. A nil return means the read was undecided.
 func (s *Store) opsTempsTx(ctx context.Context, tx *pando.Tx) map[string]string {
 	owned := map[string]string{}
 	err := dbView(ctx, nil, func(*pando.Tx) error {
@@ -987,7 +987,7 @@ const (
 
 // sweeperLiveness is the judge-only reading of a condemned row's
 // sweeper (gcRowHygiene): a finished sweeper (row gone) binds
-// nobody without any lock probe; otherwise the claim lock decides,
+// nobody without any lock probe. Otherwise the claim lock decides,
 // non-blocking (this runs inside write transactions). The consult
 // probes-and-HOLDS instead, so it does not share this.
 func (s *Store) sweeperLiveness(ops *pando.Tree, sweeper string) (sweeperVerdict, error) {
@@ -1079,7 +1079,7 @@ func removeExportTree(final, sweepOpID string) (bool, error) {
 }
 
 // removeTree is the removal a condemned export's temporary goes
-// through; a test stands a failing one in for a sweeper that died
+// through. A test stands a failing one in for a sweeper that died
 // mid-removal.
 var removeTree = forceRemoveTree
 
@@ -1136,7 +1136,7 @@ var dbView = func(ctx context.Context, db *pando.DB, fn func(*pando.Tx) error) e
 // lock a try-acquisition takes is a dead mount — the verdict for
 // every row, foreign-version rows included (the lock has no
 // format) — and holding that acquisition the sweep runs the
-// fallible steps first (detach, state-directory removal); only on
+// fallible steps first (detach, state-directory removal). Only on
 // full success the row goes and the lock file is retired as the
 // claim's final holder. Failure releases without unlink — row and
 // file persist for retry, never a half-reclaimed id. A racing
@@ -1213,7 +1213,7 @@ func (s *Store) reclaimDeadOps(ctx context.Context, res *GCResult) error {
 	}
 	for _, d := range rows {
 		// The verdict IS the claim (held-lock liveness): held or
-		// undecided rows are live and untouched; an acquired row is
+		// undecided rows are live and untouched. An acquired row is
 		// dead — temporaries first (fallible), then the row, then
 		// the lock file as its final holder. Failure releases
 		// without unlink: row and file persist for retry. A dead

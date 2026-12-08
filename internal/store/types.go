@@ -19,7 +19,7 @@ func (s PullPolicy) String() string {
 
 const (
 	// pullPolicyUnset is the zero value, what a Config that names no
-	// policy carries; construction refuses it.
+	// policy carries. Construction refuses it.
 	pullPolicyUnset PullPolicy = iota
 	PullIfNotPresent
 	PullAlways

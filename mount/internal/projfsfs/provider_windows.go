@@ -67,7 +67,7 @@ func (probeProvider) GetFileData(projfs.FileContext, uint64, uint32) error {
 }
 
 // provider serves one projection through the ProjFS callbacks. The
-// kernel tree is immutable; the provider's only mutable state is the
+// kernel tree is immutable. The provider's only mutable state is the
 // per-enumID cursor table and the residual-bearing report copy.
 type provider struct {
 	p        *projection.Projection
@@ -162,11 +162,11 @@ func (pr *provider) GetDirectoryEnumeration(ctx projfs.EnumContext, enumID projf
 		if err == projfs.ErrInsufficientBuffer {
 			if out.FirstEntryOverflowed() {
 				// Nothing fit: hand the error back so ProjFS retries
-				// with a larger buffer; the cursor stays on this
+				// with a larger buffer. The cursor stays on this
 				// entry.
 				return projfs.ErrInsufficientBuffer
 			}
-			// Partial batch committed; the next Get resumes here.
+			// Partial batch committed. The next Get resumes here.
 			return nil
 		}
 		if err != nil {
@@ -190,7 +190,7 @@ func (pr *provider) EndDirectoryEnumeration(ctx projfs.EnumContext, enumID projf
 
 // instance waits out the microseconds between projfs.Start
 // dispatching the first callbacks and Serve storing the instance
-// pointer (ProjFS probes can arrive before Start returns); a nil
+// pointer (ProjFS probes can arrive before Start returns). A nil
 // after the bound means the server never came up.
 func (pr *provider) instance() (*projfs.Instance, error) {
 	deadline := time.Now().Add(5 * time.Second)
@@ -245,7 +245,7 @@ func (pr *provider) GetFileData(ctx projfs.FileContext, offset uint64, length ui
 	}
 	writeLen := uint64(alignedLen)
 	if alignedOff+writeLen > size {
-		// The final chunk shortens to EOF; ProjFS accepts the short
+		// The final chunk shortens to EOF. ProjFS accepts the short
 		// write (REQ-proj-content: short reads only at EOF).
 		writeLen = size - alignedOff
 	}
@@ -312,8 +312,8 @@ func (pr *provider) Notify(ctx projfs.NotificationContext, n projfs.Notification
 			}
 		}
 	case *projfs.PreSetHardlink:
-		// Same shape: an empty source is a cross-boundary link-in;
-		// linking AT an existing name fails on its own, so only a
+		// Same shape: an empty source is a cross-boundary link-in.
+		// Linking AT an existing name fails on its own, so only a
 		// projected source needs the veto.
 		if ctx.FilePathName != "" {
 			if _, projected := pr.entryAt(ctx.FilePathName); projected {
@@ -395,7 +395,7 @@ func basicInfo(e *projection.Entry) *projfs.FileBasicInfo {
 		IsDirectory: e.Kind() == projection.KindDir,
 		FileSize:    e.Size(),
 		// The platform's four slots carry the recorded times with the
-		// spec's fallbacks; tar records no birth time, so creation
+		// spec's fallbacks. Tar records no birth time, so creation
 		// carries the modification time (REQ-proj-fidelity).
 		CreationTime:   mt,
 		LastWriteTime:  mt,
@@ -431,7 +431,7 @@ func rawDigest(hexStr string) []byte {
 	b, err := hex.DecodeString(hexStr)
 	if err != nil {
 		// A digest that is not hex is impossible for store-derived
-		// entries; fall back to the string bytes.
+		// entries. Fall back to the string bytes.
 		return []byte(hexStr)
 	}
 	return b
@@ -440,7 +440,7 @@ func rawDigest(hexStr string) []byte {
 var providerID = []byte("ocifs")
 
 // symlinkExt returns the extended info for a symlink entry when the
-// platform supports projection; nil otherwise, which routes every
+// platform supports projection, nil otherwise, which routes every
 // call to the 1809 v1 procs that cannot fail on feature grounds. A
 // projection built without symlink capability contains no symlink
 // entries, so ext is non-nil only when the probe passed.
@@ -448,7 +448,7 @@ func (pr *provider) symlinkExt(e *projection.Entry) *projfs.ExtendedInfo {
 	if !pr.symlinks || e.Kind() != projection.KindSymlink {
 		return nil
 	}
-	// The kernel serves targets verbatim (REQ-proj-fidelity); ProjFS
+	// The kernel serves targets verbatim (REQ-proj-fidelity). ProjFS
 	// expects backslash separators for in-root relative targets.
 	return &projfs.ExtendedInfo{SymlinkTargetName: strings.ReplaceAll(e.LinkTarget(), "/", `\`)}
 }

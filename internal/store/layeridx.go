@@ -237,7 +237,7 @@ func layerIdxGetTx(tx *pando.Tx, layerDigest v1.Hash) (layer.Layer, error) {
 	return l, nil
 }
 
-// LayerIdxGet loads the index for layerDigest; a missing row is
+// LayerIdxGet loads the index for layerDigest. A missing row is
 // os.ErrNotExist for the caller's heal path, exactly as a foreign
 // version.
 func (b *bookkeeping) LayerIdxGet(ctx context.Context, layerDigest v1.Hash) (layer.Layer, error) {

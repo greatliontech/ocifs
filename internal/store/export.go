@@ -60,9 +60,9 @@ func (s *Store) Export(ctx context.Context, img *Image) (string, error) {
 }
 
 // verifyExistingExport checks whether final exists and passes
-// export.Verify: present && clean means final is a pristine cache hit;
-// present && !clean && err == nil means final is dirtied and eligible
-// for condemnation/replacement; a non-nil err is a context
+// export.Verify: present && clean means final is a pristine cache hit,
+// while present && !clean && err == nil means final is dirtied and
+// eligible for condemnation/replacement. A non-nil err is a context
 // cancellation or filesystem stat failure that must propagate without
 // condemning final.
 func verifyExistingExport(ctx context.Context, final string, view *layer.View, allowChmod bool) (present, clean bool, err error) {
@@ -82,7 +82,7 @@ func verifyExistingExport(ctx context.Context, final string, view *layer.View, a
 		// Lift BEFORE os.OpenRoot so both non-readable (0000/0111) and
 		// readable-but-non-searchable (0400/0600/0644) roots can resolve
 		// "." and child paths inside root. Only lift when the view explicitly
-		// declares "." at this exact restrictive mode; omitted or mismatched
+		// declares "." at this exact restrictive mode. Omitted or mismatched
 		// roots are treated as tampered.
 		if dot, ok := view.Lookup("."); ok {
 			want := dot.Header.FileInfo().Mode() & (fs.ModePerm | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky)
@@ -273,7 +273,7 @@ func (s *Store) ExportVerified(ctx context.Context, img *Image) (string, error) 
 // ExportTo materializes view into targetDir, which must not exist:
 // the completed tree is renamed into place without replacing caller
 // state, and a target observable at its path is complete. The
-// existence check up front spares a doomed materialization; the
+// existence check up front spares a doomed materialization. The
 // rename's own guard still governs the race window.
 func (s *Store) ExportTo(ctx context.Context, view *layer.View, targetDir string, pin v1.Hash) error {
 	return s.exportTo(ctx, view, targetDir, pin, s.verifyCachedExports)

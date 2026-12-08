@@ -28,5 +28,5 @@ the store itself adopted, with none of the old staleness
 heuristics.
 
 Lands: user decision (the redesign spans the test fixtures of
-every package; scheduling is the owner's call — the interim
+every package, and scheduling is the owner's call — the interim
 discipline is one test invocation per package at a time).

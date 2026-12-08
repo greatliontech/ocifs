@@ -6,7 +6,7 @@
 // stale-mount reap resolves absolute paths internally for
 // mount-table comparison only, never handing them to a test.
 // Dir serves the internal package test suites, which all live two
-// levels below their module root; suites elsewhere choose their own
+// levels below their module root. Suites elsewhere choose their own
 // relative path through In.
 package scratchtest
 
@@ -49,7 +49,7 @@ func forceRemoveAll(p string) error {
 
 // Dir creates and returns a fresh scratch directory under the named
 // tier, removed when the test ends. The path is relative to the
-// calling test's working directory (its package dir); the sequence
+// calling test's working directory (its package dir). The sequence
 // is the process's own, so the names are deterministic and In's
 // hold keeps a second process of the same suite off them.
 func Dir(t testing.TB, tier string) string {
@@ -62,8 +62,8 @@ func Dir(t testing.TB, tier string) string {
 // at the outside, a hung one named rather than waited on forever.
 const holdBound = 15 * time.Minute
 
-// holds are the process's directory holds, by the hold file's path;
-// each is taken once, the first caller acquiring outside the map's
+// holds are the process's directory holds, by the hold file's path.
+// Each is taken once, the first caller acquiring outside the map's
 // mutex so a hold never stalls the others' lookups.
 var (
 	holdsMu sync.Mutex
@@ -110,7 +110,7 @@ func holdDirectory(t testing.TB, dir string) {
 			// Told of a hold by its own parent, the process checks it
 			// is held: by that parent, as told, or by no one (the
 			// parent gone, or the variable set by hand), in which
-			// case the hold is this process's own from here; held by
+			// case the hold is this process's own from here. Held by
 			// anyone else, the telling was no inheritance.
 			l, err := oslock.TryAcquire(path)
 			switch {
@@ -143,7 +143,7 @@ func holdDirectory(t testing.TB, dir string) {
 // separator one entry), the pid the holder's own. A child re-executing the test binary (a
 // user-namespace arm, a helper) works inside its parent's
 // directories under the parent's own hold, which outlives the
-// child, and waits on nothing; an entry naming any other process
+// child, and waits on nothing. An entry naming any other process
 // than the child's parent is no inheritance (a variable left by a
 // holder since gone, or set by hand, with a stranger holding).
 const heldEnv = "OCIFS_SCRATCH_HELD"
@@ -185,7 +185,7 @@ func heldEntry(pid int, parent string) string {
 }
 
 // pinned keeps each hold's lock reachable for the process's lifetime
-// (a dropped Lock stays held anyway; the map is for the test of the
+// (a dropped Lock stays held anyway, the map is for the test of the
 // hold, which releases through it).
 var pinned sync.Map
 

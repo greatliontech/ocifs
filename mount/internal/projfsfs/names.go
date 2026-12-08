@@ -1,7 +1,7 @@
 // Package projfsfs serves a projection kernel tree through Windows
 // Projected File System — the windows backend glue
 // (docs/specs/projection.md). This file is portable so the name
-// rules the backend declares are testable on every platform; the
+// rules the backend declares are testable on every platform. The
 // provider itself builds only on windows/amd64.
 package projfsfs
 

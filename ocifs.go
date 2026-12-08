@@ -1,16 +1,3 @@
-// Package ocifs acquires, verifies, caches, exports, archives, and
-// commits OCI images over a crash-safe local store. Live filesystem
-// projection mounting (FUSE, FSKit, ProjFS) lives in the sibling
-// github.com/greatliontech/ocifs/mount module so consumers of the
-// store and export surface carry zero mount-backend dependencies.
-//
-// The public surface is pinned by docs/specs/api.md; construction
-// configures the store root, credentials, pull policy, default
-// platform, and an optional verification hook
-// (docs/specs/verification-seam.md), acquisition works by reference
-// string (tag or digest form) with an optional explicit platform, and
-// the credential resolution the store uses is available to the
-// consumer for round trips it makes itself.
 package ocifs
 
 import (
@@ -29,8 +16,8 @@ import (
 	"github.com/greatliontech/ocifs/internal/store"
 )
 
-// PullPolicy controls when acquisition consults the registry;
-// semantics are pinned by docs/specs/store.md (REQ-store-pull-policy).
+// PullPolicy controls when acquisition consults the registry.
+// Semantics are pinned by docs/specs/store.md (REQ-store-pull-policy).
 type PullPolicy = store.PullPolicy
 
 const (
@@ -135,7 +122,7 @@ func WithDefaultPlatform(p v1.Platform) Option {
 // resolved identity against the consumer's trust policy, after
 // top-level resolution and before any content is materialized for
 // the request — cached content included. ocifs ships no
-// implementation and depends on no signature tooling; without a
+// implementation and depends on no signature tooling. Without a
 // configured Verifier, no verification occurs.
 type Verifier = store.Verifier
 
@@ -146,7 +133,7 @@ type Verifier = store.Verifier
 type ResolvedIdentity = store.ResolvedIdentity
 
 // VerificationError is the error an acquisition or a resolution
-// returns when the configured Verifier rejects it; match with
+// returns when the configured Verifier rejects it. Match with
 // errors.As to distinguish verification failure from resolution
 // failure. Nothing is served and the reference cache records nothing
 // for the failed resolution.
@@ -388,7 +375,7 @@ func (o *OCIFS) Keychain() authn.Keychain { return o.authn }
 // Close releases the store's coordination resources — the
 // bookkeeping database's reader slots and writer coordination
 // (docs/specs/store.md REQ-store-bookkeeping). Live mounts are
-// unaffected by construction-state release; a consumer done with the
+// unaffected by construction-state release. A consumer done with the
 // handle closes it, and a process-lifetime handle may equally leave
 // it to exit — the database is crash-safe either way.
 func (o *OCIFS) Close() error {
@@ -432,7 +419,7 @@ func (o *OCIFS) GC(ctx context.Context, opts ...GCOption) (*GCResult, error) {
 }
 
 // RemoveRef deletes the cached resolution for a reference — the
-// root, not the content; collection reclaims what nothing else
+// root, not the content. Collection reclaims what nothing else
 // roots (api.md REQ-api-remove).
 func (o *OCIFS) RemoveRef(ctx context.Context, ref string) error {
 	return o.store.RemoveRef(ctx, ref)
@@ -459,7 +446,7 @@ func (o *OCIFS) RemoveUpper(ctx context.Context, name string) error {
 // what stays kept, sorted: the local images live mounts serve and the
 // images live in-flight operations pin (a hold among them), each by
 // the digest the store materialized — the platform child of an
-// index-resolved reference, not the index; collection reclaims what
+// index-resolved reference, not the index. Collection reclaims what
 // nothing roots any more (api.md REQ-api-remove).
 func (o *OCIFS) RemoveAll(ctx context.Context) ([]string, error) {
 	kept, err := o.store.RemoveAll(ctx)
@@ -510,7 +497,7 @@ func (o *OCIFS) Hold(ctx context.Context, img *Image) (*Hold, error) {
 	return &Hold{ofs: o, claim: claim}, nil
 }
 
-// Release ends the hold; the image is garbage unless something else
+// Release ends the hold. The image is garbage unless something else
 // roots it. A second Release is nothing. A hold outliving the store's
 // Close releases with an error, its row left as a dead claim the next
 // sweep reclaims.

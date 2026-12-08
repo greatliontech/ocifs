@@ -18,10 +18,10 @@ and deferral disciplines), mount/op reclamation (liveness gate,
 deferral, final-holder retire, foreign-defer), the sweeper-liveness
 dead arm, the publication flag, and deregistration disposal. Two
 survivors became tests (`TestCollectHygieneDropsDeadSweeperCondemnedRows`,
-`TestDeregisterHoldsClaimUntilRowGone`); the rest were killed by
+`TestDeregisterHoldsClaimUntilRowGone`), and the rest were killed by
 behavior-named tests. The plan's third probe item — oslock's
 inode-verify retry — lives in the oslock dependency and cannot be
-mutated from this tree; its probes ran (and killed) in oslock's own
+mutated from this tree, so its probes ran (and killed) in oslock's own
 review loops.
 
 One recorded equivalence for the campaign's survivor triage: a
@@ -34,7 +34,7 @@ attachment point for a future undecided counter.
 ## What the campaign adds over the probes
 
 Breadth: the hand probes are one-to-a-few chosen mutations per
-symbol; a campaign measures the operator set exhaustively (or
+symbol, while a campaign measures the operator set exhaustively (or
 budgeted) across all 59 changed symbols, including the ones judged
 low-risk and left unprobed (path helpers, encoders, snapshot
 plumbing). Survivors there are findings to disposition, not

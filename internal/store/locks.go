@@ -22,7 +22,7 @@ import (
 // single path elements by construction — mount ids and upper names
 // pass the mount-id rule (REQ-api-mount-id) before reaching a path
 // helper, and op ids are generated — and the kind set is
-// prefix-free (no kind equals another kind followed by "-"; the
+// prefix-free (no kind equals another kind followed by "-", the
 // property injectivity rests on), so no id can forge another
 // kind's claim file.
 
@@ -46,7 +46,7 @@ func (s *Store) claimLockPath(kind, name string) string {
 }
 
 // mountLockPath is the claim lock file for mount id (held for the
-// serve; acquirable = the mount is dead).
+// serve, acquirable = the mount is dead).
 func (s *Store) mountLockPath(id string) string {
 	return s.claimLockPath("mount", id)
 }
@@ -97,7 +97,7 @@ const (
 	// gone and the acquisition IS the claim: the caller is now the
 	// claim's holder and must end it with exactly one of
 	// Lock.Retire (final-holder disposal — unlink while held, then
-	// release) or Lock.Close (deferral — release without unlink;
+	// release) or Lock.Close (deferral — release without unlink,
 	// row and file persist for retry).
 	claimDead
 	// claimUndecided: any other outcome (open failure, permission
@@ -108,7 +108,7 @@ const (
 
 // judgeClaim renders the verdict on a claim lock file. For
 // claimDead the returned Lock is non-nil and owned by the caller
-// (see claimDead's disposal contract); for every other verdict it
+// (see claimDead's disposal contract). For every other verdict it
 // is nil.
 func judgeClaim(path string) (claimVerdict, *oslock.Lock) {
 	l, err := oslock.TryAcquire(path)
@@ -166,11 +166,11 @@ func (s *Store) rowExists(ctx context.Context, keyspace, id string) bool {
 
 // sweepLockTier disposes of dead claims' lock files
 // (REQ-store-gc-roots): for each locks/ file, try-lock — blocked
-// means live, untouched; acquired means the claim is dead, and the
+// means live, untouched. Acquired means the claim is dead, and the
 // sweep unlinks as its final holder once no residue survives. A
 // mount claim whose row still exists keeps its file with the row
 // (the reclamation deferral shape — the row-driven sweep owns that
-// disposal); every other unheld file (a crashed registration's
+// disposal). Every other unheld file (a crashed registration's
 // claim, a crashed opener's probe, a retired serve's upper file)
 // has no residue and retires here.
 func (s *Store) sweepLockTier(ctx context.Context) {
@@ -188,7 +188,7 @@ func (s *Store) sweepLockTier(ctx context.Context) {
 		// row deliberately reads as absent through the decoding
 		// getters (heal-as-absent), but its FILE must stay with the
 		// row (the deferral shape). Only a proven-absent row makes
-		// the file residue-free; an undecided read keeps it too.
+		// the file residue-free. An undecided read keeps it too.
 		if id, ok := strings.CutPrefix(name, "mount-"); ok {
 			if s.rowExists(ctx, ksMounts, id) {
 				l.Close()
@@ -222,7 +222,7 @@ var newStoreProbe = probeLockingSoundness
 // second open file description's try-lock on the same file must
 // observe contention. The probe file's name is unique per opener,
 // so concurrent store opens never read each other's live probe as
-// their own filesystem's verdict; the file is retired
+// their own filesystem's verdict. The file is retired
 // (unlink-while-held) on the way out, and a crash-orphaned probe
 // file is an ordinary unheld locks/ entry for the sweep.
 func probeLockingSoundness(locksDir string) error {
@@ -244,7 +244,7 @@ func probeAcquire(p string) (*oslock.Lock, error) {
 // description's try injectable — the only seam through which the
 // refusal and undecided arms are reachable on a filesystem whose
 // locks actually work. The first acquisition is probeAcquire by
-// construction (no parameter to miswire); only the verdict-
+// construction (no parameter to miswire). Only the verdict-
 // rendering try varies.
 func probeLockingSoundnessWith(locksDir string, try func(string) (*oslock.Lock, error)) error {
 	p := filepath.Join(locksDir, "probe-"+uuid.NewString())
@@ -255,7 +255,7 @@ func probeLockingSoundnessWith(locksDir string, try func(string) (*oslock.Lock, 
 	second, err := try(p)
 	if errors.Is(err, oslock.ErrHeld) {
 		// Sound: the held lock excluded the second description. The
-		// verdict is already rendered; retirement is best-effort
+		// verdict is already rendered. Retirement is best-effort
 		// disposal (an unlink deferral or close error leaves an
 		// unheld probe file — an ordinary acquirable dead entry,
 		// never grounds to refuse a proven-sound store).

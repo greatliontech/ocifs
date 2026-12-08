@@ -11,7 +11,7 @@ type View struct {
 }
 
 // Entries returns the view's entries sorted by cleaned path. The
-// returned slice is shared; callers must not modify it.
+// returned slice is shared. Callers must not modify it.
 func (v *View) Entries() []Entry { return v.entries }
 
 // Len returns the number of entries in the view.

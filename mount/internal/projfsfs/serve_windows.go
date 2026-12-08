@@ -37,23 +37,23 @@ func (s *Server) Wait() { <-s.done }
 // Unmount flushes the report, classifies on-disk placeholder residue
 // while the instance can still be asked, stops serving, and removes
 // the residue — the mountpoint retains only residual foreign files
-// and the directory spine containing them (REQ-api-mountpoint; the
+// and the directory spine containing them (REQ-api-mountpoint, the
 // root's reparse marking may persist and a later mount tolerates
 // it). The classification walk materializes a placeholder per
 // projected directory it descends — an unmount-time cost bounded by
-// tree size; regular files stay virtual.
+// tree size. Regular files stay virtual.
 func (s *Server) Unmount() error {
 	s.stop.Do(func() {
 		s.pr.flushReport()
 		residue := placeholderResidue(s.inst, s.root)
 		s.inst.Stop()
 		for _, p := range residue {
-			// Deepest-first; virtual entries vanished with the
+			// Deepest-first. Virtual entries vanished with the
 			// instance and directories above foreign files stay as
 			// their spine, so not-found and not-empty are expected.
 			if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
-				// Metadata dirt can leave a read-only placeholder;
-				// clear and retry once. A placeholder held open by a
+				// Metadata dirt can leave a read-only placeholder.
+				// Clear and retry once. A placeholder held open by a
 				// foreign process can still survive
 				// (docs/issues/projfs-foreign-held-placeholder.md).
 				os.Chmod(p, 0o666)
@@ -61,7 +61,7 @@ func (s *Server) Unmount() error {
 			}
 		}
 		// Tombstones (deleted foreign names) hide from the live walk
-		// by design; after Stop they surface as reparse artifacts.
+		// by design. After Stop they surface as reparse artifacts.
 		// Sweep strictly by the platform's ProjFS reparse tags —
 		// never by Go's irregular-mode class, which also covers
 		// foreign junctions and cloud-file links that are retained
@@ -132,7 +132,7 @@ func reparseTagOf(path string) (uint32, bool) {
 
 // placeholderResidue walks the live projection root and collects
 // every on-disk path the platform classifies as placeholder state —
-// ours to remove; anything Full is a residual foreign file and
+// ours to remove. Anything Full is a residual foreign file and
 // stays (REQ-proj-ro). Tombstones hide from the live walk and are
 // swept by tag after Stop. Classification errors keep the path
 // (conservative: never delete what cannot be proven ours). The
@@ -161,7 +161,7 @@ func placeholderResidue(inst *projfs.Instance, root string) []string {
 // Serve starts projecting p at root — an existing directory that
 // becomes the virtualization root (the caller's mountpoint,
 // REQ-api-mountpoint). The projection's report was already persisted
-// through the report sink; the server republishes it as read-only
+// through the report sink. The server republishes it as read-only
 // residuals
 // accumulate (REQ-proj-ro, REQ-proj-report).
 func Serve(p *projection.Projection, blobPath func(v1.Hash) string, publish projection.ReportSink, root string) (*Server, error) {
@@ -194,7 +194,7 @@ func Serve(p *projection.Projection, blobPath func(v1.Hash) string, publish proj
 		return nil, err
 	}
 	// ProjFS can dispatch callbacks before Start returns (OS probes
-	// land within milliseconds); instance-dependent callbacks wait
+	// land within milliseconds). Instance-dependent callbacks wait
 	// out this window on the pointer with a bounded spin.
 	instPtr.Store(inst)
 	return &Server{inst: inst, pr: pr, root: root, done: make(chan struct{})}, nil

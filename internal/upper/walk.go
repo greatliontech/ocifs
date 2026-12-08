@@ -56,7 +56,7 @@ func Walk(root string) (*State, error) {
 			st.Opaque[dir] = true
 			return nil
 		case strings.HasPrefix(base, TempPrefix):
-			// Inert orphan; skip its subtree if a directory somehow
+			// Inert orphan. Skip its subtree if a directory somehow
 			// bears the name (temps are files, but inertness is by
 			// name).
 			if d.IsDir() {
@@ -175,11 +175,11 @@ func readEntry(root, rel, hostPath string) (Entry, error) {
 			return Entry{}, err
 		}
 		e.Kind, e.Target = KindSymlink, target
-		// The kernel refuses user xattrs on symlinks; nothing more
+		// The kernel refuses user xattrs on symlinks. Nothing more
 		// to resolve (an overridden symlink is a stand-in, which is
 		// a regular file). A privileged writer could set security.*
 		// xattrs on these kinds natively — outside the unprivileged
-		// model this dialect serves; they would not present.
+		// model this dialect serves. They would not present.
 		return e, nil
 	case unix.S_IFIFO:
 		e.Kind = KindFifo
@@ -247,7 +247,7 @@ func readEntry(root, rel, hostPath string) (Entry, error) {
 			if err != nil || mv > 0o7777 {
 				return Entry{}, fmt.Errorf("upper: %q: malformed mode record %q", rel, val)
 			}
-			// The record is the presented mode; the host bits are
+			// The record is the presented mode. The host bits are
 			// machinery (REQ-writable-fidelity's mode override).
 			e.Mode = uint32(mv)
 		case strings.HasPrefix(name, XattrEscapePrefix):
@@ -279,7 +279,7 @@ func readEntry(root, rel, hostPath string) (Entry, error) {
 			}
 			e.Size = int64(len(e.Target))
 		case KindCharDev, KindBlockDev:
-			// Rdev may legitimately be 0:0; nothing to validate.
+			// Rdev may legitimately be 0:0. Nothing to validate.
 			e.Size = 0
 		default:
 			e.Size = 0

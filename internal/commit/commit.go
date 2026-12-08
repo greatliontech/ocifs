@@ -39,7 +39,7 @@ import (
 var epoch = time.Unix(0, 0)
 
 // Layer writes the canonical diff layer to w. The base view supplies
-// the comparison truth; the upper state supplies the presented
+// the comparison truth. The upper state supplies the presented
 // modifications. The result is deterministic: byte-identical for
 // equal inputs.
 func Layer(base *layer.View, up *upper.State, w io.Writer) error {
@@ -186,7 +186,7 @@ func Layer(base *layer.View, up *upper.State, w io.Writer) error {
 	// Entries: emit-iff-differs, plus the hardlink force-emit.
 	for p, e := range up.Entries {
 		if e.Kind == upper.KindSocket {
-			// The tar dialect has no socket type; sockets serve the
+			// The tar dialect has no socket type. Sockets serve the
 			// live mount only and are omitted from committed layers
 			// (REQ-writable-commit).
 			continue
@@ -217,7 +217,7 @@ func Layer(base *layer.View, up *upper.State, w io.Writer) error {
 
 	// The root: a recorded root (REQ-writable-dialect) commits as the
 	// layer's "./" entry exactly when its presented attributes differ
-	// from the base root's; an unrecorded root commits nothing.
+	// from the base root's. An unrecorded root commits nothing.
 	if up.Root != nil && rootDiffers(base, up.Root) {
 		hdr := headerFor(*up.Root)
 		hdr.Typeflag = tar.TypeDir
@@ -298,7 +298,7 @@ func entryDiffers(base *layer.View, up *upper.State, p string, fileHashes map[ui
 		return true
 	}
 	if up.Whiteouts[p] {
-		// A recreated entry beside its marker is a new object; the
+		// A recreated entry beside its marker is a new object. The
 		// base beneath is occluded — always a difference.
 		return true
 	}
@@ -314,8 +314,8 @@ func entryDiffers(base *layer.View, up *upper.State, p string, fileHashes map[ui
 	}
 	bmt := be.Header.ModTime
 	if bmt.IsZero() {
-		// Synthesized implied directories carry no recorded mtime;
-		// their presented truth is the epoch, never a zero-time
+		// Synthesized implied directories carry no recorded mtime.
+		// Their presented truth is the epoch, never a zero-time
 		// artifact (projection.md's fidelity rules).
 		bmt = epoch
 	}

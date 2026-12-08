@@ -23,7 +23,7 @@ import (
 // immutable view kernel composed with a live upper, presenting the
 // merge (writable.md REQ-writable-presented) behind the same
 // operations the read kernel serves. The on-disk upper is the single
-// source of truth; the in-memory index is a cache rebuilt from a
+// source of truth. The in-memory index is a cache rebuilt from a
 // walk alone (projection.md REQ-proj-upper-truth) — Refresh rebuilds
 // it after upper mutation, already-materialized nodes stay
 // point-in-time captures, and every new resolution reads the current
@@ -41,17 +41,17 @@ type Merged struct {
 	mu  sync.RWMutex
 	idx *upperIndex
 
-	// write is present on writable merges (NewMergedWritable); nil
+	// write is present on writable merges (NewMergedWritable) and nil
 	// means every mutating operation returns ErrReadOnly.
 	write *writeState
 	// wmu serializes mutating operations end to end — dialect steps
-	// and index maintenance; readers only ever block on mu's brief
+	// and index maintenance. Readers only ever block on mu's brief
 	// index critical sections, never on write-path I/O.
 	wmu sync.Mutex
 }
 
 // upperIndex is one immutable snapshot of the walked upper state
-// plus derived per-directory listings; Refresh swaps the whole
+// plus derived per-directory listings. Refresh swaps the whole
 // value.
 type upperIndex struct {
 	st *upper.State
@@ -59,15 +59,15 @@ type upperIndex struct {
 	// sorted entry-child basenames.
 	kids map[string][]string
 	// wh maps a directory path to its sorted whiteout-child
-	// basenames — verifier input; whiteouts also occlude through
+	// basenames — verifier input. Whiteouts also occlude through
 	// st.Whiteouts.
 	wh map[string][]string
 }
 
 // NewMerged composes the view kernel with the upper at upperRoot,
-// walking it once; the caller Refreshes after external mutation.
+// walking it once. The caller Refreshes after external mutation.
 func NewMerged(inner *Projection, upperRoot string) (*Merged, error) {
-	// The merge assumes the all-presenting byte-order envelope; a
+	// The merge assumes the all-presenting byte-order envelope. A
 	// folding comparator or name filter would let shadow suppression
 	// (exact-path) and lookup (comparator-equal) diverge. Enforced,
 	// not just assumed.
@@ -95,7 +95,7 @@ func NewMerged(inner *Projection, upperRoot string) (*Merged, error) {
 // Refresh rebuilds the in-memory upper index from a walk of the
 // upper alone (REQ-proj-upper-truth): the invalidation point after
 // upper mutation. Snapshots and nodes materialized earlier are
-// unaffected; new resolutions observe the new state.
+// unaffected. New resolutions observe the new state.
 func (m *Merged) Refresh() error {
 	st, err := upper.Walk(m.upperRoot)
 	if err != nil {
@@ -129,7 +129,7 @@ func (m *Merged) Refresh() error {
 // Readers hold mu.RLock for the duration of a resolution — the
 // write path mutates the index in place under mu.Lock, so a
 // resolution observes one consistent index state. Nodes and
-// snapshots copy what they keep; nothing references index maps
+// snapshots copy what they keep. Nothing references index maps
 // after the lock drops.
 
 // index returns the current index for quiescent callers (tests):
@@ -165,10 +165,10 @@ func baseDead(idx *upperIndex, p string) bool {
 }
 
 // Node is one presented entry of the merge. Immutable after
-// materialization — a point-in-time capture; identity is
+// materialization — a point-in-time capture. Identity is
 // deterministic so re-resolution after Refresh yields the same ID
 // for the same live object. Upper-backed nodes pin their inode open
-// (REQ-proj-identity's recycling guard); Close releases the pin.
+// (REQ-proj-identity's recycling guard). Close releases the pin.
 type Node struct {
 	id   ID
 	kind Kind
@@ -178,8 +178,8 @@ type Node struct {
 	// the whole presentation for base-presented nodes, identity and
 	// base children for shadowed ones. Nil for upper-born nodes.
 	view *Entry
-	// up is the upper's presented entry when the upper contributes;
-	// its attributes shadow the base's entirely. Nil for
+	// up is the upper's presented entry when the upper contributes.
+	// Its attributes shadow the base's entirely. Nil for
 	// base-presented nodes.
 	up  *upper.Entry
 	pin *os.File
@@ -210,7 +210,7 @@ func (n *Node) HostPath() string {
 func (n *Node) Pin() *os.File { return n.pin }
 
 // Close releases the inode pin. The node stays readable as a
-// record; content access through a recycled inode is no longer
+// record. Content access through a recycled inode is no longer
 // guarded. A node has a single owner: Close is not safe to race
 // with itself or with Pin.
 func (n *Node) Close() error {
@@ -257,14 +257,14 @@ func (n *Node) Header() tar.Header {
 		h.Devmajor = int64(n.up.Rdev.Major)
 		h.Devminor = int64(n.up.Rdev.Minor)
 	case upper.KindSocket:
-		// The tar vocabulary has no socket type; Kind() carries the
+		// The tar vocabulary has no socket type. Kind() carries the
 		// truth and the header stays a plain attribute record.
 	}
 	return h
 }
 
 // Xattrs returns the node's presented extended attributes: the
-// upper's resolved set for upper-backed nodes; for base-presented
+// upper's resolved set for upper-backed nodes, and for base-presented
 // nodes the recorded attributes with the machinery namespace
 // stripped — reserved names on base content are inert
 // (writable.md REQ-writable-reserved).
@@ -276,7 +276,7 @@ func (n *Node) Xattrs() map[string]string {
 	return upper.PresentedBaseXattrs(&h)
 }
 
-// ContentDigest returns a base-presented file's content-CAS key;
+// ContentDigest returns a base-presented file's content-CAS key,
 // zero for upper-backed nodes, whose content is HostPath's.
 func (n *Node) ContentDigest() v1.Hash {
 	if n.up != nil || n.view == nil {
@@ -322,7 +322,7 @@ func (m *Merged) Root() *Node {
 // an upper entry shadows the base entry at its path entirely, a
 // whiteout occludes the base subtree, an opaque directory presents
 // only upper content beneath it, everything else presents the base
-// (REQ-writable-presented). ok=false means not presented; a non-nil
+// (REQ-writable-presented). ok=false means not presented. A non-nil
 // error is an envelope or upper-access failure. Upper-backed
 // results hold an inode pin — the caller owns Close.
 func (m *Merged) Lookup(dir *Node, name string) (*Node, bool, error) {
@@ -379,10 +379,10 @@ func kindFromUpper(k upper.Kind) Kind {
 // materialize builds the presented node for an upper entry at p,
 // deciding identity per REQ-proj-identity: a shadow-in-place keeps
 // the view-derived ID (the base entry is visible modulo the shadow
-// and the entry is not hardlink-migrated); everything else derives
+// and the entry is not hardlink-migrated). Everything else derives
 // upper-born identity from the upper inode, failing loudly outside
 // the partition. pin controls whether the upper inode is pinned
-// open (Lookup pins; enumeration snapshots do not).
+// open (Lookup pins, enumeration snapshots do not).
 func (m *Merged) materialize(p, name string, ue upper.Entry, idx *upperIndex, pin bool) (*Node, error) {
 	var pinFile *os.File
 	var pinnedIno uint64
@@ -433,7 +433,7 @@ func (m *Merged) materialize(p, name string, ue upper.Entry, idx *upperIndex, pi
 func (m *Merged) presentedID(p string, ue upper.Entry, pinnedIno uint64, idx *upperIndex) (ID, *Entry, error) {
 	// Hardlink migration: any linkable kind sharing its upper inode
 	// carries the group's upper-born identity (REQ-writable-hardlink
-	// has no kind restriction); directories alone carry nlink >= 2
+	// has no kind restriction). Directories alone carry nlink >= 2
 	// without being linkable.
 	linked := ue.Kind != upper.KindDir && ue.Nlink > 1
 	if !baseDead(idx, p) && !linked {
@@ -556,8 +556,8 @@ func (m *Merged) OpenDir(dir *Node) (*DirSnapshot, error) {
 // listing — entry names with their inode identities, whiteout
 // names, the opaque flag — so the verifier changes exactly when the
 // upper mutates the listing (REQ-proj-enumeration). A kind change
-// cannot happen without an inode change, so the inode carries both;
-// attribute-only mutation of children moves nothing, and the
+// cannot happen without an inode change, so the inode carries both.
+// Attribute-only mutation of children moves nothing, and the
 // immutable base contribution needs no hashing. fnv64a is not
 // collision-resistant: a crafted collision costs only a missed
 // cookie invalidation for the mutator who crafted it.

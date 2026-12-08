@@ -10,7 +10,7 @@
 // digest only), and both path- and ID-addressable, so it serves FUSE
 // and FSKit (stable numeric IDs, positional cursors) and ProjFS
 // (path addressing, platform comparator, ContentID = digest) without
-// favoring either; identity never depends on the capability set, so
+// favoring either. Identity never depends on the capability set, so
 // the same image projects the same IDs on every backend and across
 // remounts.
 package projection
@@ -35,13 +35,13 @@ type ID uint64
 
 const (
 	// RootID is the projection root's identity
-	// (REQ-proj-identity; FSKit reserves 2 for the root).
+	// (REQ-proj-identity, FSKit reserves 2 for the root).
 	RootID ID = 2
 	// viewIDBase starts the view-derived range: view entries are
 	// assigned 16 upward in unified-view order.
 	viewIDBase ID = 16
 	// syntheticIDBase starts the [2^62, 2^63) partition, from which
-	// consumer-configured extra directories draw; upper-born entries
+	// consumer-configured extra directories draw. Upper-born entries
 	// of the writable stage draw from the disjoint [2^61, 2^62)
 	// partition below it, ino-derived, so upper-born identity can
 	// never shift with the extras configuration (REQ-proj-identity).
@@ -109,7 +109,7 @@ type Capabilities struct {
 	// omitted and reported, its subtree by containment.
 	ValidName func(name string) bool
 	// Symlinks, FIFOs, and Devices declare whether the backend can
-	// present the kind; an unsupported kind is omitted and reported.
+	// present the kind. An unsupported kind is omitted and reported.
 	Symlinks bool
 	FIFOs    bool
 	Devices  bool
@@ -131,7 +131,7 @@ type Entry struct {
 	header   tar.Header
 	digest   v1.Hash
 	parent   *Entry
-	children []*Entry // comparator-sorted; nil unless KindDir
+	children []*Entry // comparator-sorted, nil unless KindDir
 }
 
 // Name returns the entry's base name in its stored spelling — the
@@ -244,7 +244,7 @@ func (p *Projection) Seek(dir *Entry, name string) int {
 }
 
 // Report returns a copy of the projection report accumulated at
-// build time; the kernel state stays unreachable through it.
+// build time. The kernel state stays unreachable through it.
 func (p *Projection) Report() Report {
 	// The entries list is always present (REQ-proj-report): an empty
 	// report is an empty list, never an absent one.
@@ -340,13 +340,13 @@ func New(view *layer.View, extraDirs []string, caps Capabilities) (*Projection, 
 
 	nextViewID := viewIDBase
 	for _, ve := range view.Entries() {
-		// View names arrive cleaned (layer-semantics.md); the kernel
+		// View names arrive cleaned (layer-semantics.md). The kernel
 		// trusts that contract and errors below when it is broken.
 		name := ve.Header.Name
 		hdr := ve.Header
 		if name == "." {
 			// The view's root record projects onto the fixed root
-			// identity; it is never a child.
+			// identity. It is never a child.
 			p.root.header = hdr
 			continue
 		}
@@ -369,7 +369,7 @@ func New(view *layer.View, extraDirs []string, caps Capabilities) (*Projection, 
 		switch kind {
 		case KindCharDevice, KindBlockDevice:
 			// Every backend envelope presents devices as typed nodes
-			// without device numbers (REQ-proj-fidelity); dropping
+			// without device numbers (REQ-proj-fidelity). Dropping
 			// them once here enforces it for all three.
 			hdr.Devmajor, hdr.Devminor = 0, 0
 		case KindFile:
@@ -387,7 +387,7 @@ func New(view *layer.View, extraDirs []string, caps Capabilities) (*Projection, 
 		if !present {
 			if reason, wasOmitted := omitted[dir]; wasOmitted {
 				// Containment: the ancestor was omitted, so this
-				// entry cannot be presented either; it inherits the
+				// entry cannot be presented either. It inherits the
 				// ancestor's reason.
 				p.report.add(name, reason, "inside omitted "+dir)
 				if kind == KindDir {
@@ -458,7 +458,7 @@ func New(view *layer.View, extraDirs []string, caps Capabilities) (*Projection, 
 
 // addExtraDirs anchors the consumer-configured extra directories
 // (api.md REQ-api-extra-dirs) into the tree. Components already
-// presented are reused; missing components draw synthetic IDs
+// presented are reused. Missing components draw synthetic IDs
 // deterministically — the configured set is sorted, so the same
 // configuration projects the same IDs across remounts. A component
 // that exists as a non-directory is a configuration conflict, not an

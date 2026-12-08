@@ -35,7 +35,7 @@ func fallbackPlatform(goos, goarch string, armVariant func() string) v1.Platform
 // parseARMVariant maps /proc/cpuinfo content to the OCI variant of
 // a 32-bit arm host, first core wins. The kernel's "CPU
 // architecture" field carries proc_arch strings (5T/5TE/5TEJ,
-// 6TEJ, 7, 7M, 8, AArch64 on old arm64 kernels); 8-class values
+// 6TEJ, 7, 7M, 8, AArch64 on old arm64 kernels). 8-class values
 // mean 32-bit userland on v8 hardware, which runs arm/v7 images.
 // Unrecognized content yields no variant
 // (REQ-store-platform-default: loud ambiguity over a guess).
@@ -59,7 +59,7 @@ func parseARMVariant(cpuinfo []byte) string {
 		}
 	}
 	// ARM1176 kernels report architecture 7 with a v6 model name
-	// (Raspberry Pi 1/Zero); the model line is the truth there —
+	// (Raspberry Pi 1/Zero). The model line is the truth there —
 	// v7 binaries trap on this hardware.
 	if arch == "7" && strings.HasPrefix(strings.ToLower(model), "armv6-compatible") {
 		return "v6"
@@ -133,7 +133,7 @@ func indexPlatforms(idx *v1.IndexManifest) string {
 
 // configMatchesPlatform applies the request-field match rule to a
 // direct manifest's config platform (REQ-store-platform-strict's
-// manifest clause; only explicit requests are checked).
+// manifest clause, only explicit requests are checked).
 func configMatchesPlatform(req v1.Platform, cfg *v1.ConfigFile) bool {
 	if cfg == nil {
 		return false

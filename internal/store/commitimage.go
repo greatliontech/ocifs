@@ -83,7 +83,7 @@ func (s *Store) CommitUpper(ctx context.Context, img *Image, upperRoot string) (
 		return v1.Hash{}, fmt.Errorf("base manifest %s: %w", img.Hash(), err)
 	}
 
-	// Config: diff IDs and history extended; the uncompressed
+	// Config: diff IDs and history extended. The uncompressed
 	// layer's blob digest is its diff ID. No commit-time values —
 	// a committed image is as deterministic as its layer.
 	conf := img.ConfigFile().DeepCopy()

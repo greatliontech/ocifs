@@ -21,7 +21,7 @@ const (
 
 // ErrPathEscape reports a layer entry whose cleaned path cannot
 // exist in a real root filesystem — it escapes the image root, or
-// exceeds the length bound below; unification fails on it
+// exceeds the length bound below. Unification fails on it
 // (REQ-unify-contained).
 const ErrPathEscape Error = "layer entry escapes the image root"
 
@@ -125,7 +125,7 @@ func Unify(layers []Layer) (*View, error) {
 			}
 		}
 
-		// Pass 2 — content entries in tar order; later entries
+		// Pass 2 — content entries in tar order. Later entries
 		// overwrite earlier ones (sequential-extraction semantics).
 		for _, e := range l {
 			if metaType(e.Header.Typeflag) {
@@ -175,7 +175,7 @@ func Unify(layers []Layer) (*View, error) {
 
 			if e.Header.Typeflag == tar.TypeLink {
 				// Hardlinks resolve at their own position, like
-				// os.Link at extraction time; the captured content
+				// os.Link at extraction time. The captured content
 				// identity rides the entry (REQ-unify-hardlink).
 				target := cleanName(e.Header.Linkname)
 				if target == name {
@@ -257,7 +257,7 @@ func buildView(root *node) *View {
 			switch {
 			case child.entry != nil:
 				// The placement site already wrote the cleaned full
-				// path; a second write here would be a redundant
+				// path. A second write here would be a redundant
 				// source that could silently disagree.
 				entries = append(entries, *child.entry)
 			case child.isDir():

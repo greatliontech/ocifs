@@ -1,9 +1,9 @@
 package projection
 
 // ReportSink persists a projection report into the mount's
-// bookkeeping record (REQ-proj-report; store.md
+// bookkeeping record (REQ-proj-report, store.md
 // REQ-store-bookkeeping mounts keyspace). Backends that accumulate
-// residuals call it again with the grown report; publication is
+// residuals call it again with the grown report. Publication is
 // transactional at the sink.
 type ReportSink func(Report) error
 

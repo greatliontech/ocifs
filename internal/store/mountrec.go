@@ -31,9 +31,9 @@ const mountRecVersion = 1
 // decides liveness — every claim's claim lock does.
 type LivenessIdentity struct {
 	Pid       int64
-	StartTime uint64 // kernel start-time ticks; zero where unavailable
-	PidNS     string // PID-namespace identity; empty where unavailable
-	BootID    string // boot identity; empty where unavailable
+	StartTime uint64 // kernel start-time ticks, zero where unavailable
+	PidNS     string // PID-namespace identity, empty where unavailable
+	BootID    string // boot identity, empty where unavailable
 }
 
 // MountRecord is the mounts-row value.
@@ -48,7 +48,7 @@ type MountRecord struct {
 	// REQ-store-bookkeeping):
 	// without it a reader mid-mount takes "no omissions" from a
 	// report that does not exist yet. Fresh registrations start
-	// unpublished; publication sets it atomically with the report.
+	// unpublished. Publication sets it atomically with the report.
 	Published bool
 }
 
@@ -179,7 +179,7 @@ func (b *bookkeeping) MountPut(ctx context.Context, id string, rec MountRecord) 
 	})
 }
 
-// MountGet loads the mount's record; a missing row is
+// MountGet loads the mount's record. A missing row is
 // os.ErrNotExist.
 func (b *bookkeeping) MountGet(ctx context.Context, id string) (MountRecord, error) {
 	var rec MountRecord
@@ -228,7 +228,7 @@ func (b *bookkeeping) MountRowPresent(ctx context.Context, id string) (bool, err
 // and marks it published — read-modify-write in one write
 // transaction, so the flag is atomic with the report it marks
 // (REQ-store-bookkeeping) and a backend republishing accumulated
-// residuals never races another field; republication is an
+// residuals never races another field. Republication is an
 // idempotent set.
 func (b *bookkeeping) MountUpdateReport(ctx context.Context, id string, rep projection.Report) error {
 	return b.db.Update(ctx, func(tx *pando.Tx) error {
@@ -257,7 +257,7 @@ func (b *bookkeeping) MountUpdateReport(ctx context.Context, id string, rep proj
 // row: this process's liveness identity, an empty report, and —
 // structurally, by zero value — unpublished (store.md
 // REQ-store-bookkeeping: every fresh registration starts
-// unpublished; a remount over a dead row must never inherit the
+// unpublished, a remount over a dead row must never inherit the
 // dead mount's published report as its own).
 func newMountRecord(image v1.Hash, upperName, mountpoint string) MountRecord {
 	return MountRecord{
@@ -326,7 +326,7 @@ func (c *MountClaim) retire() {
 // the base binding happen under the held claim, so a concurrent
 // RemoveUpper (which holds the same lock across its row delete and
 // tree removal) can never interleave with an upper being brought
-// up. ErrHeld refuses as already-serving; ownership passes to the
+// up. ErrHeld refuses as already-serving. Ownership passes to the
 // registration, which folds it into the mount's claim.
 func (s *Store) ClaimUpper(name string) (*oslock.Lock, error) {
 	if !validMountID(name) {
@@ -406,7 +406,7 @@ func (s *Store) RegisterMountRecordArbitrated(ctx context.Context, id string, im
 
 // RegisterMountRecordClaimed registers the mount row using a pre-held
 // mountLock from ClaimMount (plus optional pre-held upper lock).
-// Ownership of both locks transfers unconditionally; if registration
+// Ownership of both locks transfers unconditionally. If registration
 // fails and cleanupStateDir is non-empty, cleanupStateDir is removed
 // BEFORE releasing mountLock so no unfenced stateDir deletion races a
 // concurrent remount.
@@ -442,7 +442,7 @@ func (s *Store) RegisterMountRecordClaimed(ctx context.Context, id string, image
 // DeregisterMount removes the mount's row and retires its claim, in
 // that order (REQ-store-mount-registry: row removed, lock file
 // unlinked while held, then released) — on clean unmount and on a
-// failed mount attempt alike; the store-managed mountpoint
+// failed mount attempt alike. The store-managed mountpoint
 // directory remains for the consumer (api.md REQ-api-mountpoint)
 // as collectible scaffolding. A nil claim removes the row only.
 func (s *Store) DeregisterMount(ctx context.Context, id string, claim *MountClaim) error {

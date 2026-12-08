@@ -28,7 +28,7 @@ type Config struct {
 	// (api.md REQ-api-mount-darwin).
 	Store string
 	// Image is the digest-form reference (repository@digest) of the
-	// image to serve; the appex resolves it against cached content
+	// image to serve. The appex resolves it against cached content
 	// only, never the network (REQ-store-pull-policy Never).
 	Image string
 	// Platform optionally names an explicit platform.
@@ -47,7 +47,7 @@ type Config struct {
 // state=…. Values are percent-encoded by the orchestrator
 // (EncodeMountOptions), so paths carrying spaces or commas — the
 // app-group container path always carries a space — survive the
-// option syntax; unencoded values without reserved bytes parse
+// option syntax. Unencoded values without reserved bytes parse
 // identically for hand-written mounts.
 func ParseConfig(resourceURL string, args []string) (Config, error) {
 	var cfg Config
@@ -194,8 +194,8 @@ func loadVolume(cfg Config) (*Volume, fskit.VolumeIdentity, error) {
 	}
 
 	if cfg.State == "" {
-		// The report must have a per-mount home (REQ-proj-report);
-		// silently self-registering one would leak state directories
+		// The report must have a per-mount home (REQ-proj-report).
+		// Silently self-registering one would leak state directories
 		// nothing reclaims.
 		return nil, fskit.VolumeIdentity{}, fmt.Errorf("mount options name no per-mount state directory (state=…)")
 	}

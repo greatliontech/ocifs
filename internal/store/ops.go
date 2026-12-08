@@ -16,8 +16,8 @@ import (
 // holds one row per in-flight extra-transactional operation: export
 // materializations, commits, sweeps. A row's claim lock (held-lock
 // liveness) is its life: while held, its pinned digests are
-// collection roots and its recorded temporaries are sweep-exempt;
-// unheld, the row is debris. The ingest lease is not a row at all —
+// collection roots and its recorded temporaries are sweep-exempt.
+// Unheld, the row is debris. The ingest lease is not a row at all —
 // it is the locks/ingest lock itself (REQ-store-single-writer).
 
 const opRecVersion = 1
@@ -170,7 +170,7 @@ func decodeOpRecord(data []byte) (OpRecord, error) {
 // processes, a crashed holder's lease releases with its process,
 // and a waiter proceeds promptly once the kernel frees the lock,
 // cancellably and without leaving abandoned waiters. The lease
-// spans content writes through the root-row commit; the caller
+// spans content writes through the root-row commit. The caller
 // releases with ReleaseIngestLease.
 func (s *Store) AcquireIngestLease(ctx context.Context) (*oslock.Lock, error) {
 	l, err := oslock.Acquire(ctx, s.ingestLockPath())

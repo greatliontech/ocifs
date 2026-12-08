@@ -10,7 +10,7 @@ import (
 // length-prefixed raw bytes — names, link targets, xattr keys and
 // values round-trip byte-exactly with no escaping layer — and
 // integers are varints. A record's first byte is its format
-// version; a foreign version is handled as the keyspace's
+// version. A foreign version is handled as the keyspace's
 // absent-row case.
 
 type binWriter struct{ buf []byte }

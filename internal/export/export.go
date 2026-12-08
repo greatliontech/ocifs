@@ -63,8 +63,8 @@ func (e *IntegrityError) Is(target error) bool {
 // afterwards (REQ-export-atomic is the caller's obligation).
 //
 // Ordering: the sorted view yields parents before children, so one
-// forward pass creates the tree; hardlinks are deferred until every
-// regular file exists (a link may sort before its target); directory
+// forward pass creates the tree. Hardlinks are deferred until every
+// regular file exists (a link may sort before its target). Directory
 // permissions and times are applied in a reverse pass, children
 // first, so restrictive modes cannot block the export and creating
 // children cannot disturb recorded directory times
@@ -72,7 +72,7 @@ func (e *IntegrityError) Is(target error) bool {
 //
 // Cancellation: ctx is checked before each entry in every pass and
 // per chunk inside blob copies, so cancellation aborts promptly even
-// mid-way through a single large file (REQ-export-cancel); the
+// mid-way through a single large file (REQ-export-cancel). The
 // caller's temporary-cleanup error path covers the abort.
 func Materialize(ctx context.Context, root *os.Root, view *layer.View, blobPath func(v1.Hash) string) error {
 	return materialize(ctx, root, view, blobPath, false)
@@ -119,7 +119,7 @@ func materialize(ctx context.Context, root *os.Root, view *layer.View, blobPath 
 		e := &entries[i]
 		name := e.Header.Name
 		if name == "." {
-			// The root's own attributes; applied in the reverse pass.
+			// The root's own attributes, applied in the reverse pass.
 			continue
 		}
 		switch e.Header.Typeflag {
@@ -235,7 +235,7 @@ func applyDirAttrs(root *os.Root, name string, e *layer.Entry, privileged bool) 
 		}
 	}
 	// Apply times before final Chmod so restrictive directory modes (e.g.
-	// 0000 on ".") do not block os.Root.Chtimes resolution; chmod only
+	// 0000 on ".") do not block os.Root.Chtimes resolution. Chmod only
 	// updates ctime, never mtime.
 	if !e.Header.ModTime.IsZero() {
 		if err := root.Chtimes(name, e.Header.ModTime, e.Header.ModTime); err != nil {
@@ -268,7 +268,7 @@ func modeSpecial(e *layer.Entry) fs.FileMode {
 
 // copyBlob copies the entry's content out of the CAS into a fresh
 // exported file — a copy, never a link into the store
-// (REQ-export-copy); the CAS entry itself is never opened for
+// (REQ-export-copy). The CAS entry itself is never opened for
 // writing (REQ-export-immutable).
 func copyBlob(ctx context.Context, root *os.Root, name string, e *layer.Entry, blobPath func(v1.Hash) string, verify bool) error {
 	srcPath := blobPath(e.Digest)
@@ -389,12 +389,12 @@ func materializeLink(ctx context.Context, root *os.Root, view *layer.View, e *la
 		te.Header.Uid == e.Header.Uid && te.Header.Gid == e.Header.Gid &&
 		te.Header.ModTime.Equal(e.Header.ModTime) {
 		// The target must already be on disk (chain-depth ordering
-		// guarantees it); anything else falls through to the copy.
+		// guarantees it). Anything else falls through to the copy.
 		if _, err := root.Lstat(target); err == nil {
 			if err := root.Link(target, name); err != nil {
 				return collide(name, err)
 			}
-			// The link shares the target's inode; the target's
+			// The link shares the target's inode. The target's
 			// attribute application covers it (the view gave both
 			// the same inode attributes).
 			return nil
@@ -409,7 +409,7 @@ func materializeLink(ctx context.Context, root *os.Root, view *layer.View, e *la
 // linkDepth counts the chain of link entries from e to a plain-file
 // target: 0 for a regular target, 1 for a link onto it, and so on.
 // The view-size bound terminates cyclic chains (a view can hold
-// them); a bound-exceeding depth just sorts last, and the on-disk
+// them). A bound-exceeding depth just sorts last, and the on-disk
 // check at materialization breaks the cycle with a copy.
 func linkDepth(view *layer.View, e *layer.Entry) int {
 	depth := 0

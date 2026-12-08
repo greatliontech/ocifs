@@ -133,7 +133,7 @@ func (vol *Volume) GetAttributes(item fskit.Item, req fskit.GetAttributesRequest
 		parentID = fskit.ItemID(p.ID())
 	}
 	// Populating more than req.Wanted is harmless per the binding
-	// contract; the full recorded envelope is returned.
+	// contract. The full recorded envelope is returned.
 	return fskit.Attributes{
 		Type:       itemType(e.Kind()),
 		Mode:       uint32(h.Mode) & 0o7777,
@@ -221,7 +221,7 @@ func (vol *Volume) Enumerate(dir fskit.Item, cookie fskit.DirCookie, verifier fs
 	if d.Kind() != projection.KindDir {
 		return 0, fskit.ENOTDIR
 	}
-	// The kernel forwards cookies verbatim; a wrapped or runaway
+	// The kernel forwards cookies verbatim. A wrapped or runaway
 	// value is a completed (or nonsensical) enumeration, never an
 	// index to crash on.
 	start := int64(cookie)

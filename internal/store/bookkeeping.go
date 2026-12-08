@@ -18,7 +18,7 @@ import (
 // bookkeeping is the store's pando database (docs/specs/store.md
 // REQ-store-bookkeeping): every record only ocifs interprets, keys
 // and values byte-exact, transactional and cross-process. The
-// database lives under bookkeeping/ and is owned entirely by pando;
+// database lives under bookkeeping/ and is owned entirely by pando.
 // ocifs never touches the files directly.
 type bookkeeping struct {
 	db  *pando.DB
@@ -286,8 +286,8 @@ func refKey(ref name.Reference) []byte {
 	return k.Bytes()
 }
 
-// RefGet returns (digest, true, nil) if present; (zero, false, nil)
-// if missing. A per-operation read transaction, per
+// RefGet returns (digest, true, nil) if present, or (zero, false, nil)
+// if missing. It runs a per-operation read transaction, per
 // REQ-store-single-writer's long-lived-reader rule.
 func (b *bookkeeping) RefGet(ctx context.Context, ref name.Reference) (v1.Hash, bool, error) {
 	var h v1.Hash
@@ -301,7 +301,7 @@ func (b *bookkeeping) RefGet(ctx context.Context, ref name.Reference) (v1.Hash, 
 		if err != nil || !ok {
 			return err
 		}
-		// The value is borrowed until transaction close; parse
+		// The value is borrowed until transaction close. Parse
 		// inside the transaction.
 		parsed, err := v1.NewHash(string(v))
 		if err != nil {
@@ -371,7 +371,7 @@ func (b *bookkeeping) UpperBind(ctx context.Context, name string, base v1.Hash) 
 	return recorded, err
 }
 
-// UpperBinding reads the named upper's base binding; a missing row
+// UpperBinding reads the named upper's base binding. A missing row
 // is os.ErrNotExist.
 func (b *bookkeeping) UpperBinding(ctx context.Context, name string) (v1.Hash, error) {
 	var recorded v1.Hash

@@ -43,7 +43,7 @@ func (s *Store) RemoveRef(ctx context.Context, refStr string) error {
 // each live mount serves, by the mount's id, and the ids of live rows
 // this version cannot read, whose image is unknown. Liveness is the
 // claim's, by try-lock, non-blocking inside the write transaction
-// (held-lock liveness ordering); undecided is never read as dead.
+// (held-lock liveness ordering). Undecided is never read as dead.
 type liveMounts struct {
 	served  map[v1.Hash][]string
 	foreign []string
@@ -52,7 +52,7 @@ type liveMounts struct {
 // liveOpPins is what live in-flight operations pin right now: every
 // pinned digest of every readable ops row whose claim is held (a
 // hold among them, api.md REQ-api-hold). A live row this version
-// cannot read pins what it cannot report; collection halts visibly
+// cannot read pins what it cannot report. Collection halts visibly
 // under it (REQ-store-bookkeeping), which is where it is reported.
 // Liveness is the claim's, judged as for mounts.
 func (s *Store) liveOpPins(tx *pando.Tx) (map[v1.Hash]bool, error) {
@@ -123,7 +123,7 @@ func (s *Store) RemoveImage(ctx context.Context, manifest v1.Hash) error {
 			return err
 		}
 		// Acquisition of a committed image records a local-namespace
-		// refs row (REQ-store-gc-roots digest-form rooting); removal
+		// refs row (REQ-store-gc-roots digest-form rooting). Removal
 		// severs those resolution rows too, or the image would stay
 		// rooted by its own past mounts (api.md REQ-api-remove).
 		refs, err := tx.Tree(ksRefs)
@@ -214,9 +214,9 @@ func (s *Store) RemoveUpper(ctx context.Context, upperName string) error {
 // returning what stays kept, deduplicated and sorted by digest: the
 // local images live mounts serve, and the images live in-flight
 // operations pin — a hold among them, an export in flight likewise
-// (api.md REQ-api-remove: the operator's emptying of the store;
+// (api.md REQ-api-remove: the operator's emptying of the store,
 // REQ-api-hold). A live mount row this version cannot read may serve
-// any local image, so under one every local image is kept; a live
+// any local image, so under one every local image is kept. A live
 // ops row this version cannot read pins what it cannot report, and
 // collection halts under it. A kept image stays rooted by its mounts
 // row or its operation regardless, so severing its reference changes
