@@ -22,11 +22,6 @@
   foreign process holds open at unmount survives the residue sweep
   unreported. Lands: when the windows row probes it and the sweep's
   answer is dispositioned.
-- `docs/issues/store-tests-linux-gated.md` — `gc_test.go`,
-  `gc_transition_test.go`, and portable `export_test.go` are ungated
-  using `requireRetired` (with Unix-only export tests in
-  `export_unix_test.go`) and cross-compile for darwin and windows.
-  Lands: when they execute green on the windows and darwin CI rows.
 - `docs/issues/projfs-fskit-write-arms.md` — writable mounts are
   FUSE-only, and the ProjFS/FSKit backends need write-engine glue plus
   platform fidelity mechanics. Lands: per backend, when its platform
