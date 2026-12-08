@@ -118,6 +118,8 @@ type Store struct {
 	autoGC              bool
 	gcGrace             time.Duration
 	verifyCachedExports bool
+	// publishDirFn overrides renameDir for export publication in tests.
+	publishDirFn func(src, dst string) error
 }
 
 type ingestLockEntry struct {

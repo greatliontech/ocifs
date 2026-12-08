@@ -50,9 +50,12 @@ func (s *Store) Export(ctx context.Context, img *Image) (string, error) {
 	if err := s.materializeAt(ctx, view, final, img.Hash(), false); err != nil {
 		// Two exporters of one digest race benignly: the loser's
 		// rename fails against the winner's complete directory, and
-		// immutability makes the winner's tree the same tree.
-		if _, statErr := os.Stat(final); statErr == nil {
-			return final, nil
+		// immutability makes the winner's tree the same tree. Never
+		// swallow a post-rename mode restoration failure as a cache hit.
+		if !errors.Is(err, errRestoreMode) {
+			if _, statErr := os.Stat(final); statErr == nil {
+				return final, nil
+			}
 		}
 		return "", err
 	}
@@ -76,7 +79,7 @@ func verifyExistingExport(ctx context.Context, final string, view *layer.View, a
 	if !fi.IsDir() {
 		return true, false, nil
 	}
-	rootMode := fi.Mode() & (fs.ModePerm | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky)
+	rootMode := fi.Mode() & dirPermMask
 	var restoreRootMode bool
 	if allowChmod && runtime.GOOS != "windows" && rootMode&0o500 != 0o500 {
 		// Lift BEFORE os.OpenRoot so both non-readable (0000/0111) and
@@ -85,7 +88,7 @@ func verifyExistingExport(ctx context.Context, final string, view *layer.View, a
 		// declares "." at this exact restrictive mode. Omitted or mismatched
 		// roots are treated as tampered.
 		if dot, ok := view.Lookup("."); ok {
-			want := dot.Header.FileInfo().Mode() & (fs.ModePerm | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky)
+			want := dot.Header.FileInfo().Mode() & dirPermMask
 			if rootMode == want {
 				if cerr := os.Chmod(final, rootMode|0o500); cerr == nil {
 					restoreRootMode = true
@@ -225,7 +228,7 @@ func (s *Store) ExportVerified(ctx context.Context, img *Image) (string, error) 
 		// errors, and never if a concurrent racer healed final).
 		if dirtyInitial && errors.Is(err, ErrIntegrity) {
 			if pNow, cleanNow, verr := verifyExistingExport(context.WithoutCancel(ctx), final, view, true); verr == nil && pNow && !cleanNow {
-				_ = os.Rename(final, condemned)
+				_ = condemnDir(final, condemned)
 			}
 		}
 		if errors.Is(err, ErrIntegrity) {
@@ -238,11 +241,17 @@ func (s *Store) ExportVerified(ctx context.Context, img *Image) (string, error) 
 	}
 
 	// Fast publication when final was absent: if a concurrent racer
-	// won os.Rename(tmp, final) ahead of us, verify the winner's tree
-	// in place without ever condemning or unlinking it.
+	// won publishDir(tmp, final) ahead of us, verify the winner's tree
+	// in place without ever condemning or unlinking it. Never fall
+	// through on errRestoreMode, because a rolled-back tmp still
+	// carries the temporarily lifted mode.
 	if !dirtyInitial {
-		if err := os.Rename(tmp, final); err == nil {
+		err := s.publishDir(tmp, final)
+		if err == nil {
 			return final, nil
+		}
+		if errors.Is(err, errRestoreMode) {
+			return "", err
 		}
 	}
 
@@ -257,13 +266,15 @@ func (s *Store) ExportVerified(ctx context.Context, img *Image) (string, error) 
 		return final, nil
 	}
 	if presentNow {
-		if rerr := os.Rename(final, condemned); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+		if rerr := condemnDir(final, condemned); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
 			return "", rerr
 		}
 	}
-	if err := os.Rename(tmp, final); err != nil {
-		if pWin, cleanWin, verr := verifyExistingExport(ctx, final, view, true); verr == nil && pWin && cleanWin {
-			return final, nil
+	if err := s.publishDir(tmp, final); err != nil {
+		if !errors.Is(err, errRestoreMode) {
+			if pWin, cleanWin, verr := verifyExistingExport(ctx, final, view, true); verr == nil && pWin && cleanWin {
+				return final, nil
+			}
 		}
 		return "", err
 	}
@@ -348,5 +359,97 @@ func (s *Store) materializeAt(ctx context.Context, view *layer.View, final strin
 	if err := root.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp, final)
+	return s.publishDir(tmp, final)
+}
+
+func (s *Store) publishDir(src, dst string) error {
+	if s.publishDirFn != nil {
+		return s.publishDirFn(src, dst)
+	}
+	return renameDir(src, dst)
+}
+
+const (
+	dirPermMask    = fs.ModePerm | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky
+	errRestoreMode = Error("restore directory mode after rename")
+)
+
+// renameDir publishes src to dst, temporarily lifting src's owner rwx bits
+// when a platform's rename(2) refuses moving a restrictive directory
+// (macOS/APFS and BSD check write/search permission on a renamed directory
+// to update ".."), then restoring the exact original mode on the moved
+// directory inode via fchmod (or rolling back if restoration fails).
+func renameDir(src, dst string) error {
+	return renameDirWith(src, dst, true, os.Rename)
+}
+
+// condemnDir moves a dirty or unreachable directory src to a temporary dst
+// slated for immediate removal. When rename(2) refuses moving a restrictive
+// directory, it grants owner write/search while clearing read bits (0o300)
+// so concurrent read-only verifiers cannot list the condemned tree during
+// the retry window, restores src's mode if the retry fails, and skips
+// re-locking dst on success because dst is immediately removed.
+func condemnDir(src, dst string) error {
+	return renameDirWith(src, dst, false, os.Rename)
+}
+
+func renameDirWith(src, dst string, restoreDst bool, renameFn func(oldpath, newpath string) error) error {
+	return renameDirHooks(src, dst, restoreDst, renameFn, func(f *os.File, m fs.FileMode) error {
+		return f.Chmod(m)
+	})
+}
+
+func renameDirHooks(
+	src, dst string,
+	restoreDst bool,
+	renameFn func(oldpath, newpath string) error,
+	fchmodFn func(*os.File, fs.FileMode) error,
+) error {
+	err := renameFn(src, dst)
+	if err == nil || runtime.GOOS == "windows" || !errors.Is(err, fs.ErrPermission) {
+		return err
+	}
+	fi, serr := os.Lstat(src)
+	if serr != nil || !fi.IsDir() {
+		return err
+	}
+	origMode := fi.Mode() & dirPermMask
+	if !restoreDst {
+		if origMode&0o300 == 0o300 {
+			return err
+		}
+		if cerr := os.Chmod(src, (origMode&^0o444)|0o300); cerr != nil {
+			return err
+		}
+		if rerr := renameFn(src, dst); rerr != nil {
+			_ = os.Chmod(src, origMode)
+			return rerr
+		}
+		return nil
+	}
+	if origMode&0o700 == 0o700 {
+		return err
+	}
+	if cerr := os.Chmod(src, origMode|0o700); cerr != nil {
+		return err
+	}
+	f, oerr := os.Open(src)
+	if oerr != nil {
+		if cerr := os.Chmod(src, origMode); cerr != nil {
+			return fmt.Errorf("%w: %w", errRestoreMode, cerr)
+		}
+		return err
+	}
+	defer f.Close()
+	if rerr := renameFn(src, dst); rerr != nil {
+		if cerr := fchmodFn(f, origMode); cerr != nil {
+			return fmt.Errorf("%w: %w", errRestoreMode, cerr)
+		}
+		return rerr
+	}
+	if cerr := fchmodFn(f, origMode); cerr != nil {
+		_ = renameFn(dst, src)
+		return fmt.Errorf("%w: %w", errRestoreMode, cerr)
+	}
+	return nil
 }

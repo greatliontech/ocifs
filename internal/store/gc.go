@@ -1069,7 +1069,7 @@ func (s *Store) deleteDiskItem(it gcItem, sweepOpID string, res *GCResult) error
 // collects immediately once the op lock drops.
 func removeExportTree(final, sweepOpID string) (bool, error) {
 	tmp := filepath.Join(filepath.Dir(final), ".export-gc-"+sweepOpID+"."+uuid.NewString())
-	if err := os.Rename(final, tmp); err != nil {
+	if err := condemnDir(final, tmp); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return false, nil
 		}
