@@ -697,6 +697,11 @@ func (w *Writer) PublishDir(rel string, mode uint32, uid, gid int, mtime time.Ti
 		os.RemoveAll(tmp)
 		return err
 	}
+	// Ownership before mode: native Lchown clears setuid/setgid on privileged
+	// hosts, so apply ownership first and then set the recorded mode bits.
+	if err := applyTempOwner(tmp, uid, gid); err != nil {
+		return fail(err)
+	}
 	hm, rec := hostModeFor(mode, true)
 	if err := unix.Chmod(tmp, hm); err != nil {
 		return fail(&os.PathError{Op: "chmod", Path: tmp, Err: err})
@@ -705,9 +710,6 @@ func (w *Writer) PublishDir(rel string, mode uint32, uid, gid int, mtime time.Ti
 		if err := unix.Lsetxattr(tmp, XattrMode, []byte(strconv.FormatUint(uint64(mode&0o7777), 8)), 0); err != nil {
 			return fail(&os.PathError{Op: "lsetxattr", Path: tmp, Err: err})
 		}
-	}
-	if err := applyTempOwner(tmp, uid, gid); err != nil {
-		return fail(err)
 	}
 	for name, val := range xattrs {
 		if err := unix.Lsetxattr(tmp, name, []byte(val), 0); err != nil {

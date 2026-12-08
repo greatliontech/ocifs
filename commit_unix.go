@@ -5,6 +5,8 @@ package ocifs
 import (
 	"context"
 	"fmt"
+
+	v1 "github.com/google/go-containerregistry/pkg/v1"
 )
 
 // Commit serializes an upper's canonical diff over its base image
@@ -34,7 +36,7 @@ func (o *OCIFS) Commit(ctx context.Context, baseRef string, opts ...CommitOption
 	if err != nil {
 		return nil, err
 	}
-	var digest = base.Hash()
+	var digest v1.Hash
 	if r.upperName != "" {
 		digest, err = o.store.CommitNamedUpper(ctx, base, r.upperName)
 	} else {

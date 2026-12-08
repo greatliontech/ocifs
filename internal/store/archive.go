@@ -47,6 +47,9 @@ const (
 // writer's refusal — leaves the writer holding a partial archive,
 // as any stream does.
 func (s *Store) Archive(ctx context.Context, img *Image, w io.Writer, form ArchiveForm) (v1.Hash, error) {
+	if form != DockerArchive && form != OCILayout {
+		return v1.Hash{}, fmt.Errorf("archive %s: no archive form %d", img.h, form)
+	}
 	opClaim, err := s.BeginOp(ctx, opKindArchive, []v1.Hash{img.h}, nil)
 	if err != nil {
 		if errors.Is(err, ErrCondemned) {
@@ -90,7 +93,12 @@ func (s *Store) Archive(ctx context.Context, img *Image, w io.Writer, form Archi
 		if err := s.writeBlob(tw, entry.Config, m.Config.Digest); err != nil {
 			return v1.Hash{}, fmt.Errorf("archive %s: blob %s: %w", img.h, m.Config.Digest, err)
 		}
+		writtenLayers := make(map[v1.Hash]struct{}, len(m.Layers))
 		for i, l := range m.Layers {
+			if _, seen := writtenLayers[l.Digest]; seen {
+				continue
+			}
+			writtenLayers[l.Digest] = struct{}{}
 			if err := s.writeBlob(tw, entry.Layers[i], l.Digest); err != nil {
 				return v1.Hash{}, fmt.Errorf("archive %s: blob %s: %w", img.h, l.Digest, err)
 			}
@@ -106,6 +114,9 @@ func (s *Store) Archive(ctx context.Context, img *Image, w io.Writer, form Archi
 		platform := map[string]any{"os": img.conf.OS, "architecture": img.conf.Architecture}
 		if img.conf.Variant != "" {
 			platform["variant"] = img.conf.Variant
+		}
+		if img.conf.OSVersion != "" {
+			platform["os.version"] = img.conf.OSVersion
 		}
 		index, err := json.Marshal(map[string]any{
 			"schemaVersion": 2,
@@ -123,14 +134,17 @@ func (s *Store) Archive(ctx context.Context, img *Image, w io.Writer, form Archi
 		if err := writeBytes(tw, "blobs/"+img.h.Algorithm+"/"+img.h.Hex, raw); err != nil {
 			return v1.Hash{}, err
 		}
+		writtenBlobs := map[v1.Hash]struct{}{img.h: {}}
 		for _, h := range blobs {
+			if _, seen := writtenBlobs[h]; seen {
+				continue
+			}
+			writtenBlobs[h] = struct{}{}
 			if err := s.writeBlob(tw, "blobs/"+h.Algorithm+"/"+h.Hex, h); err != nil {
 				return v1.Hash{}, fmt.Errorf("archive %s: blob %s: %w", img.h, h, err)
 			}
 		}
 		id = img.h
-	default:
-		return v1.Hash{}, fmt.Errorf("archive %s: no archive form %d", img.h, form)
 	}
 	if err := tw.Close(); err != nil {
 		return v1.Hash{}, err

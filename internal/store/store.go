@@ -104,7 +104,9 @@ type Store struct {
 	// concurrent mutation between check and write. Shared per store
 	// root, not per Store instance — two instances over one root are
 	// still one ingesting process.
-	ingestMu *sync.Mutex
+	ingestMu      *sync.Mutex
+	ingestLockKey string
+	ingestClosed  sync.Once
 	// autoGC and gcGrace configure automatic collection
 	// (REQ-store-gc-collect); construction-time knobs
 	// (api.md REQ-api-construction).
@@ -113,12 +115,18 @@ type Store struct {
 	verifyCachedExports bool
 }
 
-// ingestLocks maps a cleaned store root to its in-process ingest
-// mutex. Path aliases (symlinks, relative vs absolute spellings) map
-// to distinct keys — the same residual the spec accepts for
-// cross-process writers, resolved when bookkeeping moves to shared
-// storage.
-var ingestLocks sync.Map
+type ingestLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
+// ingestLocks maps a cleaned store root to its refcounted in-process
+// ingest mutex so closing a Store reclaims its entry once no open
+// Store shares that root.
+var (
+	ingestLocksMu sync.Mutex
+	ingestLocks   = map[string]*ingestLockEntry{}
+)
 
 // leaseGuard is one request's lazily-acquired hold on the ingest
 // lease: the first content-tier write acquires
@@ -151,9 +159,31 @@ func (lg *leaseGuard) release(ctx context.Context) {
 	}
 }
 
-func ingestLockFor(root string) *sync.Mutex {
-	m, _ := ingestLocks.LoadOrStore(filepath.Clean(root), &sync.Mutex{})
-	return m.(*sync.Mutex)
+func ingestLockFor(root string) (string, *sync.Mutex) {
+	key := filepath.Clean(root)
+	ingestLocksMu.Lock()
+	defer ingestLocksMu.Unlock()
+	e := ingestLocks[key]
+	if e == nil {
+		e = &ingestLockEntry{}
+		ingestLocks[key] = e
+	}
+	e.refs++
+	return key, &e.mu
+}
+
+func releaseIngestLock(key string) {
+	if key == "" {
+		return
+	}
+	ingestLocksMu.Lock()
+	defer ingestLocksMu.Unlock()
+	if e := ingestLocks[key]; e != nil {
+		e.refs--
+		if e.refs <= 0 {
+			delete(ingestLocks, key)
+		}
+	}
 }
 
 // Internal is a token type permitting sibling packages under the
@@ -283,6 +313,7 @@ func NewStore(cfg Config) (*Store, error) {
 		return nil, err
 	}
 
+	ingestKey, ingestMu := ingestLockFor(path)
 	st := &Store{
 		path:                path,
 		auth:                cfg.Auth,
@@ -295,7 +326,8 @@ func NewStore(cfg Config) (*Store, error) {
 		gcGrace:             cfg.GCGrace,
 		ociDir:              ociDir,
 		verifier:            cfg.Verifier,
-		ingestMu:            ingestLockFor(path),
+		ingestMu:            ingestMu,
+		ingestLockKey:       ingestKey,
 		verifyCachedExports: cfg.VerifyCachedExports,
 	}
 	bk.s = st
@@ -812,7 +844,10 @@ func (s *Store) assemble(ctx context.Context, req request, top v1.Hash, f *fetch
 		}
 		batch, err := s.bk.LayerIdxGetBatch(ctx, digests)
 		if err != nil {
-			return nil, errIncomplete
+			if isHealableLayerIdxErr(err) {
+				return nil, errIncomplete
+			}
+			return nil, err
 		}
 		for _, l := range batch {
 			if !s.blobsPresent(l) {
@@ -824,6 +859,9 @@ func (s *Store) assemble(ctx context.Context, req request, top v1.Hash, f *fetch
 		layers = make([]layer.Layer, len(m.Layers))
 		for i, ld := range m.Layers {
 			l, err := s.bk.LayerIdxGet(ctx, ld.Digest)
+			if err != nil && !isHealableLayerIdxErr(err) {
+				return nil, err
+			}
 			if err != nil || !s.blobsPresent(l) {
 				// Missing or unreadable index, or an index naming a
 				// content blob that is gone: re-derive both from the
@@ -838,6 +876,14 @@ func (s *Store) assemble(ctx context.Context, req request, top v1.Hash, f *fetch
 	}
 
 	return &Image{h: child, conf: conf, layers: layers}, nil
+}
+
+// isHealableLayerIdxErr reports whether a LayerIdx lookup error indicates a
+// missing, foreign-version, or corrupt cached index record that self-heal can
+// regenerate from the retained compressed layer (REQ-store-self-heal), as
+// opposed to caller cancellation or database lifecycle errors.
+func isHealableLayerIdxErr(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, errBinTruncated) || errors.Is(err, errBinTrailing)
 }
 
 func (s *Store) ociBlobPath(h v1.Hash) string {
@@ -1121,7 +1167,13 @@ func (s *Store) extractTar(ctx context.Context, r io.Reader) (layer.Layer, error
 // Content tiers need no closing; a store left open until process
 // exit is crash-safe by the database's own contract.
 func (s *Store) Close() error {
-	if s == nil || s.bk == nil {
+	if s == nil {
+		return nil
+	}
+	s.ingestClosed.Do(func() {
+		releaseIngestLock(s.ingestLockKey)
+	})
+	if s.bk == nil {
 		return nil
 	}
 	return s.bk.Close()

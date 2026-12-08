@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -154,6 +155,10 @@ func (o *ocifsKeychain) resolveAmbientKeychain(ctx context.Context, target authn
 		}
 		cfg, err := loadDockerConfigFile(cfgPath)
 		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				// Ambient config disappeared between Stat and Open; skip it.
+				continue
+			}
 			return nil, err
 		}
 		auth, err := o.resolveFromConfig(ctx, cfg, target)

@@ -152,22 +152,36 @@ func (s *Store) Collect(ctx context.Context, opts CollectOpts) (*GCResult, error
 	// Condemn inside one write transaction, re-verifying roots
 	// (REQ-store-gc-safe); then delete files; then clear rows in one
 	// batched write transaction and compact freed tail units.
-	condemned, deferredPaths, err := s.condemn(ctx, sweepOp.ID, due)
+	condemned, deferredPaths, condemnForeign, err := s.condemn(ctx, sweepOp.ID, due)
 	if err != nil {
 		return nil, err
+	}
+	if len(condemnForeign) > 0 {
+		res.ForeignVersionRows = condemnForeign
+		return res, nil
 	}
 	res.Deferred = append(res.Deferred, deferredPaths...)
 	var (
 		succeededKeys []string
 		failedKeys    []string
 		layerIdxItems []gcItem
+		droppedOCI    []gcItem
 	)
 	for _, item := range condemned {
 		if item.tier == "layeridx" {
 			layerIdxItems = append(layerIdxItems, item)
 			continue
 		}
-		if err := s.deleteDiskItem(item, res); err != nil {
+		if item.tier == "oci" {
+			if err := os.Remove(s.ociBlobPath(item.digest)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				res.Deferred = append(res.Deferred, item.key())
+				failedKeys = append(failedKeys, item.key())
+				continue
+			}
+			droppedOCI = append(droppedOCI, item)
+			continue
+		}
+		if err := s.deleteDiskItem(item, sweepOp.ID, res); err != nil {
 			// Deferral, visibly: clear the condemned row, keep the
 			// first-seen row — retried next pass.
 			res.Deferred = append(res.Deferred, item.key())
@@ -175,6 +189,23 @@ func (s *Store) Collect(ctx context.Context, opts CollectOpts) (*GCResult, error
 			continue
 		}
 		succeededKeys = append(succeededKeys, item.key())
+	}
+	if len(droppedOCI) > 0 {
+		dropSet := make(map[v1.Hash]struct{}, len(droppedOCI))
+		for _, it := range droppedOCI {
+			dropSet[it.digest] = struct{}{}
+		}
+		if err := s.dropDescriptors(dropSet); err != nil {
+			for _, it := range droppedOCI {
+				res.Deferred = append(res.Deferred, it.key())
+				failedKeys = append(failedKeys, it.key())
+			}
+		} else {
+			for _, it := range droppedOCI {
+				res.CollectedBlobs = append(res.CollectedBlobs, it.digest)
+				succeededKeys = append(succeededKeys, it.key())
+			}
+		}
 	}
 	if len(succeededKeys)+len(failedKeys)+len(layerIdxItems) > 0 {
 		cleanCtx := context.WithoutCancel(ctx)
@@ -634,6 +665,19 @@ func walkDigestTier(root string, fn func(v1.Hash)) error {
 
 // tempOwnedByLiveOp reports whether any live ops row records p.
 func (s *Store) tempOwnedByLiveOp(ctx context.Context, p string) bool {
+	if rest, ok := strings.CutPrefix(filepath.Base(p), ".export-gc-"); ok {
+		if opID, _, ok := strings.Cut(rest, "."); ok && strings.HasPrefix(opID, opKindSweep+"-") && validMountID(opID) {
+			// Check existence before probing so an already-retired sweep op
+			// never has its lock file recreated via O_CREAT after sweepLockTier.
+			if _, statErr := os.Lstat(s.opLockPath(opID)); statErr == nil {
+				if s.opClaimHeld(opID) {
+					return true
+				}
+			} else if !errors.Is(statErr, fs.ErrNotExist) {
+				return true
+			}
+		}
+	}
 	type opTemps struct {
 		id    string
 		temps []string
@@ -811,15 +855,20 @@ var condemnHook func()
 // the acquisition-to-row span is needed: the ordering is the
 // writer's own serialization. Items reachable under the re-mark
 // are dropped.
-func (s *Store) condemn(ctx context.Context, sweepOp string, due []gcItem) ([]gcItem, []string, error) {
+func (s *Store) condemn(ctx context.Context, sweepOp string, due []gcItem) ([]gcItem, []string, []string, error) {
 	var out []gcItem
 	var deferredPaths []string
+	var foreign []string
 	err := s.bk.db.Update(ctx, func(tx *pando.Tx) error {
+		out = nil
+		deferredPaths = nil
+		foreign = nil
 		roots, foreignRows, err := s.rootSetTx(tx)
 		if err != nil {
 			return err
 		}
 		if len(foreignRows) > 0 {
+			foreign = foreignRows
 			return nil // unjudgeable: condemn nothing
 		}
 		reachable := s.reachableFromTx(tx, roots)
@@ -865,7 +914,7 @@ func (s *Store) condemn(ctx context.Context, sweepOp string, due []gcItem) ([]gc
 		}
 		return nil
 	})
-	return out, deferredPaths, err
+	return out, deferredPaths, foreign, err
 }
 
 // condemnedByLiveSweep reports whether the digest is condemned by a
@@ -985,16 +1034,8 @@ func clearCondemnedOf(gcks *pando.Tree, sweeper string) error {
 	return nil
 }
 
-func (s *Store) deleteDiskItem(it gcItem, res *GCResult) error {
+func (s *Store) deleteDiskItem(it gcItem, sweepOpID string, res *GCResult) error {
 	switch it.tier {
-	case "oci":
-		if err := os.Remove(s.ociBlobPath(it.digest)); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		if err := s.dropDescriptor(it.digest); err != nil {
-			return err
-		}
-		res.CollectedBlobs = append(res.CollectedBlobs, it.digest)
 	case "cas":
 		if err := os.Remove(s.cas.Path(it.digest)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
@@ -1006,7 +1047,7 @@ func (s *Store) deleteDiskItem(it gcItem, res *GCResult) error {
 		}
 		res.CollectedPaths = append(res.CollectedPaths, it.path)
 	case "export":
-		removed, err := removeExportTree(it.path)
+		removed, err := removeExportTree(it.path, sweepOpID)
 		if err != nil {
 			return err
 		}
@@ -1020,12 +1061,13 @@ func (s *Store) deleteDiskItem(it gcItem, res *GCResult) error {
 // removeExportTree removes a cached export at its final path so that
 // no crash leaves a partial tree there for Export's fast path to
 // serve whole (REQ-store-gc-collect, REQ-export-cache): the tree is
-// renamed to an unowned `.export-` temporary beside it — one rename,
-// atomic — and removed under that name, a crash mid-removal leaving
-// debris the next sweep collects and the final path absent.
-// It reports whether there was a tree to remove.
-func removeExportTree(final string) (bool, error) {
-	tmp := filepath.Join(filepath.Dir(final), ".export-gc-"+uuid.NewString())
+// renamed to a `.export-gc-<sweepOpID>.<uuid>` temporary beside it —
+// one rename, atomic — and removed under that name. Naming the
+// active sweep's op ID keeps a concurrent DebrisSweep off the live
+// deletion while a crash mid-removal leaves debris the next sweep
+// collects immediately once the op lock drops.
+func removeExportTree(final, sweepOpID string) (bool, error) {
+	tmp := filepath.Join(filepath.Dir(final), ".export-gc-"+sweepOpID+"."+uuid.NewString())
 	if err := os.Rename(final, tmp); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return false, nil
@@ -1270,8 +1312,13 @@ func (s *Store) AutoCollect(ctx context.Context) {
 // and re-ingest happens under the lease.
 var ErrCondemned = errors.New("digest condemned by a live sweep; retry from acquisition")
 
-// dropDescriptor removes h from oci/index.json's descriptor list.
-func (s *Store) dropDescriptor(h v1.Hash) error {
+// dropDescriptors removes every digest in drop from oci/index.json in a single
+// pass, skipping the rewrite and fsync when none of the deleted OCI blobs were
+// top-level descriptors listed in index.json.
+func (s *Store) dropDescriptors(drop map[v1.Hash]struct{}) error {
+	if len(drop) == 0 {
+		return nil
+	}
 	idxPath := filepath.Join(s.path, "oci", "index.json")
 	raw, err := os.ReadFile(idxPath)
 	if err != nil {
@@ -1281,11 +1328,15 @@ func (s *Store) dropDescriptor(h v1.Hash) error {
 	if err := json.Unmarshal(raw, &idx); err != nil {
 		return err
 	}
+	origLen := len(idx.Manifests)
 	kept := idx.Manifests[:0]
 	for _, d := range idx.Manifests {
-		if d.Digest != h {
+		if _, rm := drop[d.Digest]; !rm {
 			kept = append(kept, d)
 		}
+	}
+	if len(kept) == origLen {
+		return nil
 	}
 	idx.Manifests = kept
 	out, err := json.MarshalIndent(idx, "", "   ")

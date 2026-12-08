@@ -103,7 +103,7 @@ type Published struct {
 // using the store's configured transport and keychain unless
 // overridden on req (api.md REQ-api-publish).
 func (o *OCIFS) BuildIndex(ctx context.Context, req BuildRequest) (*BuiltIndex, error) {
-	if o == nil {
+	if o == nil || o.store == nil {
 		return nil, errors.New("ocifs: nil OCIFS store")
 	}
 	if req.Transport == nil {
@@ -119,7 +119,7 @@ func (o *OCIFS) BuildIndex(ctx context.Context, req BuildRequest) (*BuiltIndex, 
 // index using the store's configured transport and keychain unless
 // overridden on req (api.md REQ-api-publish).
 func (o *OCIFS) Publish(ctx context.Context, req PublishRequest) (*Published, error) {
-	if o == nil {
+	if o == nil || o.store == nil {
 		return nil, errors.New("ocifs: nil OCIFS store")
 	}
 	if req.Transport == nil {

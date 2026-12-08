@@ -65,16 +65,25 @@ func (s *Server) Unmount() error {
 		// Sweep strictly by the platform's ProjFS reparse tags —
 		// never by Go's irregular-mode class, which also covers
 		// foreign junctions and cloud-file links that are retained
-		// residual state.
+		// residual state — and remove deepest-first so nested
+		// tombstone directories empty before their parents.
+		var tombstones []string
 		filepath.WalkDir(s.root, func(path string, d fs.DirEntry, err error) error {
 			if err != nil || path == s.root {
 				return nil
 			}
 			if tag, ok := reparseTagOf(path); ok && (tag == reparseTagProjFS || tag == reparseTagProjFSTombstone) {
-				os.Remove(path)
+				tombstones = append(tombstones, path)
 			}
 			return nil
 		})
+		sort.Slice(tombstones, func(i, j int) bool { return len(tombstones[i]) > len(tombstones[j]) })
+		for _, p := range tombstones {
+			if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+				os.Chmod(p, 0o666)
+				os.Remove(p)
+			}
+		}
 		close(s.done)
 	})
 	return nil

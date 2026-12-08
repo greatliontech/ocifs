@@ -351,12 +351,14 @@ func (pr *provider) Notify(ctx projfs.NotificationContext, n projfs.Notification
 func (pr *provider) recordResidual(path, detail string) {
 	pr.reportMu.Lock()
 	defer pr.reportMu.Unlock()
-	if pr.recorded[path] {
+	norm := strings.ReplaceAll(path, `\`, "/")
+	key := strings.ToLower(norm)
+	if pr.recorded[key] {
 		return
 	}
-	pr.recorded[path] = true
+	pr.recorded[key] = true
 	pr.report.Entries = append(pr.report.Entries, projection.ReportEntry{
-		Path:        strings.ReplaceAll(path, `\`, "/"),
+		Path:        norm,
 		Disposition: projection.DispositionResidual,
 		Reason:      projection.ReasonResidualForeignFile,
 		Detail:      detail,

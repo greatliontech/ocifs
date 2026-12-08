@@ -250,27 +250,43 @@ func (m *Merged) ensureSpine(p string) ([]string, error) {
 	for _, a := range parts {
 		e, ok, err := upper.Stat(m.upperRoot, a)
 		if err != nil {
-			return made, err
+			m.syncTouchedOnErr(made)
+			return nil, err
 		}
 		if ok {
 			if e.Kind != upper.KindDir {
-				return made, fmt.Errorf("ancestor %q: %w", a, ErrNotDir)
+				m.syncTouchedOnErr(made)
+				return nil, fmt.Errorf("ancestor %q: %w", a, ErrNotDir)
 			}
 			continue
 		}
 		ve, ok := m.viewAt(a)
 		if !ok || ve.Kind() != KindDir {
-			return made, fmt.Errorf("ancestor %q not a presented directory: %w", a, ErrNotFound)
+			m.syncTouchedOnErr(made)
+			return nil, fmt.Errorf("ancestor %q not a presented directory: %w", a, ErrNotFound)
 		}
 		h := ve.Header()
 		// Fully formed before the rename — a crashed spine step
 		// leaves no half-attributed directory (REQ-writable-copyup).
 		if err := m.write.w.PublishDir(a, uint32(h.Mode)&0o7777, h.Uid, h.Gid, presentedTime(h.ModTime), upper.PresentedBaseXattrs(&h)); err != nil {
-			return made, err
+			m.syncTouchedOnErr(made)
+			return nil, err
 		}
 		made = append(made, a)
 	}
 	return made, nil
+}
+
+// syncTouchedOnErr restores presented spine times and reindexes any
+// directories/entries already materialized on disk when a mutator fails
+// mid-way so m.idx never drifts behind the upper filesystem.
+func (m *Merged) syncTouchedOnErr(made []string, paths ...string) {
+	if len(made) > 0 {
+		_ = m.restoreSpineTimes(made, "")
+	}
+	if len(made) > 0 || len(paths) > 0 {
+		_ = m.reindex(append(append([]string(nil), made...), paths...)...)
+	}
 }
 
 // restoreSpineTimes restores presented modification times on
@@ -367,10 +383,11 @@ func (m *Merged) ensureUpper(p string, limit int64) (bool, []string, error) {
 	}
 	made, err := m.ensureSpine(p)
 	if err != nil {
-		return false, made, err
+		return false, nil, err
 	}
 	if err := m.copyUpEntry(p, ve, limit); err != nil {
-		return false, made, err
+		m.syncTouchedOnErr(made)
+		return false, nil, err
 	}
 	return true, made, nil
 }
@@ -411,6 +428,7 @@ func (m *Merged) Create(dir *Node, name string, mode uint32) (*Node, *os.File, e
 		return nil, nil, err
 	}
 	if err := m.write.w.PublishFile(p, nil, mode, time.Time{}, nil); err != nil {
+		m.syncTouchedOnErr(made)
 		return nil, nil, err
 	}
 	if err := m.finishOp(made, path.Dir(p), p, path.Dir(p)); err != nil {
@@ -451,6 +469,7 @@ func (m *Merged) Mkdir(dir *Node, name string, mode uint32) (*Node, error) {
 		return nil, err
 	}
 	if err := m.write.w.Mkdir(p, mode); err != nil {
+		m.syncTouchedOnErr(made)
 		return nil, err
 	}
 	if err := m.finishOp(made, path.Dir(p), p, path.Dir(p)); err != nil {
@@ -485,6 +504,7 @@ func (m *Merged) Symlink(dir *Node, name, target string) (*Node, error) {
 		return nil, err
 	}
 	if err := m.write.w.Symlink(target, p); err != nil {
+		m.syncTouchedOnErr(made)
 		return nil, err
 	}
 	if err := m.finishOp(made, path.Dir(p), p, path.Dir(p)); err != nil {
@@ -519,7 +539,7 @@ func (m *Merged) Unlink(dir *Node, name string) error {
 	}
 	defer n.Close()
 	if n.Kind() == KindDir {
-		return ErrNotDir
+		return ErrIsDir
 	}
 	p := n.path
 	baseVisible := m.baseVisibleAt(p)
@@ -534,12 +554,14 @@ func (m *Merged) Unlink(dir *Node, name string) error {
 			return err
 		}
 		if err := m.write.w.Whiteout(p); err != nil {
+			m.syncTouchedOnErr(made)
 			return err
 		}
 		m.markWhiteout(p)
 	}
 	if hasUpper {
 		if err := m.write.w.Remove(p); err != nil {
+			m.syncTouchedOnErr(made, p, path.Dir(p))
 			return err
 		}
 	}
@@ -587,6 +609,7 @@ func (m *Merged) Rmdir(dir *Node, name string) error {
 			return err
 		}
 		if err := m.write.w.Whiteout(p); err != nil {
+			m.syncTouchedOnErr(made)
 			return err
 		}
 		m.markWhiteout(p)
@@ -602,6 +625,7 @@ func (m *Merged) Rmdir(dir *Node, name string) error {
 		for _, b := range interior {
 			ip := childPath(p, b)
 			if err := m.write.w.RemoveMarker(ip); err != nil {
+				m.syncTouchedOnErr(made, p, path.Dir(p))
 				return err
 			}
 			m.mu.Lock()
@@ -610,6 +634,7 @@ func (m *Merged) Rmdir(dir *Node, name string) error {
 		}
 		if opaque {
 			if err := m.write.w.RemoveOpaque(p); err != nil {
+				m.syncTouchedOnErr(made, p, path.Dir(p))
 				return err
 			}
 			m.mu.Lock()
@@ -617,6 +642,7 @@ func (m *Merged) Rmdir(dir *Node, name string) error {
 			m.mu.Unlock()
 		}
 		if err := m.write.w.RemoveDir(p); err != nil {
+			m.syncTouchedOnErr(made, p, path.Dir(p))
 			return err
 		}
 	}
@@ -628,18 +654,47 @@ func (m *Merged) Rmdir(dir *Node, name string) error {
 // The returned node is the (possibly migrated) upper-backed
 // presentation.
 func (m *Merged) OpenWrite(n *Node) (*Node, *os.File, error) {
+	return m.openWrite(n, -1)
+}
+
+// OpenWriteTruncate prepares a regular file for O_TRUNC write mutation:
+// base-backed files copy up 0 bytes instead of the full CAS blob before
+// truncating, while upper-backed files truncate atomically under wmu.
+func (m *Merged) OpenWriteTruncate(n *Node) (*Node, *os.File, error) {
+	return m.openWrite(n, 0)
+}
+
+func (m *Merged) openWrite(n *Node, limit int64) (*Node, *os.File, error) {
 	if err := m.writable(); err != nil {
 		return nil, nil, err
 	}
+	if n.Kind() == KindDir {
+		return nil, nil, ErrIsDir
+	}
 	if n.Kind() != KindFile {
-		return nil, nil, ErrNotDir
+		return nil, nil, ErrInvalid
 	}
 	m.wmu.Lock()
 	defer m.wmu.Unlock()
 	p := n.path
-	if _, made, err := m.ensureUpper(p, -1); err != nil {
+	copied, made, err := m.ensureUpper(p, limit)
+	if err != nil {
 		return nil, nil, err
-	} else if err := m.finishOp(made, "", append(made, p, path.Dir(p))...); err != nil {
+	}
+	if limit == 0 && !copied {
+		e, ok, err := upper.Stat(m.upperRoot, p)
+		if err != nil || !ok {
+			m.syncTouchedOnErr(made, p, path.Dir(p))
+			return nil, nil, fmt.Errorf("truncate %q: %w", p, ErrIO)
+		}
+		// Unconditional os.Truncate matches Truncate(n, 0) and POSIX O_TRUNC,
+		// updating mtime even when an already-upper file is 0 bytes.
+		if err := os.Truncate(e.HostPath, 0); err != nil {
+			m.syncTouchedOnErr(made, p, path.Dir(p))
+			return nil, nil, err
+		}
+	}
+	if err := m.finishOp(made, "", append(made, p, path.Dir(p))...); err != nil {
 		return nil, nil, err
 	}
 	nn, err := m.NodeAt(p)
@@ -660,8 +715,11 @@ func (m *Merged) Truncate(n *Node, size int64) error {
 	if err := m.writable(); err != nil {
 		return err
 	}
+	if n.Kind() == KindDir {
+		return ErrIsDir
+	}
 	if n.Kind() != KindFile {
-		return ErrNotDir
+		return ErrInvalid
 	}
 	m.wmu.Lock()
 	defer m.wmu.Unlock()
@@ -672,10 +730,12 @@ func (m *Merged) Truncate(n *Node, size int64) error {
 	}
 	e, ok, err := upper.Stat(m.upperRoot, p)
 	if err != nil || !ok {
+		m.syncTouchedOnErr(made, p, path.Dir(p))
 		return fmt.Errorf("truncate %q: %w", p, ErrIO)
 	}
 	if !copied || e.Size != size {
 		if err := os.Truncate(e.HostPath, size); err != nil {
+			m.syncTouchedOnErr(made, p, path.Dir(p))
 			return err
 		}
 	}
@@ -708,6 +768,7 @@ func (m *Merged) SetMode(n *Node, mode uint32) error {
 		return err
 	}
 	if err := m.write.w.SetMode(p, mode); err != nil {
+		m.syncTouchedOnErr(made, p, path.Dir(p))
 		return err
 	}
 	return m.finishOp(made, "", append(made, p, path.Dir(p))...)
@@ -753,9 +814,11 @@ func (m *Merged) SetOwner(n *Node, uid, gid int) error {
 	if err := m.write.w.SetOwner(p, uid, gid); err != nil {
 		if err == upper.ErrNeedsStandIn {
 			if err := m.write.w.ConvertToStandIn(p, uid, gid); err != nil {
+				m.syncTouchedOnErr(made, p, path.Dir(p))
 				return err
 			}
 		} else {
+			m.syncTouchedOnErr(made, p, path.Dir(p))
 			return err
 		}
 	}
@@ -785,6 +848,7 @@ func (m *Merged) SetTimes(n *Node, mtime time.Time) error {
 		return err
 	}
 	if err := m.write.w.SetTimes(p, mtime); err != nil {
+		m.syncTouchedOnErr(made, p, path.Dir(p))
 		return err
 	}
 	return m.finishOp(made, "", append(made, p, path.Dir(p))...)

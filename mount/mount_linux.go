@@ -31,7 +31,7 @@ func platformResolveUpper(im *ImageMount, img *store.Image) error {
 		}
 		im.upperRoot = im.upperDir
 	case im.upperName != "":
-		root, err := im.st.NewUpper(im.upperName, img.Hash())
+		root, err := im.st.NewUpper(im.ctx, im.upperName, img.Hash())
 		if err != nil {
 			return err
 		}

@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/go-containerregistry/pkg/authn"
@@ -61,6 +62,10 @@ type Option func(*settings)
 
 func WithWorkDir(workDir string) Option {
 	return func(s *settings) {
+		if strings.TrimSpace(workDir) == "" {
+			s.workDir = ""
+			return
+		}
 		s.workDir = filepath.Clean(workDir)
 	}
 }
@@ -232,6 +237,9 @@ func New(opts ...Option) (*OCIFS, error) {
 		gcGrace:    24 * time.Hour,
 	}
 	cfg.apply(opts)
+	if cfg.workDir == "" {
+		return nil, errors.New("ocifs: empty work directory")
+	}
 
 	kc := cfg.keychain()
 	s, err := store.NewStore(store.Config{
@@ -504,7 +512,7 @@ func (o *OCIFS) Hold(ctx context.Context, img *Image) (*Hold, error) {
 // Close releases with an error, its row left as a dead claim the next
 // sweep reclaims.
 func (h *Hold) Release(ctx context.Context) error {
-	if h.claim == nil {
+	if h == nil || h.claim == nil {
 		return nil
 	}
 	claim := h.claim

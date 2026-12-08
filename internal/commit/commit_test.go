@@ -498,3 +498,29 @@ func TestRootRecordCommits(t *testing.T) {
 		}
 	}
 }
+
+func TestBaseHasChildrenBinarySearchEdgeCases(t *testing.T) {
+	view, err := layer.Unify([]layer.Layer{{
+		{Header: tar.Header{Name: "dir", Typeflag: tar.TypeDir, Mode: 0o755}},
+		{Header: tar.Header{Name: "dir-", Typeflag: tar.TypeReg, Mode: 0o644}},
+		{Header: tar.Header{Name: "dir.", Typeflag: tar.TypeReg, Mode: 0o644}},
+		{Header: tar.Header{Name: "dir2", Typeflag: tar.TypeDir, Mode: 0o755}},
+		{Header: tar.Header{Name: "dir2/child", Typeflag: tar.TypeReg, Mode: 0o644}},
+		{Header: tar.Header{Name: "z/a/b", Typeflag: tar.TypeReg, Mode: 0o644}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if baseHasChildren(view, "dir") {
+		t.Fatal("empty dir falsely reported children from dir-/dir./dir2")
+	}
+	if !baseHasChildren(view, "dir2") {
+		t.Fatal("dir2 missed its child")
+	}
+	if !baseHasChildren(view, "z") || !baseHasChildren(view, "z/a") {
+		t.Fatal("nested directory missed children")
+	}
+	if baseHasChildren(view, "absent") || baseHasChildren(view, "zzz") {
+		t.Fatal("absent directory reported children")
+	}
+}

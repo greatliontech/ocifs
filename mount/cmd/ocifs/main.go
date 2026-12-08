@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 
 	"github.com/greatliontech/ocifs"
@@ -84,7 +85,10 @@ var gcCmd = &cobra.Command{
 			cmd.Printf("reclaimed dead mount %s\n", id)
 		}
 		for _, id := range res.ForeignVersionRows {
-			cmd.Printf("live foreign-version mount row %s halted image-tier collection (a matching ocifs version's sweep resolves it)\n", id)
+			cmd.Printf("live foreign-version row %s halted image-tier collection (a matching ocifs version's sweep resolves it)\n", id)
+		}
+		for _, item := range res.Deferred {
+			cmd.Printf("deferred %s\n", strings.ReplaceAll(item, "\x00", ":"))
 		}
 		return nil
 	},

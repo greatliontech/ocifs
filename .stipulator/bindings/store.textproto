@@ -818,7 +818,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/ocifs/internal/store.Store.condemn"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "e2784148ea04336b63875da7d1ba1c7601d5f0feaf13a30603be270ae74abffc"
+  shape_hash: "c973b632b65e65b913966ce7b5d910f2d95a3e932531139d10a484363becc075"
 }
 
 bindings {

@@ -1,16 +1,13 @@
 package store
 
 import (
-	"archive/tar"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/uuid"
@@ -22,27 +19,11 @@ import (
 
 // ErrIntegrity reports unrecoverable corruption in content-addressed
 // store blobs detected during verified export.
-var ErrIntegrity = errors.New("ocifs: store content integrity failure")
+var ErrIntegrity = export.ErrIntegrity
 
 // IntegrityError identifies the corrupted content digest and on-disk
 // path when a content-CAS blob fails SHA-256 verification.
-type IntegrityError struct {
-	Digest v1.Hash
-	Actual string
-	Path   string
-	Detail string
-}
-
-func (e *IntegrityError) Error() string {
-	if e.Detail != "" {
-		return fmt.Sprintf("ocifs: integrity check failed for %s (%s): %s", e.Digest, e.Path, e.Detail)
-	}
-	return fmt.Sprintf("ocifs: integrity check failed for %s (%s): got sha256:%s", e.Digest, e.Path, e.Actual)
-}
-
-func (e *IntegrityError) Is(target error) bool {
-	return target == ErrIntegrity
-}
+type IntegrityError = export.IntegrityError
 
 // Export materializes img into the store-managed export cache and
 // returns the export root. Entries are keyed by the digest of the
@@ -84,12 +65,40 @@ func (s *Store) Export(ctx context.Context, img *Image) (string, error) {
 // for condemnation/replacement; a non-nil err is a context
 // cancellation or filesystem stat failure that must propagate without
 // condemning final.
-func verifyExistingExport(ctx context.Context, final string, view *layer.View) (present, clean bool, err error) {
-	if _, statErr := os.Lstat(final); statErr != nil {
+func verifyExistingExport(ctx context.Context, final string, view *layer.View, allowChmod bool) (present, clean bool, err error) {
+	fi, statErr := os.Lstat(final)
+	if statErr != nil {
 		if errors.Is(statErr, fs.ErrNotExist) {
 			return false, false, nil
 		}
 		return false, false, statErr
+	}
+	if !fi.IsDir() {
+		return true, false, nil
+	}
+	rootMode := fi.Mode() & (fs.ModePerm | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky)
+	var restoreRootMode bool
+	if allowChmod && runtime.GOOS != "windows" && rootMode&0o500 != 0o500 {
+		// Lift BEFORE os.OpenRoot so both non-readable (0000/0111) and
+		// readable-but-non-searchable (0400/0600/0644) roots can resolve
+		// "." and child paths inside root. Only lift when the view explicitly
+		// declares "." at this exact restrictive mode; omitted or mismatched
+		// roots are treated as tampered.
+		if dot, ok := view.Lookup("."); ok {
+			want := dot.Header.FileInfo().Mode() & (fs.ModePerm | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky)
+			if rootMode == want {
+				if cerr := os.Chmod(final, rootMode|0o500); cerr == nil {
+					restoreRootMode = true
+				}
+			}
+		}
+	}
+	if restoreRootMode {
+		defer func() {
+			if rerr := os.Chmod(final, rootMode); rerr != nil {
+				clean = false
+			}
+		}()
 	}
 	root, openErr := os.OpenRoot(final)
 	if openErr != nil {
@@ -98,7 +107,15 @@ func verifyExistingExport(ctx context.Context, final string, view *layer.View) (
 		}
 		return true, false, nil
 	}
-	vErr := export.Verify(ctx, root, view)
+	var vErr error
+	switch {
+	case restoreRootMode:
+		vErr = export.VerifyWithRootMode(ctx, root, view, rootMode)
+	case allowChmod:
+		vErr = export.Verify(ctx, root, view)
+	default:
+		vErr = export.VerifyReadOnly(ctx, root, view)
+	}
 	_ = root.Close()
 	if vErr == nil {
 		return true, true, nil
@@ -114,12 +131,12 @@ func verifyExistingExport(ctx context.Context, final string, view *layer.View) (
 //   - If exports/<algo>/<hex> already exists and passes export.Verify,
 //     it is returned in place with zero writes.
 //   - If exports/<algo>/<hex> is absent or dirtied (modified, missing,
-//     or unexpected entries), all referenced content-CAS blobs are
-//     SHA-256 verified first (failing closed with *IntegrityError if
-//     any CAS blob's bytes do not hash to its key), a clean sibling
-//     tree is materialized, any still-dirtied directory at final is
-//     moved to an ops-owned .export-condemned-<uuid> sibling before
-//     removal (never disturbing a pristine tree published by a
+//     or unexpected entries), a clean sibling tree is materialized in a
+//     single pass while verifying each referenced content-CAS blob's
+//     SHA-256 (failing closed with *IntegrityError if any CAS blob's
+//     bytes do not hash to its key), any still-dirtied directory at
+//     final is moved to an ops-owned .export-condemned-<uuid> sibling
+//     before removal (never disturbing a pristine tree published by a
 //     concurrent racer), and the clean tree is renamed into place.
 func (s *Store) ExportVerified(ctx context.Context, img *Image) (string, error) {
 	if err := ctx.Err(); err != nil {
@@ -132,7 +149,9 @@ func (s *Store) ExportVerified(ctx context.Context, img *Image) (string, error) 
 	h := img.Hash()
 	final := filepath.Join(s.path, "exports", h.Algorithm, h.Hex)
 
-	presentInitial, cleanInitial, err := verifyExistingExport(ctx, final, view)
+	// Unlocked fast path stays strictly read-only so concurrent verifiers
+	// never observe temporary mode lifts on 0000/0111 entries.
+	presentInitial, cleanInitial, err := verifyExistingExport(ctx, final, view, false)
 	if err != nil {
 		return "", err
 	}
@@ -149,9 +168,11 @@ func (s *Store) ExportVerified(ctx context.Context, img *Image) (string, error) 
 	}
 	defer func() { _ = exportLock.Retire() }()
 
-	// Re-check under the per-digest lock: a peer that held exportLock ahead of
-	// us may have already published a pristine tree at final.
-	presentInitial, cleanInitial, err = verifyExistingExport(ctx, final, view)
+	// Re-check under the per-digest lock (permitting temporary mode lifts on
+	// restrictive 0000/0111 entries): a peer that held exportLock ahead of us
+	// may have already published a pristine tree, or the unlocked check may
+	// have hit EACCES on a pristine 0000 entry.
+	presentInitial, cleanInitial, err = verifyExistingExport(ctx, final, view, true)
 	if err != nil {
 		return "", err
 	}
@@ -185,18 +206,6 @@ func (s *Store) ExportVerified(ctx context.Context, img *Image) (string, error) 
 		_ = forceRemoveTree(condemned)
 	}()
 
-	if err := s.verifyCASBlobs(ctx, view); err != nil {
-		// Condemn final ONLY if it was already dirty AND CAS failed
-		// SHA-256 integrity (never on ctx cancellation or transient
-		// errors, and never if a concurrent racer healed final).
-		if dirtyInitial && errors.Is(err, ErrIntegrity) {
-			if pNow, cleanNow, verr := verifyExistingExport(context.WithoutCancel(ctx), final, view); verr == nil && pNow && !cleanNow {
-				_ = os.Rename(final, condemned)
-			}
-		}
-		return "", err
-	}
-
 	if err := os.Mkdir(tmp, 0o755); err != nil {
 		return "", err
 	}
@@ -204,8 +213,19 @@ func (s *Store) ExportVerified(ctx context.Context, img *Image) (string, error) 
 	if err != nil {
 		return "", err
 	}
-	if err := export.Materialize(ctx, root, view, s.BlobPath); err != nil {
+	if err := export.MaterializeVerified(ctx, root, view, s.BlobPath); err != nil {
 		_ = root.Close()
+		// Condemn final ONLY if it was already dirty AND CAS failed
+		// SHA-256 integrity (never on ctx cancellation or transient
+		// errors, and never if a concurrent racer healed final).
+		if dirtyInitial && errors.Is(err, ErrIntegrity) {
+			if pNow, cleanNow, verr := verifyExistingExport(context.WithoutCancel(ctx), final, view, true); verr == nil && pNow && !cleanNow {
+				_ = os.Rename(final, condemned)
+			}
+		}
+		if errors.Is(err, ErrIntegrity) {
+			return "", err
+		}
 		return "", fmt.Errorf("export: %w", err)
 	}
 	if err := root.Close(); err != nil {
@@ -224,7 +244,7 @@ func (s *Store) ExportVerified(ctx context.Context, img *Image) (string, error) 
 	// Either final was initially dirty or a racer published at final:
 	// verify final first — if a concurrent racer already healed/published
 	// a pristine tree, serve it untouched!
-	presentNow, cleanNow, verr := verifyExistingExport(ctx, final, view)
+	presentNow, cleanNow, verr := verifyExistingExport(ctx, final, view, true)
 	if verr != nil {
 		return "", verr
 	}
@@ -237,7 +257,7 @@ func (s *Store) ExportVerified(ctx context.Context, img *Image) (string, error) 
 		}
 	}
 	if err := os.Rename(tmp, final); err != nil {
-		if pWin, cleanWin, verr := verifyExistingExport(ctx, final, view); verr == nil && pWin && cleanWin {
+		if pWin, cleanWin, verr := verifyExistingExport(ctx, final, view, true); verr == nil && pWin && cleanWin {
 			return final, nil
 		}
 		return "", err
@@ -266,62 +286,14 @@ func (s *Store) exportTo(ctx context.Context, view *layer.View, targetDir string
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	return s.materializeAt(ctx, view, targetDir, pin, verify)
-}
-
-func (s *Store) verifyCASBlobs(ctx context.Context, view *layer.View) error {
-	entries := view.Entries()
-	checked := make(map[v1.Hash]struct{}, len(entries))
-	for i := range entries {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		e := &entries[i]
-		if e.Header.Typeflag != tar.TypeReg && e.Header.Typeflag != tar.TypeLink {
-			continue
-		}
-		if _, ok := checked[e.Digest]; ok {
-			continue
-		}
-		if err := verifyCASFile(ctx, s.BlobPath(e.Digest), e.Digest); err != nil {
-			return err
-		}
-		checked[e.Digest] = struct{}{}
+	parent := filepath.Dir(targetDir)
+	_, parentStatErr := os.Stat(parent)
+	parentExisted := parentStatErr == nil
+	err := s.materializeAt(ctx, view, targetDir, pin, verify)
+	if err != nil && !parentExisted {
+		_ = os.Remove(parent)
 	}
-	return nil
-}
-
-func verifyCASFile(ctx context.Context, path string, want v1.Hash) error {
-	if want.Algorithm != "sha256" || want.Hex == "" {
-		return &IntegrityError{Digest: want, Path: path, Detail: fmt.Sprintf("missing or unsupported digest %q", want)}
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		// Missing blob (e.g. collected out from under an unpinned Image
-		// handle per REQ-api-export) surfaces as the underlying open
-		// error rather than an IntegrityError.
-		return fmt.Errorf("content %s: %w", want, err)
-	}
-	defer f.Close()
-
-	h := sha256.New()
-	const chunk = 32 << 20
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if _, err := io.CopyN(h, f, chunk); err != nil {
-			if err == io.EOF {
-				break
-			}
-			return fmt.Errorf("content %s: %w", want, err)
-		}
-	}
-	gotHex := hex.EncodeToString(h.Sum(nil))
-	if gotHex != want.Hex {
-		return &IntegrityError{Digest: want, Actual: gotHex, Path: path}
-	}
-	return nil
+	return err
 }
 
 // materializeAt runs the materializer in a temporary sibling of
@@ -336,20 +308,14 @@ func (s *Store) materializeAt(ctx context.Context, view *layer.View, final strin
 	}
 	tmp := filepath.Join(parent, ".export-"+uid.String())
 	// The op row pins the source image (a collection root while
-	// live) and owns the temporary — registered BEFORE verification
-	// and BEFORE the directory exists, so CAS blobs stay pinned
-	// across verifyCASBlobs and no window shows an unowned temporary
-	// to a concurrent debris sweep.
+	// live) and owns the temporary — registered BEFORE the directory
+	// exists, so CAS blobs stay pinned throughout materialization and
+	// no window shows an unowned temporary to a concurrent debris sweep.
 	opClaim, err := s.BeginOp(ctx, opKindExport, []v1.Hash{pin}, []string{tmp})
 	if err != nil {
 		return err
 	}
 	defer func() { _ = s.EndOp(context.WithoutCancel(ctx), opClaim) }()
-	if verify {
-		if err := s.verifyCASBlobs(ctx, view); err != nil {
-			return err
-		}
-	}
 	if err := os.MkdirAll(parent, 0o755); err != nil {
 		return err
 	}
@@ -361,9 +327,18 @@ func (s *Store) materializeAt(ctx context.Context, view *layer.View, final strin
 	if err != nil {
 		return err
 	}
-	if err := export.Materialize(ctx, root, view, s.BlobPath); err != nil {
+	var matErr error
+	if verify {
+		matErr = export.MaterializeVerified(ctx, root, view, s.BlobPath)
+	} else {
+		matErr = export.Materialize(ctx, root, view, s.BlobPath)
+	}
+	if matErr != nil {
 		root.Close()
-		return fmt.Errorf("export: %w", err)
+		if errors.Is(matErr, ErrIntegrity) {
+			return matErr
+		}
+		return fmt.Errorf("export: %w", matErr)
 	}
 	if err := root.Close(); err != nil {
 		return err

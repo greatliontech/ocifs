@@ -11,6 +11,8 @@ package export
 import (
 	"archive/tar"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -24,6 +26,30 @@ import (
 
 	"github.com/greatliontech/ocifs/internal/layer"
 )
+
+// ErrIntegrity reports unrecoverable corruption in content-addressed
+// store blobs detected during verified export.
+var ErrIntegrity = errors.New("ocifs: store content integrity failure")
+
+// IntegrityError identifies the corrupted content digest and on-disk
+// path when a content-CAS blob fails SHA-256 verification.
+type IntegrityError struct {
+	Digest v1.Hash
+	Actual string
+	Path   string
+	Detail string
+}
+
+func (e *IntegrityError) Error() string {
+	if e.Detail != "" {
+		return fmt.Sprintf("ocifs: integrity check failed for %s (%s): %s", e.Digest, e.Path, e.Detail)
+	}
+	return fmt.Sprintf("ocifs: integrity check failed for %s (%s): got sha256:%s", e.Digest, e.Path, e.Actual)
+}
+
+func (e *IntegrityError) Is(target error) bool {
+	return target == ErrIntegrity
+}
 
 // Materialize writes view into root. blobPath resolves a
 // regular-file entry's digest to its content-CAS path. The caller
@@ -43,6 +69,18 @@ import (
 // mid-way through a single large file (REQ-export-cancel); the
 // caller's temporary-cleanup error path covers the abort.
 func Materialize(ctx context.Context, root *os.Root, view *layer.View, blobPath func(v1.Hash) string) error {
+	return materialize(ctx, root, view, blobPath, false)
+}
+
+// MaterializeVerified writes view into root while streaming SHA-256
+// verification over the exact CAS bytes copied into each exported
+// regular file in a single pass, returning *IntegrityError if any
+// content-CAS blob fails verification.
+func MaterializeVerified(ctx context.Context, root *os.Root, view *layer.View, blobPath func(v1.Hash) string) error {
+	return materialize(ctx, root, view, blobPath, true)
+}
+
+func materialize(ctx context.Context, root *os.Root, view *layer.View, blobPath func(v1.Hash) string, verify bool) error {
 	// euid 0 includes user-namespace root: recorded ownership is
 	// applied natively there too, and a recorded id outside the
 	// namespace's mapping fails the chown (EINVAL) — surfaced, never
@@ -85,7 +123,7 @@ func Materialize(ctx context.Context, root *os.Root, view *layer.View, blobPath 
 				return collide(name, err)
 			}
 		case tar.TypeReg:
-			if err := copyBlob(ctx, root, name, e, blobPath); err != nil {
+			if err := copyBlob(ctx, root, name, e, blobPath, verify); err != nil {
 				return collide(name, err)
 			}
 			if err := applyFileAttrs(root, name, e, privileged); err != nil {
@@ -146,38 +184,59 @@ func Materialize(ctx context.Context, root *os.Root, view *layer.View, blobPath 
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := materializeLink(ctx, root, view, &links[i], blobPath, privileged, collide); err != nil {
+		if err := materializeLink(ctx, root, view, &links[i], blobPath, privileged, verify, collide); err != nil {
 			return err
 		}
 		created(links[i].Header.Name)
 	}
 
 	// Reverse pass: directory attributes, children before parents,
-	// root last.
+	// with "." strictly last (paths like "!dir" sort before "." in
+	// plain byte order, so applying "." inside the loop would lock
+	// out entries sorting ahead of it on restrictive root modes).
+	var dotEntry *layer.Entry
 	for i := view.Len() - 1; i >= 0; i-- {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		e := &entries[i]
-		if e.Header.Typeflag != tar.TypeDir && e.Header.Name != "." {
+		if e.Header.Name == "." {
+			dotEntry = e
 			continue
 		}
-		name := e.Header.Name
-		if privileged {
-			if err := root.Chown(name, e.Header.Uid, e.Header.Gid); err != nil {
-				return err
-			}
+		if e.Header.Typeflag != tar.TypeDir {
+			continue
 		}
-		if err := root.Chmod(name, e.Header.FileInfo().Mode().Perm()|modeSpecial(e)); err != nil {
+		if err := applyDirAttrs(root, e.Header.Name, e, privileged); err != nil {
 			return err
 		}
-		if !e.Header.ModTime.IsZero() {
-			if err := root.Chtimes(name, e.Header.ModTime, e.Header.ModTime); err != nil {
-				return err
-			}
+	}
+	if dotEntry != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := applyDirAttrs(root, ".", dotEntry, privileged); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+func applyDirAttrs(root *os.Root, name string, e *layer.Entry, privileged bool) error {
+	if privileged {
+		if err := root.Chown(name, e.Header.Uid, e.Header.Gid); err != nil {
+			return err
+		}
+	}
+	// Apply times before final Chmod so restrictive directory modes (e.g.
+	// 0000 on ".") do not block os.Root.Chtimes resolution; chmod only
+	// updates ctime, never mtime.
+	if !e.Header.ModTime.IsZero() {
+		if err := root.Chtimes(name, e.Header.ModTime, e.Header.ModTime); err != nil {
+			return err
+		}
+	}
+	return root.Chmod(name, e.Header.FileInfo().Mode().Perm()|modeSpecial(e))
 }
 
 // collisionError diagnoses a create failure: an EEXIST in a fresh
@@ -205,8 +264,12 @@ func modeSpecial(e *layer.Entry) fs.FileMode {
 // exported file — a copy, never a link into the store
 // (REQ-export-copy); the CAS entry itself is never opened for
 // writing (REQ-export-immutable).
-func copyBlob(ctx context.Context, root *os.Root, name string, e *layer.Entry, blobPath func(v1.Hash) string) error {
-	src, err := os.Open(blobPath(e.Digest))
+func copyBlob(ctx context.Context, root *os.Root, name string, e *layer.Entry, blobPath func(v1.Hash) string, verify bool) error {
+	srcPath := blobPath(e.Digest)
+	if verify && (e.Digest.Algorithm != "sha256" || e.Digest.Hex == "") {
+		return &IntegrityError{Digest: e.Digest, Path: srcPath, Detail: fmt.Sprintf("missing or unsupported digest %q", e.Digest)}
+	}
+	src, err := os.Open(srcPath)
 	if err != nil {
 		return fmt.Errorf("entry %q: content %s: %w", name, e.Digest, err)
 	}
@@ -215,47 +278,88 @@ func copyBlob(ctx context.Context, root *os.Root, name string, e *layer.Entry, b
 	if err != nil {
 		return err
 	}
-	// Chunked copy: the per-chunk ctx check bounds cancellation
-	// latency within a single large blob (REQ-export-cancel), while
-	// each CopyN still reaches the kernel zero-copy path — os.File's
-	// ReadFrom unwraps the LimitedReader, so copy_file_range is
-	// preserved (a guard wrapping the reader itself would forfeit
-	// it for every export).
-	for {
-		if err := ctx.Err(); err != nil {
-			dst.Close()
-			return fmt.Errorf("entry %q: %w", name, err)
+	if !verify {
+		// Chunked copy: the per-chunk ctx check bounds cancellation
+		// latency within a single large blob (REQ-export-cancel), while
+		// each CopyN still reaches the kernel zero-copy path — os.File's
+		// ReadFrom unwraps the LimitedReader, so copy_file_range is
+		// preserved (a guard wrapping the reader itself would forfeit
+		// it for every export).
+		for {
+			if err := ctx.Err(); err != nil {
+				dst.Close()
+				return fmt.Errorf("entry %q: %w", name, err)
+			}
+			if _, err := io.CopyN(dst, src, copyChunk); err != nil {
+				if err == io.EOF {
+					break
+				}
+				dst.Close()
+				return fmt.Errorf("entry %q: %w", name, err)
+			}
 		}
-		if _, err := io.CopyN(dst, src, copyChunk); err != nil {
-			if err == io.EOF {
+		return dst.Close()
+	}
+
+	// Single-pass verified copy: hash the exact bytes written to dst,
+	// halving CAS reads and closing the verify-to-copy TOCTOU window.
+	h := sha256.New()
+	buf := make([]byte, 32*1024)
+	var sinceCheck int64
+	for {
+		if sinceCheck == 0 || sinceCheck >= copyChunk {
+			if err := ctx.Err(); err != nil {
+				dst.Close()
+				return fmt.Errorf("entry %q: %w", name, err)
+			}
+			sinceCheck = 0
+		}
+		nr, rerr := src.Read(buf)
+		if nr > 0 {
+			_, _ = h.Write(buf[:nr])
+			if _, werr := dst.Write(buf[:nr]); werr != nil {
+				dst.Close()
+				return fmt.Errorf("entry %q: %w", name, werr)
+			}
+			sinceCheck += int64(nr)
+		}
+		if rerr != nil {
+			if rerr == io.EOF {
 				break
 			}
 			dst.Close()
-			return fmt.Errorf("entry %q: %w", name, err)
+			return fmt.Errorf("entry %q: %w", name, rerr)
 		}
 	}
-	return dst.Close()
+	if err := dst.Close(); err != nil {
+		return err
+	}
+	gotHex := hex.EncodeToString(h.Sum(nil))
+	if gotHex != e.Digest.Hex {
+		return &IntegrityError{Digest: e.Digest, Actual: gotHex, Path: srcPath}
+	}
+	return nil
 }
 
 // copyChunk bounds how many bytes one cancellation check covers.
 const copyChunk = 32 << 20
 
-// applyFileAttrs applies ownership (privileged only), permissions
-// including special bits, and recorded times to a non-directory,
-// non-symlink entry. Ownership first: chown clears setuid/setgid.
+// applyFileAttrs applies ownership (privileged only), recorded times,
+// and permissions including special bits to a non-directory,
+// non-symlink entry. Ownership first (chown clears setuid/setgid),
+// then times before restrictive modes (chmod only updates ctime).
 func applyFileAttrs(root *os.Root, name string, e *layer.Entry, privileged bool) error {
 	if privileged {
 		if err := root.Chown(name, e.Header.Uid, e.Header.Gid); err != nil {
 			return err
 		}
 	}
-	if err := root.Chmod(name, e.Header.FileInfo().Mode().Perm()|modeSpecial(e)); err != nil {
-		return err
+	if !e.Header.ModTime.IsZero() {
+		if err := root.Chtimes(name, e.Header.ModTime, e.Header.ModTime); err != nil {
+			return err
+		}
 	}
-	if e.Header.ModTime.IsZero() {
-		return nil
-	}
-	return root.Chtimes(name, e.Header.ModTime, e.Header.ModTime)
+	return root.Chmod(name, e.Header.FileInfo().Mode().Perm()|modeSpecial(e))
 }
 
 // materializeLink places one hardlink entry: a link to the exported
@@ -263,7 +367,7 @@ func applyFileAttrs(root *os.Root, name string, e *layer.Entry, privileged bool)
 // captured, an independent copy of the captured content otherwise —
 // fidelity within the tree, never a link into the CAS
 // (REQ-export-copy).
-func materializeLink(ctx context.Context, root *os.Root, view *layer.View, e *layer.Entry, blobPath func(v1.Hash) string, privileged bool, collide func(string, error) error) error {
+func materializeLink(ctx context.Context, root *os.Root, view *layer.View, e *layer.Entry, blobPath func(v1.Hash) string, privileged, verify bool, collide func(string, error) error) error {
 	name := e.Header.Name
 	target := e.Header.Linkname
 	// Linking requires more than equal content identity: the two
@@ -290,7 +394,7 @@ func materializeLink(ctx context.Context, root *os.Root, view *layer.View, e *la
 			return nil
 		}
 	}
-	if err := copyBlob(ctx, root, name, e, blobPath); err != nil {
+	if err := copyBlob(ctx, root, name, e, blobPath, verify); err != nil {
 		return collide(name, err)
 	}
 	return applyFileAttrs(root, name, e, privileged)

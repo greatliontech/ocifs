@@ -25,7 +25,7 @@ import (
 // reads the winner's binding and validates against it
 // (REQ-writable-base-binding). The returned directory is the dialect
 // tree root.
-func (s *Store) NewUpper(name string, base v1.Hash) (string, error) {
+func (s *Store) NewUpper(ctx context.Context, name string, base v1.Hash) (string, error) {
 	if !validMountID(name) {
 		return "", fmt.Errorf("upper name %q is not a single path element", name)
 	}
@@ -34,7 +34,7 @@ func (s *Store) NewUpper(name string, base v1.Hash) (string, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
-	recorded, err := s.bk.UpperBind(context.Background(), name, base)
+	recorded, err := s.bk.UpperBind(ctx, name, base)
 	if err != nil {
 		return "", err
 	}
@@ -159,6 +159,9 @@ func (s *Store) CommitUpper(ctx context.Context, img *Image, upperRoot string) (
 // CommitNamedUpper is CommitUpper against a store-managed upper,
 // validating its base binding first (REQ-writable-base-binding).
 func (s *Store) CommitNamedUpper(ctx context.Context, img *Image, name string) (v1.Hash, error) {
+	if !validMountID(name) {
+		return v1.Hash{}, fmt.Errorf("upper name %q is not a single path element", name)
+	}
 	recorded, err := s.bk.UpperBinding(ctx, name)
 	if err != nil {
 		return v1.Hash{}, err

@@ -4,10 +4,13 @@ package projection
 
 import (
 	"errors"
+	"io"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
+	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"golang.org/x/sys/unix"
 
 	"github.com/greatliontech/ocifs/internal/upper"
@@ -174,7 +177,7 @@ func TestWriteLinkArms(t *testing.T) {
 	}
 
 	// Directories refuse; existing names refuse.
-	if _, err := m.Link(d, rootN, "dlink"); !errors.Is(err, ErrNotDir) {
+	if _, err := m.Link(d, rootN, "dlink"); !errors.Is(err, ErrIsDir) {
 		t.Fatalf("dir link: %v", err)
 	}
 	if _, err := m.Link(nt, rootN, "hardlink"); !errors.Is(err, ErrExists) {
@@ -430,4 +433,150 @@ func mustLookupPath(t testing.TB, m *Merged, p string) *Node {
 		t.Fatalf("nodeAt %q: %v", p, err)
 	}
 	return n
+}
+
+func TestProjectionErrorSentinelsStaleRemoveXattrAndOpenWriteTruncate(t *testing.T) {
+	inner, cas := baseFixture(t)
+	root, _ := newUpperFor(t)
+	var casReads int
+	countingCAS := func(h v1.Hash) (io.ReadCloser, error) {
+		rc, err := cas.open(h)
+		if err != nil {
+			return nil, err
+		}
+		return &countingReadCloser{ReadCloser: rc, n: &casReads}, nil
+	}
+	m, err := NewMergedWritable(inner, root, countingCAS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootN := m.Root()
+
+	// Directory operations reject with ErrIsDir; non-file non-dir with ErrInvalid.
+	d := mustLookup(t, m, rootN, "d")
+	defer d.Close()
+	if err := m.Unlink(rootN, "d"); !errors.Is(err, ErrIsDir) {
+		t.Fatalf("Unlink(dir) = %v, want ErrIsDir", err)
+	}
+	if _, _, err := m.OpenWrite(d); !errors.Is(err, ErrIsDir) {
+		t.Fatalf("OpenWrite(dir) = %v, want ErrIsDir", err)
+	}
+	if err := m.Truncate(d, 0); !errors.Is(err, ErrIsDir) {
+		t.Fatalf("Truncate(dir) = %v, want ErrIsDir", err)
+	}
+	sym, err := m.Symlink(rootN, "sym", "d/f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sym.Close()
+	if _, _, err := m.OpenWrite(sym); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("OpenWrite(symlink) = %v, want ErrInvalid", err)
+	}
+	if err := m.Truncate(sym, 0); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("Truncate(symlink) = %v, want ErrInvalid", err)
+	}
+
+	// RemoveXattr must re-read live state under wmu rather than trusting stale n.Xattrs().
+	fnode, fh, err := m.Create(rootN, "rx", 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fh.Close()
+	defer fnode.Close()
+	if err := m.SetXattr(fnode, "user.late", []byte("val"), 0); err != nil {
+		t.Fatal(err)
+	}
+	// fnode was captured BEFORE SetXattr, so fnode.Xattrs() lacks "user.late".
+	if err := m.RemoveXattr(fnode, "user.late"); err != nil {
+		t.Fatalf("RemoveXattr with stale Node = %v, want nil", err)
+	}
+	if err := m.RemoveXattr(fnode, "user.late"); !errors.Is(err, ErrNoAttr) {
+		t.Fatalf("second RemoveXattr = %v, want ErrNoAttr", err)
+	}
+
+	// OpenWriteTruncate on a base-backed file copies 0 bytes from CAS.
+	bf := mustLookup(t, m, d, "f")
+	defer bf.Close()
+	casReads = 0
+	tn, tf, err := m.OpenWriteTruncate(bf)
+	if err != nil {
+		t.Fatalf("OpenWriteTruncate(base): %v", err)
+	}
+	defer tn.Close()
+	if casReads != 0 {
+		t.Fatalf("OpenWriteTruncate read %d bytes from CAS, want 0", casReads)
+	}
+	if _, err := tf.WriteString("new"); err != nil {
+		tf.Close()
+		t.Fatal(err)
+	}
+	tf.Close()
+	_ = m.Flushed("d/f")
+
+	// OpenWriteTruncate on an already-upper file truncates its size to 0 and
+	// advances mtime; on a 0-byte upper file it delegates to os.Truncate(0)
+	// matching Truncate(n, 0).
+	oldTime := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
+	if err := m.SetTimes(tn, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	tn2, tf2, err := m.OpenWriteTruncate(tn)
+	if err != nil {
+		t.Fatalf("OpenWriteTruncate(upper): %v", err)
+	}
+	defer tn2.Close()
+	if fi, err := tf2.Stat(); err != nil || fi.Size() != 0 {
+		tf2.Close()
+		t.Fatalf("OpenWriteTruncate(upper) size = %v (%v), want 0", fi, err)
+	}
+	tf2.Close()
+	if !tn2.Header().ModTime.After(oldTime) {
+		t.Fatalf("OpenWriteTruncate(upper non-empty) did not advance mtime: got %v, old %v", tn2.Header().ModTime, oldTime)
+	}
+	if err := m.SetTimes(tn2, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	tn3, tf3, err := m.OpenWriteTruncate(tn2)
+	if err != nil {
+		t.Fatalf("OpenWriteTruncate(upper 0-byte): %v", err)
+	}
+	defer tn3.Close()
+	defer tf3.Close()
+	if fi, err := tf3.Stat(); err != nil || fi.Size() != 0 {
+		t.Fatalf("OpenWriteTruncate(upper 0-byte) size = %v (%v), want 0", fi, err)
+	}
+
+	// Failing a mutator after ensureSpine materialized a base ancestor must
+	// still keep m.idx synchronized with upper.Walk(root).
+	sub := mustLookup(t, m, d, "sub")
+	defer sub.Close()
+	if _, err := m.Mknod(sub, "badnode", KindDir, 0o644, upper.Rdev{}); !errors.Is(err, ErrNotSupported) {
+		t.Fatalf("Mknod(KindDir) = %v, want ErrNotSupported", err)
+	}
+	walked, err := upper.Walk(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := walked.Entries["d/sub"]; !ok {
+		t.Fatal("expected d/sub spine dir on disk after partial ensureSpine")
+	}
+	subNow, err := m.NodeAt("d/sub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer subNow.Close()
+	if !subNow.UpperBacked() {
+		t.Fatal("m.idx missed materialized spine dir d/sub after mutator failure")
+	}
+}
+
+type countingReadCloser struct {
+	io.ReadCloser
+	n *int
+}
+
+func (c *countingReadCloser) Read(p []byte) (int, error) {
+	k, err := c.ReadCloser.Read(p)
+	*c.n += k
+	return k, err
 }

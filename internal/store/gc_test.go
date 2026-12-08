@@ -155,7 +155,7 @@ func TestCondemnedConsultRefusesUnleasedPublish(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.condemn(context.Background(), sweepOp.ID, []gcItem{{tier: "oci", digest: h}}); err != nil {
+	if _, _, _, err := s.condemn(context.Background(), sweepOp.ID, []gcItem{{tier: "oci", digest: h}}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -436,7 +436,7 @@ func TestCondemnReVerifiesRoots(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.EndOp(context.Background(), op)
-	out, _, err := s.condemn(context.Background(), op.ID, []gcItem{{tier: "oci", digest: img.Hash()}})
+	out, _, _, err := s.condemn(context.Background(), op.ID, []gcItem{{tier: "oci", digest: img.Hash()}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -748,7 +748,7 @@ func TestCondemnMarksUnderWriteGrant(t *testing.T) {
 	}
 	defer func() { markHook = nil }()
 
-	if _, _, err := s.condemn(context.Background(), op.ID, []gcItem{{tier: "oci", digest: h}}); err != nil {
+	if _, _, _, err := s.condemn(context.Background(), op.ID, []gcItem{{tier: "oci", digest: h}}); err != nil {
 		t.Fatal(err)
 	}
 	if !fired {
@@ -1685,7 +1685,7 @@ func TestCondemnSeesSameBatchOpTemps(t *testing.T) {
 	}
 	condDone := make(chan condemnOut, 1)
 	go func() {
-		c, d, cerr := s.condemn(ctx, sweepOp.ID, []gcItem{{tier: "path", path: tmp}})
+		c, d, _, cerr := s.condemn(ctx, sweepOp.ID, []gcItem{{tier: "path", path: tmp}})
 		condDone <- condemnOut{c, d, cerr}
 	}()
 	for s.bk.db.Stats().WriteBacklog < baseBacklog+2 {
@@ -1811,5 +1811,88 @@ func TestCondemnDropsMountPathWhenRowAppearsBetweenMarkAndCondemn(t *testing.T) 
 	}
 	if _, err := os.Stat(filepath.Join(stateDir, "mnt")); err != nil {
 		t.Fatalf("mounts/%s/mnt removed unheld without ReclaimDeadMounts: %v", id, err)
+	}
+}
+
+func TestCollectCondemnForeignRowAndExportGCTempOwnership(t *testing.T) {
+	dir := scratchDir(t)
+	s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+
+	// Plant a collectible orphan so Collect reaches condemn.
+	orphan := filepath.Join(dir, "exports", "sha256", ".export-orphan-due")
+	if err := os.MkdirAll(orphan, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold a foreign-version mount lock and inject its foreign row during
+	// condemnHook (between rootSet and condemn) so condemn observes it.
+	foreignLock, err := oslock.TryAcquire(s.mountLockPath("mid-foreign"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer foreignLock.Retire()
+
+	condemnHook = func() {
+		foreignVal := append([]byte{mountRecVersion + 1}, encodeMountRecord(MountRecord{})[1:]...)
+		if err := s.bk.db.Update(context.Background(), func(tx *pando.Tx) error {
+			ks, err := tx.Tree(ksMounts)
+			if err != nil {
+				return err
+			}
+			return ks.Put([]byte("mid-foreign"), foreignVal)
+		}); err != nil {
+			t.Errorf("plant foreign row in condemnHook: %v", err)
+		}
+	}
+	res, err := s.Collect(context.Background(), CollectOpts{Grace: -1})
+	condemnHook = nil
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(res.ForeignVersionRows, "mid-foreign") {
+		t.Fatalf("ForeignVersionRows = %v, want mid-foreign reported when foreign row appears before condemn", res.ForeignVersionRows)
+	}
+	if _, err := os.Stat(orphan); err != nil {
+		t.Fatalf("orphan collected despite mid-collect foreign row: %v", err)
+	}
+
+	// Clean up foreign row so DebrisSweep checks run cleanly.
+	if err := s.DeleteMountRecord(context.Background(), "mid-foreign"); err != nil {
+		t.Fatal(err)
+	}
+
+	// A .export-gc-<sweepOpID>.<uuid> temp belonging to a live sweep op must
+	// not be touched by a concurrent DebrisSweep, and must be swept once the
+	// op ends.
+	liveSweep, err := s.BeginOp(context.Background(), opKindSweep, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveTemp := filepath.Join(dir, "exports", "sha256", ".export-gc-"+liveSweep.ID+".live")
+	if err := os.MkdirAll(liveTemp, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DebrisSweep(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(liveTemp); err != nil {
+		t.Fatalf("DebrisSweep removed active sweeper temp %s: %v", liveTemp, err)
+	}
+	if err := s.EndOp(context.Background(), liveSweep); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DebrisSweep(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(liveTemp); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("DebrisSweep left crashed sweeper temp %s behind: %v", liveTemp, err)
+	}
+	// Probing the retired sweep op must not recreate locks/op-<liveSweep.ID>.
+	if _, err := os.Lstat(s.opLockPath(liveSweep.ID)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("DebrisSweep recreated retired sweep lock file %s: %v", s.opLockPath(liveSweep.ID), err)
 	}
 }

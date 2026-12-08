@@ -5,6 +5,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -37,7 +38,7 @@ func commitFixture(t *testing.T) (*Store, string, *Image, string) {
 		t.Fatal(err)
 	}
 
-	upperDir, err := s.NewUpper("work", img.Hash())
+	upperDir, err := s.NewUpper(context.Background(), "work", img.Hash())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,12 +129,12 @@ func TestCommitDeterministic(t *testing.T) {
 func TestBaseBinding(t *testing.T) {
 	s, _, img, _ := commitFixture(t)
 
-	if _, err := s.NewUpper("work", img.Hash()); err != nil {
+	if _, err := s.NewUpper(context.Background(), "work", img.Hash()); err != nil {
 		t.Fatalf("re-open with the bound base failed: %v", err)
 	}
 	other := img.Hash()
 	other.Hex = strings.Repeat("0", 64)
-	if _, err := s.NewUpper("work", other); err == nil || !strings.Contains(err.Error(), "bound to base") {
+	if _, err := s.NewUpper(context.Background(), "work", other); err == nil || !strings.Contains(err.Error(), "bound to base") {
 		t.Fatalf("mismatched base accepted: %v", err)
 	}
 	if recorded, err := s.bk.UpperBinding(context.Background(), "work"); err != nil || recorded != img.Hash() {
@@ -160,8 +161,45 @@ func TestBaseBinding(t *testing.T) {
 	if _, err := s.CommitNamedUpper(context.Background(), img, "unbound"); err == nil {
 		t.Fatal("commit of unbound upper succeeded")
 	}
-	if _, err := s.NewUpper("bad/name", img.Hash()); err == nil {
+	if _, err := s.NewUpper(context.Background(), "bad/name", img.Hash()); err == nil {
 		t.Fatal("upper name with separator accepted")
+	}
+	if _, err := s.CommitNamedUpper(context.Background(), img, "bad/name"); err == nil || !strings.Contains(err.Error(), "not a single path element") {
+		t.Fatalf("CommitNamedUpper invalid name = %v, want single-path-element error", err)
+	}
+
+	// RemoveUpper checks ctx.Err() before destroying disk state, preserves
+	// ksUppers + lock on tree-removal failure, and completes cleanly on retry.
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := s.RemoveUpper(canceled, "work"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("RemoveUpper(canceled) = %v, want context.Canceled", err)
+	}
+	if _, err := os.Stat(s.UpperDir("work")); err != nil {
+		t.Fatalf("RemoveUpper(canceled) deleted upper tree: %v", err)
+	}
+	if _, err := s.bk.UpperBinding(context.Background(), "work"); err != nil {
+		t.Fatalf("RemoveUpper(canceled) deleted binding row: %v", err)
+	}
+
+	origRm := removeUpperTree
+	removeUpperTree = func(string) error { return errors.New("injected upper rm failure") }
+	err := s.RemoveUpper(context.Background(), "work")
+	removeUpperTree = origRm
+	if err == nil || !strings.Contains(err.Error(), "injected upper rm failure") {
+		t.Fatalf("RemoveUpper with failing tree removal = %v, want injected error", err)
+	}
+	if _, err := s.bk.UpperBinding(context.Background(), "work"); err != nil {
+		t.Fatalf("failed RemoveUpper dropped ksUppers binding row: %v", err)
+	}
+	if err := s.RemoveUpper(context.Background(), "work"); err != nil {
+		t.Fatalf("retry RemoveUpper: %v", err)
+	}
+	if _, err := os.Stat(s.UpperDir("work")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("upper dir survived retry RemoveUpper: %v", err)
+	}
+	if _, err := s.bk.UpperBinding(context.Background(), "work"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("binding row survived retry RemoveUpper: %v", err)
 	}
 }
 

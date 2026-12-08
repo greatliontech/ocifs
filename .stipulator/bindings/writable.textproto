@@ -168,7 +168,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/ocifs/internal/store.Store.NewUpper"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "0f0c55cb4fbf02f4745bbc712bc5ed7e1a6d712578546fa06130039b5868436c"
+  shape_hash: "d216397fbe07ad5e04d5c077c32b69d1aae2dcfd24bc52d1f639c4a8f0f0a13d"
 }
 
 bindings {

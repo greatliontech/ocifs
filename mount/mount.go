@@ -291,7 +291,7 @@ func Mount(ofs *ocifs.OCIFS, imgRef string, opts ...Option) (*ImageMount, error)
 	}
 
 	im.id = resolvedID
-	claim, err := st.RegisterMountRecordClaimed(context.Background(), im.id, img.Hash(), im.upperName, im.mountPoint, stateDir, mountLock, upperClaim)
+	claim, err := st.RegisterMountRecordClaimed(im.ctx, im.id, img.Hash(), im.upperName, im.mountPoint, stateDir, mountLock, upperClaim)
 	mountLock = nil  // ownership transferred, success or failure
 	upperClaim = nil // ownership transferred, success or failure
 	if err != nil {

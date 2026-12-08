@@ -83,7 +83,7 @@ type Carrier struct {
 // reference or a repository path), using the store's configured
 // transport and ContextKeychain (api.md REQ-api-carriers).
 func (o *OCIFS) DiscoverCarriers(ctx context.Context, imageRefOrRepo string, digest v1.Hash) iter.Seq2[Carrier, error] {
-	if o == nil {
+	if o == nil || o.store == nil {
 		return singleCarrierError(errors.New("ocifs: nil OCIFS store"))
 	}
 	repo, err := parseCarrierRepository(imageRefOrRepo)

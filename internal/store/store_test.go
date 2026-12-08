@@ -2240,3 +2240,66 @@ func TestConcurrentBlobWritesPublishOnce(t *testing.T) {
 		t.Fatalf("the blob directory after concurrent writes: %v", entries)
 	}
 }
+
+func TestIngestLockRefcountAndAssembleErrorPropagation(t *testing.T) {
+	dir := scratchDir(t)
+	s1, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	if err != nil {
+		s1.Close()
+		t.Fatal(err)
+	}
+	if s1.ingestMu != s2.ingestMu {
+		t.Fatal("two Stores on same root did not share ingestMu")
+	}
+	key := filepath.Clean(dir)
+	if err := s1.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Double Close must not decrement refs below s2's active ref.
+	_ = s1.Close()
+	ingestLocksMu.Lock()
+	eAfterFirst := ingestLocks[key]
+	refsAfterFirst := 0
+	if eAfterFirst != nil {
+		refsAfterFirst = eAfterFirst.refs
+	}
+	ingestLocksMu.Unlock()
+	if refsAfterFirst != 1 {
+		t.Fatalf("ingestLocks[%q].refs = %d after closing 1 of 2 Stores, want 1", key, refsAfterFirst)
+	}
+	if err := s2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ingestLocksMu.Lock()
+	_, stillPresent := ingestLocks[key]
+	ingestLocksMu.Unlock()
+	if stillPresent {
+		t.Fatalf("ingestLocks[%q] leaked after all Stores closed", key)
+	}
+
+	// assemble must propagate context cancellation / closed-DB errors instead
+	// of misclassifying them as errIncomplete.
+	reg := newTestRegistry()
+	refStr := testHost + "/assemble/cancel:v1"
+	push(t, reg, refStr, makeImage(t, newRawLayer(t, tarBytes(t, tfile("a", "b")))))
+	s3, _ := newTestStore(t, PullIfNotPresent, reg)
+	img, err := s3.Image(context.Background(), refStr, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := s3.assemble(canceled, request{}, img.Hash(), nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("assemble(canceled, f=nil) = %v, want context.Canceled", err)
+	}
+	if err := s3.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s3.assemble(context.Background(), request{}, img.Hash(), nil); !errors.Is(err, pando.ErrClosed) {
+		t.Fatalf("assemble(closed store, f=nil) = %v, want pando.ErrClosed", err)
+	}
+}

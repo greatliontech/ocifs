@@ -167,7 +167,11 @@ func inheritedHold(parent string) bool {
 
 // bequeathHold names the held parent directory, with this process
 // as its holder, to the process's children through the environment.
+// Serialized under holdsMu so concurrent holdDirectory calls on
+// distinct scratch tiers cannot lose an entry in the read-modify-write.
 func bequeathHold(parent string) error {
+	holdsMu.Lock()
+	defer holdsMu.Unlock()
 	held := os.Getenv(heldEnv)
 	if held != "" {
 		held += string(os.PathListSeparator)

@@ -320,3 +320,70 @@ func (e *sweepingWriter) Write(p []byte) (int, error) {
 	}
 	return n, err
 }
+
+func TestArchiveDeduplicatesRepeatedLayersAndPreservesOSVersion(t *testing.T) {
+	reg := newTestRegistry()
+	l := newRawLayer(t, tarBytes(t, tfile("dup.txt", "same")))
+	imgRaw := makeImage(t, l, l)
+	cf, err := imgRaw.ConfigFile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cf = cf.DeepCopy()
+	cf.OS = "windows"
+	cf.Architecture = "amd64"
+	cf.OSVersion = "10.0.20348"
+	imgRaw, err = mutate.ConfigFile(imgRaw, cf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refStr := testHost + "/archive/duplayers:v1"
+	push(t, reg, refStr, imgRaw)
+
+	s, _ := newTestStore(t, PullIfNotPresent, reg)
+	img, err := s.Image(context.Background(), refStr, &v1.Platform{OS: "windows", Architecture: "amd64"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Invalid ArchiveForm fails before BeginOp even under a canceled context.
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := s.Archive(canceled, img, io.Discard, ArchiveForm(99)); err == nil || !strings.Contains(err.Error(), "no archive form 99") {
+		t.Fatalf("invalid form under canceled ctx = %v, want no archive form 99", err)
+	}
+
+	// DockerArchive: manifest.json lists both layers, tar emits blob once.
+	var dockerBuf bytes.Buffer
+	if _, err := s.Archive(context.Background(), img, &dockerBuf, DockerArchive); err != nil {
+		t.Fatalf("DockerArchive: %v", err)
+	}
+	dockerNames, dockerEnts := readArchive(t, dockerBuf.Bytes())
+	if len(dockerNames) != 3 { // manifest.json, config, 1 deduplicated layer
+		t.Fatalf("DockerArchive tar entries = %v, want 3 (deduplicated layer)", dockerNames)
+	}
+	var mf []struct{ Layers []string }
+	if err := json.Unmarshal(dockerEnts["manifest.json"], &mf); err != nil || len(mf) != 1 || len(mf[0].Layers) != 2 {
+		t.Fatalf("DockerArchive manifest.json = %s (err=%v), want 2 layer references", dockerEnts["manifest.json"], err)
+	}
+
+	// OCILayout: tar emits repeated layer blob once and preserves os.version.
+	var ociBuf bytes.Buffer
+	if _, err := s.Archive(context.Background(), img, &ociBuf, OCILayout); err != nil {
+		t.Fatalf("OCILayout: %v", err)
+	}
+	ociNames, ociEnts := readArchive(t, ociBuf.Bytes())
+	if len(ociNames) != 5 { // oci-layout, index.json, manifest, config, 1 deduplicated layer
+		t.Fatalf("OCILayout tar entries = %v, want 5 (deduplicated layer)", ociNames)
+	}
+	var idx struct {
+		Manifests []struct {
+			Platform struct {
+				OSVersion string `json:"os.version"`
+			} `json:"platform"`
+		} `json:"manifests"`
+	}
+	if err := json.Unmarshal(ociEnts["index.json"], &idx); err != nil || len(idx.Manifests) != 1 || idx.Manifests[0].Platform.OSVersion != "10.0.20348" {
+		t.Fatalf("OCILayout index.json = %s (err=%v), want os.version=10.0.20348", ociEnts["index.json"], err)
+	}
+}

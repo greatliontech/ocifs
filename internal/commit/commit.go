@@ -57,6 +57,20 @@ func Layer(base *layer.View, up *upper.State, w io.Writer) error {
 		out = append(out, emission{path: p, hdr: hdr, src: src})
 	}
 
+	// Per-commit caches avoid re-evaluating entryDiffers across hardlink
+	// group checks and emission, and avoid hashing a shared hardlinked
+	// upper inode more than once.
+	fileHashes := map[uint64]string{}
+	diffMemo := map[string]bool{}
+	differs := func(p string) bool {
+		if d, ok := diffMemo[p]; ok {
+			return d
+		}
+		d := entryDiffers(base, up, p, fileHashes)
+		diffMemo[p] = d
+		return d
+	}
+
 	// Hardlink groups: paths sharing an upper inode with more than
 	// one member emit as one content entry (sorted-first) plus link
 	// entries (REQ-writable-hardlink).
@@ -75,7 +89,7 @@ func Layer(base *layer.View, up *upper.State, w io.Writer) error {
 		sort.Strings(members)
 		anyDiffers := false
 		for _, p := range members {
-			if entryDiffers(base, up, p) {
+			if differs(p) {
 				anyDiffers = true
 			}
 		}
@@ -180,7 +194,7 @@ func Layer(base *layer.View, up *upper.State, w io.Writer) error {
 		if _, isLink := linkTarget[p]; isLink {
 			// Link members: emitted iff they differ (or their group
 			// forced), as TypeLink onto the sorted-first path.
-			if !entryDiffers(base, up, p) && !groupEmits[linkTarget[p]] {
+			if !differs(p) && !groupEmits[linkTarget[p]] {
 				continue
 			}
 			hdr := headerFor(e)
@@ -190,7 +204,7 @@ func Layer(base *layer.View, up *upper.State, w io.Writer) error {
 			emit(p, hdr, "")
 			continue
 		}
-		if !groupEmits[p] && !entryDiffers(base, up, p) {
+		if !groupEmits[p] && !differs(p) {
 			continue
 		}
 		hdr := headerFor(e)
@@ -274,7 +288,7 @@ func headerFor(e upper.Entry) tar.Header {
 // differently from the base entry at p — kind, content, target,
 // device, mode, ownership, mtime, or xattrs (REQ-writable-commit's
 // emit-iff-differs).
-func entryDiffers(base *layer.View, up *upper.State, p string) bool {
+func entryDiffers(base *layer.View, up *upper.State, p string, fileHashes map[uint64]string) bool {
 	e := up.Entries[p]
 	if e.Kind == upper.KindSocket {
 		return false // sockets never commit (headerFor)
@@ -315,7 +329,22 @@ func entryDiffers(base *layer.View, up *upper.State, p string) bool {
 		if be.Header.Size != e.Size {
 			return true
 		}
-		sum, err := hashFile(e.HostPath)
+		var (
+			sum string
+			err error
+		)
+		if !e.StandIn && e.Ino != 0 && e.Nlink > 1 {
+			if cached, ok := fileHashes[e.Ino]; ok {
+				sum = cached
+			} else {
+				sum, err = hashFile(e.HostPath)
+				if err == nil {
+					fileHashes[e.Ino] = sum
+				}
+			}
+		} else {
+			sum, err = hashFile(e.HostPath)
+		}
 		if err != nil || sum != be.Digest.Hex {
 			return true
 		}
@@ -409,15 +438,14 @@ func ancestorOccluded(up *upper.State, p string) bool {
 }
 
 // baseHasChildren reports whether the base view holds any entry
-// strictly beneath dir.
+// strictly beneath dir, binary-searching base's path-sorted entries.
 func baseHasChildren(base *layer.View, dir string) bool {
 	prefix := dir + "/"
-	for _, e := range base.Entries() {
-		if strings.HasPrefix(e.Header.Name, prefix) {
-			return true
-		}
-	}
-	return false
+	entries := base.Entries()
+	i := sort.Search(len(entries), func(i int) bool {
+		return entries[i].Header.Name >= prefix
+	})
+	return i < len(entries) && strings.HasPrefix(entries[i].Header.Name, prefix)
 }
 
 // LayerBytes is Layer into memory, plus the digest of the produced

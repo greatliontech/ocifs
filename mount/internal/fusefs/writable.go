@@ -478,18 +478,20 @@ func (w *wnode) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, 
 	}
 	writing := flags&uint32(os.O_WRONLY|os.O_RDWR) != 0
 	if writing {
-		nn, f, err := w.s.m.OpenWrite(n)
+		var (
+			nn  *projection.Node
+			f   *os.File
+			err error
+		)
+		if flags&uint32(os.O_TRUNC) != 0 {
+			nn, f, err = w.s.m.OpenWriteTruncate(n)
+		} else {
+			nn, f, err = w.s.m.OpenWrite(n)
+		}
 		if err != nil {
 			return nil, 0, errno(err)
 		}
 		w.repoint(nn)
-		if flags&uint32(os.O_TRUNC) != 0 {
-			if err := f.Truncate(0); err != nil {
-				f.Close()
-				return nil, 0, errno(err)
-			}
-			_ = w.s.m.Flushed(nn.Path())
-		}
 		h := &whandle{f: f, upper: true}
 		w.register(h)
 		return h, 0, fs.OK

@@ -165,3 +165,140 @@ func TestVerifyPortableDetectsAllTamperingClasses(t *testing.T) {
 		}
 	}
 }
+
+func TestVerifyHandlesRestrictiveModesAndSinglePassIntegrity(t *testing.T) {
+	scratch := t.TempDir()
+	t.Cleanup(func() {
+		// Restore traversable modes so t.TempDir cleanup succeeds unprivileged.
+		_ = os.Chmod(filepath.Join(scratch, "out"), 0o700)
+		_ = os.Chmod(filepath.Join(scratch, "out", "!dir"), 0o700)
+		_ = os.Chmod(filepath.Join(scratch, "out", "rodir"), 0o700)
+		_ = os.Chmod(filepath.Join(scratch, "out", "vault"), 0o700)
+		_ = os.Chmod(filepath.Join(scratch, "out", "vault", "secret"), 0o600)
+		_ = os.Chmod(filepath.Join(scratch, "out", "etc", "shadow"), 0o600)
+		_ = os.Chmod(filepath.Join(scratch, "zero-root"), 0o700)
+		_ = os.Chmod(filepath.Join(scratch, "zero-root", "!dir"), 0o700)
+	})
+	shadow := []byte("root:*:0:0:99999:7:::\n")
+	sum := sha256.Sum256(shadow)
+	dig := v1.Hash{Algorithm: "sha256", Hex: hex.EncodeToString(sum[:])}
+
+	blobs := filepath.Join(scratch, "blobs")
+	if err := os.MkdirAll(blobs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	blobFile := filepath.Join(blobs, dig.Hex)
+	if err := os.WriteFile(blobFile, shadow, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	blobPath := func(h v1.Hash) string { return filepath.Join(blobs, h.Hex) }
+
+	view, err := layer.Unify([]layer.Layer{{
+		{Header: tar.Header{Name: "etc", Typeflag: tar.TypeDir, Mode: 0o755}},
+		{Header: tar.Header{Name: "etc/shadow", Typeflag: tar.TypeReg, Mode: 0o000, Size: int64(len(shadow))}, Digest: dig},
+		{Header: tar.Header{Name: "rodir", Typeflag: tar.TypeDir, Mode: 0o400}},
+		{Header: tar.Header{Name: "rodir/inside", Typeflag: tar.TypeReg, Mode: 0o644, Size: int64(len(shadow))}, Digest: dig},
+		{Header: tar.Header{Name: "vault", Typeflag: tar.TypeDir, Mode: 0o111}},
+		{Header: tar.Header{Name: "vault/secret", Typeflag: tar.TypeReg, Mode: 0o000, Size: int64(len(shadow))}, Digest: dig},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	outDir := filepath.Join(scratch, "out")
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(outDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+
+	if err := MaterializeVerified(context.Background(), root, view, blobPath); err != nil {
+		t.Fatalf("MaterializeVerified: %v", err)
+	}
+	if err := Verify(context.Background(), root, view); err != nil {
+		t.Fatalf("Verify on 0000/0111/0400 tree failed: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		// Exact restrictive modes must be restored after Verify.
+		if fi, err := root.Lstat("etc/shadow"); err != nil || fi.Mode().Perm() != 0o000 {
+			t.Fatalf("etc/shadow mode after Verify = %v, %v, want 0000", fi, err)
+		}
+		if fi, err := root.Lstat("rodir"); err != nil || fi.Mode().Perm() != 0o400 {
+			t.Fatalf("rodir mode after Verify = %v, %v, want 0400", fi, err)
+		}
+		if fi, err := root.Lstat("vault"); err != nil || fi.Mode().Perm() != 0o111 {
+			t.Fatalf("vault mode after Verify = %v, %v, want 0111", fi, err)
+		}
+		if os.Geteuid() != 0 {
+			if err := VerifyReadOnly(context.Background(), root, view); !errors.Is(err, ErrDirtyExport) {
+				t.Fatalf("VerifyReadOnly on 0000/0111/0400 tree = %v, want ErrDirtyExport", err)
+			}
+		}
+
+		// Restrictive root "." (0000) with a directory "!dir" sorting before "."
+		// must materialize cleanly (applying "." strictly last) and pass
+		// VerifyWithRootMode after temporary root lift.
+		zeroView, err := layer.Unify([]layer.Layer{{
+			{Header: tar.Header{Name: ".", Typeflag: tar.TypeDir, Mode: 0o000}},
+			{Header: tar.Header{Name: "!dir", Typeflag: tar.TypeDir, Mode: 0o750}},
+			{Header: tar.Header{Name: "!dir/f", Typeflag: tar.TypeReg, Mode: 0o644, Size: int64(len(shadow))}, Digest: dig},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		zeroDir := filepath.Join(scratch, "zero-root")
+		if err := os.MkdirAll(zeroDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		zRoot, err := os.OpenRoot(zeroDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := MaterializeVerified(context.Background(), zRoot, zeroView, blobPath); err != nil {
+			zRoot.Close()
+			t.Fatalf("MaterializeVerified(0000 root + !dir): %v", err)
+		}
+		zRoot.Close()
+		fi, err := os.Lstat(zeroDir)
+		if err != nil || fi.Mode().Perm() != 0o000 {
+			t.Fatalf("zero-root mode = %v (%v), want 0000", fi, err)
+		}
+		if err := os.Chmod(zeroDir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		zRoot2, err := os.OpenRoot(zeroDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := VerifyWithRootMode(context.Background(), zRoot2, zeroView, 0o000); err != nil {
+			zRoot2.Close()
+			t.Fatalf("VerifyWithRootMode(0000 root): %v", err)
+		}
+		zRoot2.Close()
+		if err := os.Chmod(zeroDir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Single-pass MaterializeVerified must detect corrupted CAS bytes.
+	if err := os.WriteFile(blobFile, []byte("corrupted-shadow-bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	badOut := filepath.Join(scratch, "bad-out")
+	if err := os.MkdirAll(badOut, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	badRoot, err := os.OpenRoot(badOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer badRoot.Close()
+	err = MaterializeVerified(context.Background(), badRoot, view, blobPath)
+	var ie *IntegrityError
+	if !errors.Is(err, ErrIntegrity) || !errors.As(err, &ie) || ie.Digest != dig {
+		t.Fatalf("MaterializeVerified(corrupt CAS) = %v, want *IntegrityError for %s", err, dig)
+	}
+}

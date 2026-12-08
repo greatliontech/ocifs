@@ -162,9 +162,17 @@ func (s *Store) RemoveImage(ctx context.Context, manifest v1.Hash) error {
 // crash-released, so no fresh writable mount can race in and serve
 // a tree the removal is destroying. Acquisition precedes the write
 // transaction per the claim-lock ordering (held-lock liveness).
+// removeUpperTree removes a named upper's dialect tree — a variable only so
+// tree-removal failure preservation is testable on a healthy filesystem.
+// Never reassigned outside tests.
+var removeUpperTree = forceRemoveTree
+
 func (s *Store) RemoveUpper(ctx context.Context, upperName string) error {
 	if !validMountID(upperName) {
 		return fmt.Errorf("upper name %q is not a single path element", upperName)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	l, err := oslock.TryAcquire(s.upperLockPath(upperName))
 	if errors.Is(err, oslock.ErrHeld) {
@@ -173,7 +181,17 @@ func (s *Store) RemoveUpper(ctx context.Context, upperName string) error {
 	if err != nil {
 		return fmt.Errorf("upper %q claim: %w", upperName, err)
 	}
-	err = s.bk.db.Update(ctx, func(tx *pando.Tx) error {
+	// Fallible filesystem removal runs BEFORE deleting the base-binding row:
+	// if tree deletion fails or crashes mid-way, the row and lock file survive
+	// so a future mount cannot adopt leftover whiteouts under a different base.
+	if err := removeUpperTree(upperDirOf(s.path, upperName)); err != nil {
+		l.Close()
+		return err
+	}
+	// Once the tree is deleted from disk, complete row deletion under
+	// WithoutCancel so a deadline expiring mid-removal does not strand the
+	// binding row of an already-deleted upper.
+	err = s.bk.db.Update(context.WithoutCancel(ctx), func(tx *pando.Tx) error {
 		ks, err := tx.Tree(ksUppers)
 		if err != nil {
 			return err
@@ -185,13 +203,8 @@ func (s *Store) RemoveUpper(ctx context.Context, upperName string) error {
 		l.Close()
 		return err
 	}
-	rmErr := forceRemoveTree(upperDirOf(s.path, upperName))
-	// The upper is gone (or its remainder is rowless debris): the
-	// claim name retires with it, as its final holder.
+	// Both the tree and the binding row are gone: retire the claim as final holder.
 	l.Retire()
-	if rmErr != nil {
-		return rmErr
-	}
 	s.AutoCollect(ctx)
 	return nil
 }

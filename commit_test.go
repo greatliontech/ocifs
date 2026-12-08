@@ -85,7 +85,7 @@ func TestCommitSurface(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	namedDir, err := ofs.store.NewUpper("session", base.Digest())
+	namedDir, err := ofs.store.NewUpper(context.Background(), "session", base.Digest())
 	if err != nil {
 		t.Fatal(err)
 	}

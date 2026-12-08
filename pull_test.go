@@ -604,4 +604,28 @@ func TestConstructionClonesSettingsAndIgnoresNilOptions(t *testing.T) {
 	if _, err := ofs.Export(context.Background(), refStr, nil, ExportWithPlatform(amd64)); err != nil {
 		t.Fatalf("Export with nil option: %v", err)
 	}
+
+	// Defensive validation: empty/whitespace workDir refused, nil Hold.Release
+	// is a no-op, and zero-value OCIFS refuses BuildIndex/Publish/DiscoverCarriers.
+	for _, badDir := range []string{"", "   "} {
+		if _, err := New(WithWorkDir(badDir)); err == nil || !strings.Contains(err.Error(), "empty work directory") {
+			t.Fatalf("New(WithWorkDir(%q)) = %v, want empty work directory error", badDir, err)
+		}
+	}
+	var nilHold *Hold
+	if err := nilHold.Release(context.Background()); err != nil {
+		t.Fatalf("(*Hold)(nil).Release = %v, want nil", err)
+	}
+	var zeroOCIFS OCIFS
+	if _, err := zeroOCIFS.BuildIndex(context.Background(), BuildRequest{}); err == nil {
+		t.Fatal("zeroOCIFS.BuildIndex succeeded")
+	}
+	if _, err := zeroOCIFS.Publish(context.Background(), PublishRequest{}); err == nil {
+		t.Fatal("zeroOCIFS.Publish succeeded")
+	}
+	for _, err := range zeroOCIFS.DiscoverCarriers(context.Background(), "example.com/a/b", v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("a", 64)}) {
+		if err == nil {
+			t.Fatal("zeroOCIFS.DiscoverCarriers yielded nil error")
+		}
+	}
 }

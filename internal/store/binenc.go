@@ -24,7 +24,10 @@ func (w *binWriter) str(s string) {
 	w.buf = append(w.buf, s...)
 }
 
-var errBinTruncated = errors.New("truncated bookkeeping record")
+var (
+	errBinTruncated = errors.New("truncated bookkeeping record")
+	errBinTrailing  = errors.New("trailing bytes in bookkeeping record")
+)
 
 type binReader struct{ buf []byte }
 
@@ -70,7 +73,7 @@ func (r *binReader) str() (string, error) {
 
 func (r *binReader) done() error {
 	if len(r.buf) != 0 {
-		return fmt.Errorf("bookkeeping record carries %d trailing bytes", len(r.buf))
+		return fmt.Errorf("%w (%d bytes)", errBinTrailing, len(r.buf))
 	}
 	return nil
 }

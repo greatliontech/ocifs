@@ -140,6 +140,12 @@ func (m *Merged) rename(srcDir *Node, srcName string, dstDir *Node, dstName stri
 	if err != nil {
 		return err
 	}
+	var finished bool
+	defer func() {
+		if !finished {
+			m.syncTouchedOnErr(made, sp, dp, path.Dir(sp), path.Dir(dp))
+		}
+	}()
 
 	dstBaseVisible := dstOK && m.baseVisibleAt(dp)
 	// A replacing directory destination composes rmdir's compound
@@ -251,6 +257,7 @@ func (m *Merged) rename(srcDir *Node, srcName string, dstDir *Node, dstName stri
 		m.idx.moveSubtree(sp, dp, m.upperRoot)
 		m.mu.Unlock()
 	}
+	finished = true
 	return m.finishOp(made, path.Dir(dp), sp, dp, path.Dir(sp), path.Dir(dp))
 }
 
@@ -313,7 +320,7 @@ func (m *Merged) Link(target *Node, dir *Node, name string) (*Node, error) {
 		return nil, err
 	}
 	if target.Kind() == KindDir {
-		return nil, ErrNotDir
+		return nil, ErrIsDir
 	}
 	m.wmu.Lock()
 	defer m.wmu.Unlock()
@@ -335,6 +342,7 @@ func (m *Merged) Link(target *Node, dir *Node, name string) (*Node, error) {
 		return nil, err
 	}
 	if err := m.write.w.Link(tp, p); err != nil {
+		m.syncTouchedOnErr(made)
 		return nil, err
 	}
 	if err := m.finishOp(made, path.Dir(p), tp, p, path.Dir(p), path.Dir(tp)); err != nil {
@@ -373,21 +381,26 @@ func (m *Merged) Mknod(dir *Node, name string, kind Kind, mode uint32, rdev uppe
 	switch kind {
 	case KindFIFO:
 		if err := m.write.w.Mkfifo(p, mode); err != nil {
+			m.syncTouchedOnErr(made)
 			return nil, err
 		}
 	case KindSocket:
 		if err := m.write.w.Mksock(p, mode); err != nil {
+			m.syncTouchedOnErr(made)
 			return nil, err
 		}
 	case KindCharDevice:
 		if err := m.write.w.MakeStandIn(p, upper.KindCharDev, "", rdev, mode, os.Getuid(), os.Getgid(), time.Time{}, nil); err != nil {
+			m.syncTouchedOnErr(made)
 			return nil, err
 		}
 	case KindBlockDevice:
 		if err := m.write.w.MakeStandIn(p, upper.KindBlockDev, "", rdev, mode, os.Getuid(), os.Getgid(), time.Time{}, nil); err != nil {
+			m.syncTouchedOnErr(made)
 			return nil, err
 		}
 	default:
+		m.syncTouchedOnErr(made)
 		return nil, ErrNotSupported
 	}
 	if err := m.finishOp(made, path.Dir(p), p, path.Dir(p)); err != nil {
@@ -442,6 +455,7 @@ func (m *Merged) SetXattr(n *Node, name string, value []byte, flags uint32) erro
 	}
 	e, ok, err := upper.Stat(m.upperRoot, p)
 	if err != nil || !ok {
+		m.syncTouchedOnErr(made, p, path.Dir(p))
 		return ErrNotFound
 	}
 	if err := m.write.w.SetNativeXattr(p, name, value); err != nil {
@@ -451,6 +465,7 @@ func (m *Merged) SetXattr(n *Node, name string, value []byte, flags uint32) erro
 			// A caller's invalid argument (or any other failure)
 			// surfaces — never silently escaped; only host refusal
 			// of a valid store routes to the record.
+			m.syncTouchedOnErr(made, p, path.Dir(p))
 			return err
 		}
 		switch e.Kind {
@@ -459,11 +474,13 @@ func (m *Merged) SetXattr(n *Node, name string, value []byte, flags uint32) erro
 				// The native node cannot carry the record: convert,
 				// then escape onto the stand-in.
 				if err := m.write.w.ConvertToStandIn(p, e.UID, e.GID); err != nil {
+					m.syncTouchedOnErr(made, p, path.Dir(p))
 					return err
 				}
 			}
 		}
 		if err := m.write.w.SetEscapedXattr(p, name, []byte(value)); err != nil {
+			m.syncTouchedOnErr(made, p, path.Dir(p))
 			return err
 		}
 		// One stored form per name: a stale native copy (from an
@@ -475,7 +492,7 @@ func (m *Merged) SetXattr(n *Node, name string, value []byte, flags uint32) erro
 		// shadow-race the fresh native store.
 		_ = unix.Lremovexattr(e.HostPath, upper.XattrEscapePrefix+name)
 	}
-	return m.finishOp(made, "", append(made, p)...)
+	return m.finishOp(made, "", append(made, p, path.Dir(p))...)
 }
 
 // RemoveXattr removes a presented extended attribute — native or
@@ -493,7 +510,13 @@ func (m *Merged) RemoveXattr(n *Node, name string) error {
 	if p == "." {
 		return ErrNotSupported
 	}
-	if _, present := n.Xattrs()[name]; !present {
+	cur, err := m.NodeAt(p)
+	if err != nil {
+		return err
+	}
+	_, present := cur.Xattrs()[name]
+	cur.Close()
+	if !present {
 		return ErrNoAttr
 	}
 	_, made, err := m.ensureUpper(p, -1)
@@ -502,10 +525,12 @@ func (m *Merged) RemoveXattr(n *Node, name string) error {
 	}
 	removed, err := m.write.w.RemoveXattrRecord(p, name)
 	if err != nil {
+		m.syncTouchedOnErr(made, p, path.Dir(p))
 		return err
 	}
 	if !removed {
+		m.syncTouchedOnErr(made, p, path.Dir(p))
 		return ErrNoAttr
 	}
-	return m.finishOp(made, "", append(made, p)...)
+	return m.finishOp(made, "", append(made, p, path.Dir(p))...)
 }
