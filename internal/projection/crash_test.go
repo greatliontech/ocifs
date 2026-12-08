@@ -32,7 +32,11 @@ type crashGate struct {
 	count int
 }
 
-var errCrash = errors.New("crash")
+type crashError string
+
+func (e crashError) Error() string { return string(e) }
+
+const errCrash crashError = "crash"
 
 func (g *crashGate) hook(string) error {
 	g.count++

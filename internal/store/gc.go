@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -1096,6 +1097,9 @@ func forceRemoveTree(p string) error {
 		}
 		if d.IsDir() {
 			_ = os.Chmod(q, 0o700)
+		} else if runtime.GOOS == "windows" && d.Type().IsRegular() {
+			// On Windows, DeleteFileW refuses FILE_ATTRIBUTE_READONLY files.
+			_ = os.Chmod(q, 0o600)
 		}
 		return nil
 	})
@@ -1310,7 +1314,7 @@ func (s *Store) AutoCollect(ctx context.Context) {
 // sweep is deleting the digest (REQ-store-gc-safe): the caller
 // backs out to its acquisition and retries — presence re-verifies
 // and re-ingest happens under the lease.
-var ErrCondemned = errors.New("digest condemned by a live sweep; retry from acquisition")
+const ErrCondemned Error = "digest condemned by a live sweep; retry from acquisition"
 
 // dropDescriptors removes every digest in drop from oci/index.json in a single
 // pass, skipping the rewrite and fsync when none of the deleted OCI blobs were

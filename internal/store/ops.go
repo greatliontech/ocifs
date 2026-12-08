@@ -34,7 +34,7 @@ const (
 
 // ErrGone refuses a hold over an image a collection took before it:
 // the consumer re-acquires.
-var ErrGone = errors.New("the image is no longer the store's; re-acquire")
+const ErrGone Error = "the image is no longer the store's; re-acquire"
 
 // Hold takes a consumer's hold over an image (api.md REQ-api-hold):
 // an op of its own kind pinning the manifest, a collection root while
@@ -91,7 +91,7 @@ func encodeOpRecord(rec OpRecord) []byte {
 // version: handled as the absent-row case for the record's CONTENT
 // (pins and temps unreadable), while the row's liveness stays
 // judgeable through its claim lock (REQ-store-bookkeeping).
-var errForeignOpVersion = errors.New("foreign op record version")
+const errForeignOpVersion Error = "foreign op record version"
 
 // decodeOpRow is decodeMountRow's ops-row sibling: decode failure =
 // FOREIGN (present, lock-judgeable, unreadable), never error/absence.

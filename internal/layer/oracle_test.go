@@ -21,9 +21,12 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"syscall"
 	"testing"
+
+	"pgregory.net/rapid"
+
+	"github.com/greatliontech/ocifs/internal/scratchtest"
 )
 
 // contentFor reproduces the test convention that a digest is the
@@ -300,19 +303,10 @@ func compareOracle(t reporter, got, want map[string]oracleEntry) {
 	}
 }
 
-// scratchSeq numbers oracle trees within one test process so their
-// paths are deterministic: randomized temp paths (OS temp dir or
-// MkdirTemp suffixes) poison mutation-campaign observation sealing
-// as machine-local runtime inputs, while a stable module-relative
-// sequence observes identically on every run.
-var scratchSeq atomic.Uint64
-
-// scratchCase creates a per-case oracle tree under the repository
-// root's git-ignored scratch directory — outside the package
-// directory, whose listing is part of the mutation campaign's
-// built-in observation bracket and must not churn during a run.
-func scratchCase(t reporter) (string, func()) {
-	d := filepath.Join("..", "..", ".scratch", "layer", strconv.FormatUint(scratchSeq.Add(1), 10))
+// scratchCase creates a per-case oracle tree inside base (created via
+// scratchtest.Dir) and returns it along with a cleanup func.
+func scratchCase(t reporter, base string, id string) (string, func()) {
+	d := filepath.Join(base, id)
 	if err := os.RemoveAll(d); err != nil {
 		t.Fatalf("scratch reset: %v", err)
 	}
@@ -320,12 +314,6 @@ func scratchCase(t reporter) (string, func()) {
 		t.Fatalf("scratch case: %v", err)
 	}
 	return d, func() { os.RemoveAll(d) }
-}
-
-// registerContent stores content bytes under their digest so both
-// the oracle and comparisons can materialize them.
-func registerContent(contents map[string]string, content string) {
-	contents[digestOf(content).Hex] = content
 }
 
 // runOracleCase unifies and extracts the same stack and compares.
@@ -339,46 +327,88 @@ func runOracleCase(t reporter, root string, layers []Layer, contents map[string]
 	compareOracle(t, presentView(v, contents), collectOracle(t, root))
 }
 
+// TestPropertyOracle: Unify's presentation equals independent
+// filesystem extraction for every generated stack (and the view
+// invariants hold).
+func TestPropertyOracle(t *testing.T) {
+	scratch := scratchtest.Dir(t, "layer-oracle-prop")
+	var iter int
+	rapid.Check(t, func(rt *rapid.T) {
+		iter++
+		contents := map[string]string{}
+		stack := genLayerStack(rt, contents)
+		root, cleanup := scratchCase(rt, scratch, strconv.Itoa(iter))
+		defer cleanup()
+		runOracleCase(rt, root, stack, contents)
+	})
+}
+
 func TestOracleHandPicked(t *testing.T) {
+	scratch := scratchtest.Dir(t, "layer-oracle-hand")
 	contents := map[string]string{}
 	mk := func(name, c string) Entry {
 		registerContent(contents, c)
 		return file(name, c)
 	}
-	cases := map[string][]Layer{
-		"whiteout orders": {
-			{dir("app"), mk("app/secret", "s")},
-			{wh("app"), dir("app"), mk("app/new", "n")},
+	cases := []struct {
+		name   string
+		layers []Layer
+	}{
+		{
+			name: "whiteout orders",
+			layers: []Layer{
+				{dir("app"), mk("app/secret", "s")},
+				{wh("app"), dir("app"), mk("app/new", "n")},
+			},
 		},
-		"marker after content": {
-			{dir("app"), mk("app/secret", "s")},
-			{dir("app"), mk("app/new", "n"), wh("app")},
+		{
+			name: "marker after content",
+			layers: []Layer{
+				{dir("app"), mk("app/secret", "s")},
+				{dir("app"), mk("app/new", "n"), wh("app")},
+			},
 		},
-		"hardlink then replace": {
-			{mk("bin/busybox", "v1"), hardlink("bin/sh", "bin/busybox")},
-			{mk("bin/busybox", "v2")},
+		{
+			name: "hardlink then replace",
+			layers: []Layer{
+				{mk("bin/busybox", "v1"), hardlink("bin/sh", "bin/busybox")},
+				{mk("bin/busybox", "v2")},
+			},
 		},
-		"file over dir": {
-			{dir("a"), mk("a/f", "x")},
-			{mk("a", "flat")},
+		{
+			name: "file over dir",
+			layers: []Layer{
+				{dir("a"), mk("a/f", "x")},
+				{mk("a", "flat")},
+			},
 		},
-		"dir over file": {
-			{mk("a", "flat")},
-			{dir("a"), mk("a/f", "x")},
+		{
+			name: "dir over file",
+			layers: []Layer{
+				{mk("a", "flat")},
+				{dir("a"), mk("a/f", "x")},
+			},
 		},
-		"opaque": {
-			{dir("d"), mk("d/old", "1"), dir("d/sub"), mk("d/sub/x", "2")},
-			{opq("d"), mk("d/new", "3")},
+		{
+			name: "opaque",
+			layers: []Layer{
+				{dir("d"), mk("d/old", "1"), dir("d/sub"), mk("d/sub/x", "2")},
+				{opq("d"), mk("d/new", "3")},
+			},
 		},
-		"same layer shadow": {
-			{mk("a", "v1"), mk("a", "v2"), symlink("s", "a"), mk("s/under", "gone")},
+		{
+			name: "same layer shadow",
+			layers: []Layer{
+				{mk("a", "v1"), mk("a", "v2"), symlink("s", "a"), mk("s/under", "gone")},
+			},
 		},
 	}
-	for name, layers := range cases {
-		t.Run(name, func(t *testing.T) {
-			root, cleanup := scratchCase(t)
+	for i, tc := range cases {
+		id := strconv.Itoa(i + 1)
+		t.Run(tc.name, func(t *testing.T) {
+			root, cleanup := scratchCase(t, scratch, id)
 			defer cleanup()
-			runOracleCase(t, root, layers, contents)
+			runOracleCase(t, root, tc.layers, contents)
 		})
 	}
 }

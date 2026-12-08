@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -75,23 +76,30 @@ var gcCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		for _, h := range res.CollectedBlobs {
-			cmd.Printf("collected blob %s\n", h)
-		}
-		for _, p := range res.CollectedPaths {
-			cmd.Printf("collected path %s\n", p)
-		}
-		for _, id := range res.ReclaimedMounts {
-			cmd.Printf("reclaimed dead mount %s\n", id)
-		}
-		for _, id := range res.ForeignVersionRows {
-			cmd.Printf("live foreign-version row %s halted image-tier collection (a matching ocifs version's sweep resolves it)\n", id)
-		}
-		for _, item := range res.Deferred {
-			cmd.Printf("deferred %s\n", strings.ReplaceAll(item, "\x00", ":"))
-		}
+		writeGCResult(cmd.OutOrStdout(), res)
 		return nil
 	},
+}
+
+func writeGCResult(w io.Writer, res *ocifs.GCResult) {
+	if res == nil {
+		return
+	}
+	for _, h := range res.CollectedBlobs {
+		fmt.Fprintf(w, "collected blob %s\n", h)
+	}
+	for _, p := range res.CollectedPaths {
+		fmt.Fprintf(w, "collected path %s\n", p)
+	}
+	for _, id := range res.ReclaimedMounts {
+		fmt.Fprintf(w, "reclaimed dead mount %s\n", id)
+	}
+	for _, id := range res.ForeignVersionRows {
+		fmt.Fprintf(w, "live foreign-version row %s halted image-tier collection (a matching ocifs version's sweep resolves it)\n", id)
+	}
+	for _, item := range res.Deferred {
+		fmt.Fprintf(w, "deferred %s\n", strings.ReplaceAll(item, "\x00", ":"))
+	}
 }
 
 func rootCmdRunE(cmd *cobra.Command, args []string) error {

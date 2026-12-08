@@ -14,7 +14,7 @@ import (
 	"pgregory.net/rapid"
 )
 
-var errRejected = errors.New("policy says no")
+const errRejected Error = "policy says no"
 
 func rejectAll(ctx context.Context, id ResolvedIdentity) error { return errRejected }
 

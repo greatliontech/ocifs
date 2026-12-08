@@ -1,3 +1,5 @@
 .scratch/
+.gomutant/
+benchmarks/
 projection-report.json
 *.campaign

@@ -13,19 +13,21 @@
   ContentID digest is pinned by review alone, ProjFS exposing no
   read-back. Lands: when a read-back of a placeholder's ContentID
   exists (projfs-go or the platform) and the windows row compares it.
-- `docs/issues/layer-suite-linux-gated.md` — the layer suite's
-  extraction oracle needs mkfifo and the property tests share its
-  linux-gated file, so three oracle-free property tests and the
-  oracle run on linux alone. Lands: when the three run on every row
-  and the oracle builds its FIFO cases without mkfifo or states the
-  cap.
+- `docs/issues/layer-suite-linux-gated.md` — the three oracle-free
+  property tests now run on every platform, while the extraction oracle
+  (`oracle_test.go`) remains linux-gated for `mkfifo` and symlink mode
+  semantics. Lands: when the oracle builds its FIFO cases without
+  `mkfifo` or its linux-only platform cap is explicitly accepted.
 - `docs/issues/projfs-foreign-held-placeholder.md` — a placeholder a
   foreign process holds open at unmount survives the residue sweep
   unreported. Lands: when the windows row probes it and the sweep's
   answer is dispositioned.
-- `docs/issues/store-tests-linux-gated.md` — the store's collection,
-  lock-retirement-under-collection and export tests are linux-gated.
-  Lands: when the three files run on the windows and darwin rows.
+- `docs/issues/store-tests-linux-gated.md` — `gc_test.go`,
+  `gc_transition_test.go`, and portable `export_test.go` are ungated
+  using `requireRetired` (with Unix-only export tests in
+  `export_unix_test.go`) and cross-compile for darwin and windows.
+  Lands: when they execute green on the windows and darwin CI rows after
+  `docs/issues/public-pando-oslock-release.md`.
 - `docs/issues/projfs-fskit-write-arms.md` — writable mounts are
   FUSE-only; the ProjFS/FSKit backends need write-engine glue plus
   platform fidelity mechanics. Lands: per backend, when its platform
@@ -49,3 +51,8 @@
   against a daemon using the containerd image store loads an
   `OCILayout` archive and its reported ID is compared with the
   manifest digest returned, the log banked beside the issue.
+- `docs/issues/public-pando-oslock-release.md` — local `main` depends on
+  sibling checkouts of unpublished `oslock` and private `pando` (`xaes`)
+  via local `replace` directives, so `ocifs` commits stay local until
+  those modules are published on GitHub. Lands: user trigger when
+  `oslock`, `xaes`, and `pando` are ready to be published.

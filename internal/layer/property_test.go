@@ -1,5 +1,3 @@
-//go:build linux
-
 package layer
 
 import (
@@ -126,17 +124,10 @@ func genLayerStack(t *rapid.T, contents map[string]string) []Layer {
 	return stack
 }
 
-// TestPropertyOracle: Unify's presentation equals independent
-// filesystem extraction for every generated stack (and the view
-// invariants hold).
-func TestPropertyOracle(t *testing.T) {
-	rapid.Check(t, func(rt *rapid.T) {
-		contents := map[string]string{}
-		stack := genLayerStack(rt, contents)
-		root, cleanup := scratchCase(rt)
-		defer cleanup()
-		runOracleCase(rt, root, stack, contents)
-	})
+// registerContent stores content bytes under their digest so both
+// property tests and the extraction oracle can materialize them.
+func registerContent(contents map[string]string, content string) {
+	contents[digestOf(content).Hex] = content
 }
 
 // TestPropertyMarkerOrderIndependence: moving every marker to the

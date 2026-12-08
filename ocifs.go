@@ -482,12 +482,15 @@ type Hold struct {
 	claim *store.OpClaim
 }
 
+// Error is an immutable sentinel error returned by package ocifs.
+type Error = store.Error
+
 // ErrGone refuses a hold over an image a collection took before it,
 // and ErrCondemned one over an image a live sweep has condemned: the
 // consumer re-acquires and holds again (api.md REQ-api-hold).
-var (
-	ErrGone      = store.ErrGone
-	ErrCondemned = store.ErrCondemned
+const (
+	ErrGone      Error = store.ErrGone
+	ErrCondemned Error = store.ErrCondemned
 )
 
 // Hold takes a hold over the image (api.md REQ-api-hold): an

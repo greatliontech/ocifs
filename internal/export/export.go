@@ -27,9 +27,15 @@ import (
 	"github.com/greatliontech/ocifs/internal/layer"
 )
 
+// Error is an immutable sentinel error returned by package export.
+type Error string
+
+// Error implements error.
+func (e Error) Error() string { return string(e) }
+
 // ErrIntegrity reports unrecoverable corruption in content-addressed
 // store blobs detected during verified export.
-var ErrIntegrity = errors.New("ocifs: store content integrity failure")
+const ErrIntegrity Error = "ocifs: store content integrity failure"
 
 // IntegrityError identifies the corrupted content digest and on-disk
 // path when a content-CAS blob fails SHA-256 verification.

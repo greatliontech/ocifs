@@ -2,12 +2,17 @@ package layer
 
 import (
 	"archive/tar"
-	"errors"
 	"fmt"
 	"path"
 	"sort"
 	"strings"
 )
+
+// Error is an immutable sentinel error returned by package layer.
+type Error string
+
+// Error implements error.
+func (e Error) Error() string { return string(e) }
 
 const (
 	whiteoutPrefix = ".wh."
@@ -18,7 +23,7 @@ const (
 // exist in a real root filesystem — it escapes the image root, or
 // exceeds the length bound below; unification fails on it
 // (REQ-unify-contained).
-var ErrPathEscape = errors.New("layer entry escapes the image root")
+const ErrPathEscape Error = "layer entry escapes the image root"
 
 // maxNameLen bounds a cleaned entry name (REQ-unify-contained): no
 // materializable root filesystem holds longer paths, and unbounded

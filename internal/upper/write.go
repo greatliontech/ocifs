@@ -439,11 +439,17 @@ func (w *Writer) Opaque(rel string) error {
 	return f.Close()
 }
 
+// Error is an immutable sentinel error returned by package upper.
+type Error string
+
+// Error implements error.
+func (e Error) Error() string { return string(e) }
+
 // ErrNeedsStandIn reports an override the node kind cannot carry
 // natively (the kernel refuses user xattrs on symlinks, FIFOs, and
 // sockets); the caller converts the node first (ConvertToStandIn)
 // and retries.
-var ErrNeedsStandIn = errors.New("upper: node kind cannot carry overrides; convert to a stand-in")
+const ErrNeedsStandIn Error = "upper: node kind cannot carry overrides; convert to a stand-in"
 
 // SetOwner applies ownership: natively when the host permits,
 // otherwise as override xattrs on the caller-owned node — clearing

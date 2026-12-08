@@ -351,7 +351,7 @@ func TestPropertyWriterWalkRoundTrip(t *testing.T) {
 	})
 }
 
-var errCrash = errors.New("injected crash")
+const errCrash Error = "injected crash"
 
 // TestPropertyCrashPrefixIsValidDialect pins REQ-writable-crash at
 // the primitive seam: aborting any mutation at any of its real

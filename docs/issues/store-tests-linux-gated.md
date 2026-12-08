@@ -1,12 +1,12 @@
-# The store's collection and export tests run on linux alone
+# Store GC and export tests await first windows and darwin CI pass
 
-`internal/store/gc_test.go`, `export_test.go` and
-`gc_transition_test.go` carry `//go:build linux`, so the garbage
-collection, the lock tier's retirement under collection (eight
-assertions of a lock file's absence) and the export are exercised
-on no other row; what the windows row witnesses of the store is the
-rest of its suite. The files name no linux-only symbol on a reading;
-the gate predates the rows.
+`internal/store/gc_test.go`, `gc_transition_test.go`, and the portable
+tests in `export_test.go` have been ungated (Unix-only stat/uid/chmod
+export tests now live in `export_unix_test.go` under `//go:build unix`)
+and all retired lock-file assertions in `gc_test.go` now go through
+`requireRetired`. Cross-compilation passes for linux, darwin, freebsd,
+and windows, while live execution on the macOS and Windows CI rows
+awaits publication of `pando` and `oslock`.
 
-Lands: when the three files run on the windows and darwin rows, their
-lock-file assertions reading retirement as `requireRetired` does.
+Lands: when the ungated store GC and export tests execute green on the
+windows and darwin CI rows after `docs/issues/public-pando-oslock-release.md`.

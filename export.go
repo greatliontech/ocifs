@@ -8,11 +8,14 @@ import (
 	"github.com/greatliontech/ocifs/internal/store"
 )
 
-// IntegrityError and ErrIntegrity classify unrecoverable content-CAS
-// corruption detected during verified export (export.md REQ-export-verify).
+// IntegrityError classifies unrecoverable content-CAS corruption detected
+// during verified export (export.md REQ-export-verify).
 type IntegrityError = store.IntegrityError
 
-var ErrIntegrity = store.ErrIntegrity
+// ErrIntegrity is the sentinel matched by IntegrityError via errors.Is
+// when verified export detects content-CAS corruption (export.md
+// REQ-export-verify).
+const ErrIntegrity Error = store.ErrIntegrity
 
 type ExportOption func(*exportReq)
 

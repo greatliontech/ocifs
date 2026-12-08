@@ -32,7 +32,7 @@ import (
 // that grants two holders would let a sweeper judge every live
 // claim dead (REQ-store-adopt) — the store refuses rather than
 // destroys.
-var ErrLockingUnsound = errors.New("store filesystem's advisory locking is unsound: a second try-lock on a held lock did not conflict; use a filesystem with working advisory locks")
+const ErrLockingUnsound Error = "store filesystem's advisory locking is unsound: a second try-lock on a held lock did not conflict; use a filesystem with working advisory locks"
 
 // locksDirOf is the tier's one name site.
 func locksDirOf(path string) string { return filepath.Join(path, "locks") }

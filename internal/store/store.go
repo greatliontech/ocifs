@@ -54,32 +54,37 @@ import (
 
 	"github.com/greatliontech/ocifs/internal/atomicfile"
 	"github.com/greatliontech/ocifs/internal/cas"
+	"github.com/greatliontech/ocifs/internal/export"
 	"github.com/greatliontech/ocifs/internal/layer"
 )
+
+// Error is an immutable sentinel error returned by package store.
+// It aliases export.Error so store and export sentinels share one type.
+type Error = export.Error
 
 // ErrPreLayoutStore reports a work directory written by an ocifs
 // version predating the tiered store layout; its blobs/ tier mixed
 // layer indexes into the content keyspace, so it cannot be adopted.
 // The store is a cache: delete the directory (safe with no live
 // mounts) and re-pull.
-var ErrPreLayoutStore = errors.New("work directory holds a pre-layout ocifs store; delete it and re-pull")
+const ErrPreLayoutStore Error = "work directory holds a pre-layout ocifs store; delete it and re-pull"
 
 // ErrPreDatabaseStore reports a work directory written by an ocifs
 // version whose bookkeeping lived in file tiers (refs/, layers/)
 // rather than the bookkeeping database (REQ-store-adopt refuses,
 // never migrates: every record in those tiers is regenerable).
-var ErrPreDatabaseStore = errors.New("work directory holds a pre-database ocifs store; delete it and re-pull")
+const ErrPreDatabaseStore Error = "work directory holds a pre-database ocifs store; delete it and re-pull"
 
 // ErrPrePandoStore reports a work directory whose bookkeeping/ tier
 // holds a pre-pando database (REQ-store-adopt refuses without
 // modifying or deleting unrecognized state: delete the directory when
 // no mounts are live and re-pull).
-var ErrPrePandoStore = errors.New("work directory holds a pre-pando bookkeeping database; delete it and re-pull")
+const ErrPrePandoStore Error = "work directory holds a pre-pando bookkeeping database; delete it and re-pull"
 
 // errIncomplete classifies the read-only assembly pass finding local
 // state missing or unreadable; the caller retries with a mutating
 // pass that may fetch and unpack. Never returned by a mutating pass.
-var errIncomplete = errors.New("store state incomplete")
+const errIncomplete Error = "store state incomplete"
 
 type Store struct {
 	path            string

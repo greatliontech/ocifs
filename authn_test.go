@@ -631,3 +631,27 @@ func TestNewKeychainAndWithGetenvIsolation(t *testing.T) {
 		t.Fatalf("empty PATH helper err = %v, want exec.ErrNotFound", err)
 	}
 }
+
+func TestMatchHelpersAndAuthsDeterministicWithEmptyRawKey(t *testing.T) {
+	helpers := map[string]string{
+		"":  "empty-helper",
+		" ": "space-helper",
+	}
+	auths := map[string]dockerAuthEntry{
+		"":  {Username: "empty-user"},
+		" ": {Username: "space-user"},
+	}
+	for range 64 {
+		h, key := matchCredHelper(helpers, "")
+		if h != "empty-helper" || key != "" {
+			t.Fatalf("matchCredHelper = (%q, %q), want (%q, %q)", h, key, "empty-helper", "")
+		}
+		ac, err := matchFileAuth(auths, "")
+		if err != nil {
+			t.Fatalf("matchFileAuth: %v", err)
+		}
+		if ac.Username != "empty-user" {
+			t.Fatalf("matchFileAuth username = %q, want %q", ac.Username, "empty-user")
+		}
+	}
+}

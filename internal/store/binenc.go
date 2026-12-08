@@ -2,7 +2,6 @@ package store
 
 import (
 	"encoding/binary"
-	"errors"
 	"fmt"
 )
 
@@ -24,9 +23,9 @@ func (w *binWriter) str(s string) {
 	w.buf = append(w.buf, s...)
 }
 
-var (
-	errBinTruncated = errors.New("truncated bookkeeping record")
-	errBinTrailing  = errors.New("trailing bytes in bookkeeping record")
+const (
+	errBinTruncated Error = "truncated bookkeeping record"
+	errBinTrailing  Error = "trailing bytes in bookkeeping record"
 )
 
 type binReader struct{ buf []byte }

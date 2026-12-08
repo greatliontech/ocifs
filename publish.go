@@ -31,7 +31,7 @@ import (
 
 // ErrTagTaken refuses publishing to a tag that already names a
 // different artifact unless PublishRequest.Force is true.
-var ErrTagTaken = errors.New("ocifs: tag already names another artifact")
+const ErrTagTaken Error = "ocifs: tag already names another artifact"
 
 // PlatformTree specifies one platform's root filesystem directory and
 // an optional digest-pinned base image or index reference

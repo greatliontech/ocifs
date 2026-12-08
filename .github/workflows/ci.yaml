@@ -1,4 +1,4 @@
-# The suite on every operating system pb builds for: the store and
+# The suite on every operating system ocifs builds for: the store and
 # the export are witnessed where they run, what a platform cannot
 # mount skipping as the suite says, and the records tier checks the
 # stipulator corpus and bindings across both modules.
@@ -39,8 +39,12 @@ jobs:
             echo "root ocifs module must not depend on mount or CLI libraries" >&2
             exit 1
           fi
-          if grep -E '^[[:space:]]*replace([[:space:]]|\()' go.mod mount/go.mod; then
-            echo "published go.mod files must not contain replace directives" >&2
+          replace_targets=(go.mod mount/go.mod)
+          if [ -f go.work ]; then
+            replace_targets+=(go.work)
+          fi
+          if grep -E '^[[:space:]]*replace([[:space:]]|\()' "${replace_targets[@]}"; then
+            echo "published go.mod and go.work files must not contain replace directives" >&2
             exit 1
           fi
           root_go="$(awk '/^go / {print $2}' go.mod)"

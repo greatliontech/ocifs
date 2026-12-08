@@ -42,7 +42,7 @@ const MaxCarrierBytes = 4 << 20
 // referrer with other than one layer, or a carrier exceeding
 // MaxCarrierBytes), distinguishing malformed carrier evidence from
 // registry transport failures.
-var ErrRejectedCarrier = errors.New("ocifs: malformed or oversized signature carrier")
+const ErrRejectedCarrier Error = "ocifs: malformed or oversized signature carrier"
 
 // CarrierKind identifies the wire format of a discovered OCI signature
 // carrier.

@@ -19,7 +19,7 @@ import (
 
 // ErrIntegrity reports unrecoverable corruption in content-addressed
 // store blobs detected during verified export.
-var ErrIntegrity = export.ErrIntegrity
+const ErrIntegrity = export.ErrIntegrity
 
 // IntegrityError identifies the corrupted content digest and on-disk
 // path when a content-CAS blob fails SHA-256 verification.
@@ -149,14 +149,19 @@ func (s *Store) ExportVerified(ctx context.Context, img *Image) (string, error) 
 	h := img.Hash()
 	final := filepath.Join(s.path, "exports", h.Algorithm, h.Hex)
 
-	// Unlocked fast path stays strictly read-only so concurrent verifiers
-	// never observe temporary mode lifts on 0000/0111 entries.
-	presentInitial, cleanInitial, err := verifyExistingExport(ctx, final, view, false)
-	if err != nil {
-		return "", err
-	}
-	if presentInitial && cleanInitial {
-		return final, nil
+	// On Unix, the unlocked fast path stays strictly read-only so concurrent
+	// verifiers never observe temporary mode lifts on 0000/0111 entries while
+	// POSIX rename(2) still moves a dirty directory atomically. On Windows,
+	// MoveFileExW rejects renaming a directory while any handle inside it is
+	// open, so ExportVerified serializes verification under exportLock.
+	if runtime.GOOS != "windows" {
+		presentInitial, cleanInitial, err := verifyExistingExport(ctx, final, view, false)
+		if err != nil {
+			return "", err
+		}
+		if presentInitial && cleanInitial {
+			return final, nil
+		}
 	}
 
 	// Serialize verify+condemn+swap per manifest digest so two concurrent
@@ -172,7 +177,7 @@ func (s *Store) ExportVerified(ctx context.Context, img *Image) (string, error) 
 	// restrictive 0000/0111 entries): a peer that held exportLock ahead of us
 	// may have already published a pristine tree, or the unlocked check may
 	// have hit EACCES on a pristine 0000 entry.
-	presentInitial, cleanInitial, err = verifyExistingExport(ctx, final, view, true)
+	presentInitial, cleanInitial, err := verifyExistingExport(ctx, final, view, true)
 	if err != nil {
 		return "", err
 	}

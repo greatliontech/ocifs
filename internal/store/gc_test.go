@@ -1,5 +1,3 @@
-//go:build linux
-
 package store
 
 import (
@@ -227,12 +225,8 @@ func TestRemovalRefusedWhileServed(t *testing.T) {
 	}
 	// Deregistration retired both claim files (row removed, unlink
 	// while held, then released — REQ-store-mount-registry).
-	if _, err := os.Stat(s.mountLockPath("served")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("mount claim file survived deregistration: %v", err)
-	}
-	if _, err := os.Stat(s.upperLockPath("up1")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("upper claim file survived deregistration: %v", err)
-	}
+	requireRetired(t, s.mountLockPath("served"))
+	requireRetired(t, s.upperLockPath("up1"))
 	if err := s.RemoveImage(context.Background(), h); err != nil {
 		t.Fatalf("unserved image removal: %v", err)
 	}
@@ -316,9 +310,7 @@ func TestDebrisSweepAtInit(t *testing.T) {
 	if n := len(opsRows(t, dir)); n != 0 {
 		t.Fatalf("%d dead ops rows survived init", n)
 	}
-	if _, err := os.Stat(s2.mountLockPath("init-stranded")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("stranded lock file survived the init sweep: %v", err)
-	}
+	requireRetired(t, s2.mountLockPath("init-stranded"))
 }
 
 // TestOwnedTempExemptFromCollection pins ops-row temp ownership:
@@ -396,9 +388,11 @@ func TestRootArms(t *testing.T) {
 					t.Fatal(err)
 				}
 			case "oppin":
-				if _, err := s.BeginOp(context.Background(), opKindExport, []v1.Hash{top}, nil); err != nil {
+				claim, err := s.BeginOp(context.Background(), opKindExport, []v1.Hash{top}, nil)
+				if err != nil {
 					t.Fatal(err)
 				}
+				t.Cleanup(func() { _ = s.EndOp(context.Background(), claim) })
 			case "localimage":
 				if err := s.bk.LocalImagePut(context.Background(), top, time.Now().Unix()); err != nil {
 					t.Fatal(err)
@@ -661,9 +655,7 @@ func TestReclaimDeferralKeepsRowAndFile(t *testing.T) {
 	if _, err := s.MountRecord(context.Background(), "deferred"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("retry left the row: %v", err)
 	}
-	if _, err := os.Stat(s.mountLockPath("deferred")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("retry left the lock file: %v", err)
-	}
+	requireRetired(t, s.mountLockPath("deferred"))
 }
 
 // TestReclaimDeadOpDeferral pins the op reclamation deferral
@@ -706,9 +698,7 @@ func TestReclaimDeadOpDeferral(t *testing.T) {
 	if _, ok := opsRows(t, dir)["export-deferred"]; ok {
 		t.Fatal("retry left the op row")
 	}
-	if _, err := os.Stat(s.opLockPath("export-deferred")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("retry left the lock file: %v", err)
-	}
+	requireRetired(t, s.opLockPath("export-deferred"))
 	if _, err := os.Stat(tmp); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("retry left the temporary: %v", err)
 	}
@@ -894,9 +884,7 @@ func TestMidRegistrationStateSurvivesSweep(t *testing.T) {
 	if _, err := os.Stat(stateDir); err != nil {
 		t.Fatalf("claimed mid-registration state collected: %v", err)
 	}
-	if _, err := os.Stat(s.mountLockPath("stranded")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("stranded lock file survived Collect: %v", err)
-	}
+	requireRetired(t, s.mountLockPath("stranded"))
 }
 
 // TestMountIDRejectsControlBytes pins the id hygiene rule: API ids
@@ -959,9 +947,7 @@ func TestDeadSweeperCondemnedRowBindsNobody(t *testing.T) {
 	if _, ok := opsRows(t, dir)["sweep-corpse"]; ok {
 		t.Fatal("dead sweeper's row survived reclamation")
 	}
-	if _, err := os.Stat(s.opLockPath("sweep-corpse")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("dead sweeper's lock file survived reclamation: %v", err)
-	}
+	requireRetired(t, s.opLockPath("sweep-corpse"))
 
 	// A FINISHED sweeper — condemned rows outliving a deleted op
 	// row (a cancelled ctx failing the row clears while the
@@ -1391,6 +1377,7 @@ func TestCondemnedExportNeverHalfServed(t *testing.T) {
 	}
 	// The sweeper dies after removing one file of the renamed tree.
 	orig := removeTree
+	defer func() { removeTree = orig }()
 	removeTree = func(p string) error {
 		if err := os.Remove(filepath.Join(p, "a")); err != nil {
 			return err
@@ -1836,6 +1823,7 @@ func TestCollectCondemnForeignRowAndExportGCTempOwnership(t *testing.T) {
 	}
 	defer foreignLock.Retire()
 
+	defer func() { condemnHook = nil }()
 	condemnHook = func() {
 		foreignVal := append([]byte{mountRecVersion + 1}, encodeMountRecord(MountRecord{})[1:]...)
 		if err := s.bk.db.Update(context.Background(), func(tx *pando.Tx) error {
@@ -1892,7 +1880,5 @@ func TestCollectCondemnForeignRowAndExportGCTempOwnership(t *testing.T) {
 		t.Fatalf("DebrisSweep left crashed sweeper temp %s behind: %v", liveTemp, err)
 	}
 	// Probing the retired sweep op must not recreate locks/op-<liveSweep.ID>.
-	if _, err := os.Lstat(s.opLockPath(liveSweep.ID)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("DebrisSweep recreated retired sweep lock file %s: %v", s.opLockPath(liveSweep.ID), err)
-	}
+	requireRetired(t, s.opLockPath(liveSweep.ID))
 }

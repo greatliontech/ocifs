@@ -340,15 +340,17 @@ func matchCredHelper(helpers map[string]string, normTarget string) (helper, serv
 		return "", ""
 	}
 	bestRaw := ""
+	found := false
 	for rawK, h := range helpers {
 		if h == "" {
 			continue
 		}
-		if normalizeAuthKey(rawK) == normTarget && (bestRaw == "" || rawK < bestRaw) {
+		if normalizeAuthKey(rawK) == normTarget && (!found || rawK < bestRaw) {
 			bestRaw = rawK
+			found = true
 		}
 	}
-	if bestRaw == "" {
+	if !found {
 		return "", ""
 	}
 	return helpers[bestRaw], bestRaw
@@ -359,15 +361,17 @@ func matchFileAuth(auths map[string]dockerAuthEntry, normTarget string) (authn.A
 		return authn.AuthConfig{}, nil
 	}
 	bestRaw := ""
+	found := false
 	for rawK, entry := range auths {
 		if entry == (dockerAuthEntry{}) {
 			continue
 		}
-		if normalizeAuthKey(rawK) == normTarget && (bestRaw == "" || rawK < bestRaw) {
+		if normalizeAuthKey(rawK) == normTarget && (!found || rawK < bestRaw) {
 			bestRaw = rawK
+			found = true
 		}
 	}
-	if bestRaw == "" {
+	if !found {
 		return authn.AuthConfig{}, nil
 	}
 	return decodeAuthEntry(auths[bestRaw])

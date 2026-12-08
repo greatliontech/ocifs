@@ -21,7 +21,7 @@ import (
 // tree and its unified view (missing or extra entries, altered node
 // types, symlink targets, permissions, sizes, or regular-file SHA-256
 // content digests).
-var ErrDirtyExport = errors.New("cached export does not match unified view")
+const ErrDirtyExport Error = "cached export does not match unified view"
 
 // Verify checks that root holds an exact materialization of view:
 // every materializable entry in view exists at its path with matching
