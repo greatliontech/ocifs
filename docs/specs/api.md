@@ -295,7 +295,11 @@ refusing symlinks, special files, and case-colliding paths inside
 platform trees. Each platform image builds either from scratch
 (`65534:65534`, working directory `/`) or over an explicit
 digest-pinned base image or index matching `<os>/<arch>` (propagating
-`OSVersion` and `Variant`), assembled in sorted `<os>/<arch>` order. Publishing to an explicit tag reference returns
+`OSVersion` and `Variant` while stripping inherited base manifest
+annotations, subject, artifact type, and config-descriptor extras as
+well as config labels, author, and legacy build-origin fields so base
+identity metadata never leaks onto derived artifacts), assembled in
+sorted `<os>/<arch>` order. Publishing to an explicit tag reference returns
 `Unchanged` without re-uploading when the tag already holds the built
 digest, and refuses with a distinguishable tag-taken error when the
 tag holds another digest unless `Force` is explicitly requested.

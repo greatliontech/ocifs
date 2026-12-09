@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -392,13 +393,71 @@ func assemblePlatformImage(layer v1.Layer, base string, pl *v1.Platform, entrypo
 	}
 	cfg.Config.Entrypoint = slices.Clone(entrypoint)
 	cfg.Config.Cmd = nil
+	cfg.Config.Labels = nil
+	cfg.Config.Hostname = ""
+	cfg.Config.Domainname = ""
+	cfg.Config.Image = ""
+	cfg.Author = ""
+	cfg.Container = ""
+	cfg.DockerVersion = ""
 	cfg.Created = v1.Time{}
 	cfg.History = nil
 	img, err = mutate.ConfigFile(img, cfg)
 	if err != nil {
 		return nil, err
 	}
-	return mutate.MediaType(mutate.ConfigMediaType(img, types.OCIConfigJSON), types.OCIManifestSchema1), nil
+	img = mutate.MediaType(mutate.ConfigMediaType(img, types.OCIConfigJSON), types.OCIManifestSchema1)
+	return cleanManifestImage{img}, nil
+}
+
+// cleanManifestImage strips inherited base manifest metadata (annotations,
+// subject, artifactType, and non-identity config descriptor fields) from a
+// derived platform image so upstream base metadata never leaks onto the
+// published artifact.
+type cleanManifestImage struct {
+	v1.Image
+}
+
+func (c cleanManifestImage) Manifest() (*v1.Manifest, error) {
+	m, err := c.Image.Manifest()
+	if err != nil {
+		return nil, err
+	}
+	cp := m.DeepCopy()
+	cp.Config = v1.Descriptor{
+		MediaType: cp.Config.MediaType,
+		Size:      cp.Config.Size,
+		Digest:    cp.Config.Digest,
+	}
+	cp.Annotations = nil
+	cp.Subject = nil
+	cp.ArtifactType = ""
+	return cp, nil
+}
+
+func (c cleanManifestImage) RawManifest() ([]byte, error) {
+	m, err := c.Manifest()
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(m)
+}
+
+func (c cleanManifestImage) Digest() (v1.Hash, error) {
+	raw, err := c.RawManifest()
+	if err != nil {
+		return v1.Hash{}, err
+	}
+	h, _, err := v1.SHA256(bytes.NewReader(raw))
+	return h, err
+}
+
+func (c cleanManifestImage) Size() (int64, error) {
+	raw, err := c.RawManifest()
+	if err != nil {
+		return 0, err
+	}
+	return int64(len(raw)), nil
 }
 
 func fetchBaseImage(ref name.Digest, pl *v1.Platform, opts []remote.Option) (v1.Image, *v1.Platform, error) {

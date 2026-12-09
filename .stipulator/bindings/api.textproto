@@ -843,8 +843,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-api-publish"
-  content_hash: "54197dc7a09678dbb80b907a4ce2fa8c0c08710030407bb5a6897dca2a679768"
-  source_hash: "5297463add70cd04dd5c5412f7ef9c63c1b0db3026d89abff7ecd221776ecc3b"
+  content_hash: "59b979522593040c283d3116baaa8c02eaac946e16adb321420db94f4ab9d8da"
+  source_hash: "ead0f2e2cb914318009e938d8eb866defb6bfe4c603d2aefa7a0509c8ea16b00"
   backend: "go"
   symbol: "github.com/greatliontech/ocifs.BuildIndex"
   role: BINDING_ROLE_IMPLEMENTS
@@ -853,8 +853,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-api-publish"
-  content_hash: "54197dc7a09678dbb80b907a4ce2fa8c0c08710030407bb5a6897dca2a679768"
-  source_hash: "5297463add70cd04dd5c5412f7ef9c63c1b0db3026d89abff7ecd221776ecc3b"
+  content_hash: "59b979522593040c283d3116baaa8c02eaac946e16adb321420db94f4ab9d8da"
+  source_hash: "ead0f2e2cb914318009e938d8eb866defb6bfe4c603d2aefa7a0509c8ea16b00"
   backend: "go"
   symbol: "github.com/greatliontech/ocifs.Publish"
   role: BINDING_ROLE_IMPLEMENTS
@@ -863,8 +863,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-api-publish"
-  content_hash: "54197dc7a09678dbb80b907a4ce2fa8c0c08710030407bb5a6897dca2a679768"
-  source_hash: "5297463add70cd04dd5c5412f7ef9c63c1b0db3026d89abff7ecd221776ecc3b"
+  content_hash: "59b979522593040c283d3116baaa8c02eaac946e16adb321420db94f4ab9d8da"
+  source_hash: "ead0f2e2cb914318009e938d8eb866defb6bfe4c603d2aefa7a0509c8ea16b00"
   backend: "go"
   symbol: "github.com/greatliontech/ocifs.OCIFS.BuildIndex"
   role: BINDING_ROLE_IMPLEMENTS
@@ -873,8 +873,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-api-publish"
-  content_hash: "54197dc7a09678dbb80b907a4ce2fa8c0c08710030407bb5a6897dca2a679768"
-  source_hash: "5297463add70cd04dd5c5412f7ef9c63c1b0db3026d89abff7ecd221776ecc3b"
+  content_hash: "59b979522593040c283d3116baaa8c02eaac946e16adb321420db94f4ab9d8da"
+  source_hash: "ead0f2e2cb914318009e938d8eb866defb6bfe4c603d2aefa7a0509c8ea16b00"
   backend: "go"
   symbol: "github.com/greatliontech/ocifs.OCIFS.Publish"
   role: BINDING_ROLE_IMPLEMENTS
@@ -883,8 +883,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-api-publish"
-  content_hash: "54197dc7a09678dbb80b907a4ce2fa8c0c08710030407bb5a6897dca2a679768"
-  source_hash: "5297463add70cd04dd5c5412f7ef9c63c1b0db3026d89abff7ecd221776ecc3b"
+  content_hash: "59b979522593040c283d3116baaa8c02eaac946e16adb321420db94f4ab9d8da"
+  source_hash: "ead0f2e2cb914318009e938d8eb866defb6bfe4c603d2aefa7a0509c8ea16b00"
   backend: "go"
   symbol: "github.com/greatliontech/ocifs.TestBuildIndexDeterminismAndPublishLifecycle"
   role: BINDING_ROLE_TESTS
@@ -893,8 +893,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-api-publish"
-  content_hash: "54197dc7a09678dbb80b907a4ce2fa8c0c08710030407bb5a6897dca2a679768"
-  source_hash: "5297463add70cd04dd5c5412f7ef9c63c1b0db3026d89abff7ecd221776ecc3b"
+  content_hash: "59b979522593040c283d3116baaa8c02eaac946e16adb321420db94f4ab9d8da"
+  source_hash: "ead0f2e2cb914318009e938d8eb866defb6bfe4c603d2aefa7a0509c8ea16b00"
   backend: "go"
   symbol: "github.com/greatliontech/ocifs.TestBuildAndPublishValidationErrors"
   role: BINDING_ROLE_TESTS

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
 	"log"
@@ -75,12 +76,42 @@ func assertValidOCIIndex(t *testing.T, idx v1.ImageIndex, wantLayersPerImage int
 		if got := sha256HashOf(rawMan); got != md.Digest || int64(len(rawMan)) != md.Size {
 			t.Fatalf("child manifest %s raw hash/size = %s/%d, want %s/%d", md.Digest, got, len(rawMan), md.Digest, md.Size)
 		}
+		if d, err := img.Digest(); err != nil || d != md.Digest {
+			t.Fatalf("child %s img.Digest() = %s (%v), want %s", md.Digest, d, err, md.Digest)
+		}
+		if sz, err := img.Size(); err != nil || sz != md.Size {
+			t.Fatalf("child %s img.Size() = %d (%v), want %d", md.Digest, sz, err, md.Size)
+		}
+		if md.ArtifactType != "" && md.ArtifactType != string(types.OCIConfigJSON) {
+			t.Fatalf("child %s index descriptor leaked ArtifactType = %q, want empty or %q", md.Digest, md.ArtifactType, types.OCIConfigJSON)
+		}
+		var topMan map[string]json.RawMessage
+		if err := json.Unmarshal(rawMan, &topMan); err != nil {
+			t.Fatal(err)
+		}
+		for _, forbidden := range []string{"annotations", "subject", "artifactType"} {
+			if _, present := topMan[forbidden]; present {
+				t.Fatalf("child %s raw manifest JSON contains forbidden key %q: %s", md.Digest, forbidden, rawMan)
+			}
+		}
 		m, err := img.Manifest()
 		if err != nil {
 			t.Fatal(err)
 		}
 		if m.Config.MediaType != types.OCIConfigJSON {
 			t.Fatalf("child %s config MediaType = %q, want %q", md.Digest, m.Config.MediaType, types.OCIConfigJSON)
+		}
+		if len(m.Config.Annotations) != 0 || len(m.Config.URLs) != 0 || m.Config.ArtifactType != "" || m.Config.Platform != nil || len(m.Config.Data) != 0 {
+			t.Fatalf("child %s config descriptor leaked extras: %+v", md.Digest, m.Config)
+		}
+		if len(m.Annotations) != 0 {
+			t.Fatalf("child %s manifest leaked Annotations = %v, want empty", md.Digest, m.Annotations)
+		}
+		if m.Subject != nil {
+			t.Fatalf("child %s manifest leaked Subject = %+v, want nil", md.Digest, m.Subject)
+		}
+		if m.ArtifactType != "" {
+			t.Fatalf("child %s manifest leaked ArtifactType = %q, want empty", md.Digest, m.ArtifactType)
 		}
 		rawCfg, err := img.RawConfigFile()
 		if err != nil {
@@ -89,9 +120,32 @@ func assertValidOCIIndex(t *testing.T, idx v1.ImageIndex, wantLayersPerImage int
 		if got := sha256HashOf(rawCfg); got != m.Config.Digest || int64(len(rawCfg)) != m.Config.Size {
 			t.Fatalf("child %s config hash/size = %s/%d, want %s/%d", md.Digest, got, len(rawCfg), m.Config.Digest, m.Config.Size)
 		}
+		var topCfg map[string]json.RawMessage
+		if err := json.Unmarshal(rawCfg, &topCfg); err != nil {
+			t.Fatal(err)
+		}
+		for _, forbidden := range []string{"author", "container", "docker_version"} {
+			if _, present := topCfg[forbidden]; present {
+				t.Fatalf("child %s raw config JSON contains forbidden key %q: %s", md.Digest, forbidden, rawCfg)
+			}
+		}
+		if innerRaw, ok := topCfg["config"]; ok {
+			var innerCfg map[string]json.RawMessage
+			if err := json.Unmarshal(innerRaw, &innerCfg); err != nil {
+				t.Fatal(err)
+			}
+			for _, forbidden := range []string{"Labels", "Hostname", "Domainname", "Image"} {
+				if _, present := innerCfg[forbidden]; present {
+					t.Fatalf("child %s raw config.config JSON contains forbidden key %q: %s", md.Digest, forbidden, rawCfg)
+				}
+			}
+		}
 		cfg, err := img.ConfigFile()
 		if err != nil {
 			t.Fatal(err)
+		}
+		if len(cfg.Config.Labels) != 0 || cfg.Author != "" || cfg.Container != "" || cfg.DockerVersion != "" || cfg.Config.Hostname != "" || cfg.Config.Domainname != "" || cfg.Config.Image != "" {
+			t.Fatalf("child %s config leaked upstream origin fields: author=%q container=%q docker=%q cfg=%+v", md.Digest, cfg.Author, cfg.Container, cfg.DockerVersion, cfg.Config)
 		}
 		if cfg.OS != md.Platform.OS || cfg.Architecture != md.Platform.Architecture || cfg.Variant != md.Platform.Variant || cfg.OSVersion != md.Platform.OSVersion {
 			t.Fatalf("child %s config platform (%s/%s/%s/%s) != descriptor (%+v)", md.Digest, cfg.OS, cfg.Architecture, cfg.Variant, cfg.OSVersion, md.Platform)
@@ -319,30 +373,60 @@ func TestBuildIndexDeterminismAndPublishLifecycle(t *testing.T) {
 	}
 
 	// Build over a digest-pinned base index preserves descriptor-only OSVersion,
-	// arm64 Variant ("v8"), RootFS DiffIDs, and base layers.
+	// arm64 Variant ("v8"), RootFS DiffIDs, and base layers while stripping
+	// inherited base manifest metadata (annotations, subject, artifactType,
+	// config descriptor extras) and config origin fields (labels, author,
+	// legacy build-origin fields).
 	baseCfg := &v1.ConfigFile{
-		OS:           "windows",
-		Architecture: "amd64",
-		RootFS:       v1.RootFS{Type: "layers"},
+		OS:            "windows",
+		Architecture:  "amd64",
+		Author:        "Upstream Base Maintainer",
+		Container:     "deadbeef",
+		DockerVersion: "27.0.0",
+		RootFS:        v1.RootFS{Type: "layers"},
+		Config: v1.Config{
+			Hostname:   "base-builder",
+			Domainname: "upstream.invalid",
+			Image:      "sha256:" + strings.Repeat("11", 32),
+			Labels:     map[string]string{"org.opencontainers.image.source": "https://example.com/upstream-base"},
+		},
 	}
 	baseWin, err := mutate.ConfigFile(empty.Image, baseCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	baseWin = testAppendFileLayer(t, baseWin, "Windows/System32/ntdll.dll", "base-dll")
+	baseWin = withExtraManifestMeta(baseWin, map[string]string{
+		"org.opencontainers.image.source": "https://example.com/upstream-base",
+	}, &v1.Descriptor{
+		MediaType: types.OCIManifestSchema1,
+		Size:      123,
+		Digest:    v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("ab", 32)},
+	}, "application/vnd.example.base.v1+json", map[string]string{
+		"org.example.config": "stale",
+	}, []string{"https://example.com/stale-base-config.json"})
 	winPl := v1.Platform{OS: "windows", Architecture: "amd64", OSVersion: "10.0.20348.1"}
 
 	armBaseCfg := &v1.ConfigFile{
 		OS:           "linux",
 		Architecture: "arm64",
 		Variant:      "v8",
+		Author:       "Upstream Base Maintainer",
 		RootFS:       v1.RootFS{Type: "layers"},
+		Config: v1.Config{
+			Labels: map[string]string{"org.opencontainers.image.source": "https://example.com/upstream-base"},
+		},
 	}
 	baseArm, err := mutate.ConfigFile(empty.Image, armBaseCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	baseArm = testAppendFileLayer(t, baseArm, "lib/ld-musl-aarch64.so.1", "musl-loader")
+	baseArm = withExtraManifestMeta(baseArm, map[string]string{
+		"org.opencontainers.image.source": "https://example.com/upstream-base",
+	}, nil, "application/vnd.example.base.v1+json", map[string]string{
+		"org.example.config": "stale",
+	}, []string{"https://example.com/stale-base-config.json"})
 	armPl := v1.Platform{OS: "linux", Architecture: "arm64", Variant: "v8"}
 
 	baseIdx := mutate.AppendManifests(empty.Index,
@@ -365,6 +449,42 @@ func TestBuildIndexDeterminismAndPublishLifecycle(t *testing.T) {
 	}
 	if err := remote.WriteIndex(baseRepoRef, baseIdx); err != nil {
 		t.Fatal(err)
+	}
+	// Verify preconditions on the pushed base index so stripping assertions are non-vacuous.
+	pushedBaseIdx, err := remote.Index(baseRepoRef)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pushedBaseIM, err := pushedBaseIdx.IndexManifest()
+	if err != nil || len(pushedBaseIM.Manifests) != 2 {
+		t.Fatalf("pushed base index unexpected: %+v (%v)", pushedBaseIM, err)
+	}
+	var sawSubject bool
+	for _, md := range pushedBaseIM.Manifests {
+		bImg, err := pushedBaseIdx.Image(md.Digest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bm, err := bImg.Manifest()
+		if err != nil {
+			t.Fatal(err)
+		}
+		bCfg, err := bImg.ConfigFile()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(bm.Annotations) == 0 || bm.ArtifactType == "" || len(bm.Config.Annotations) == 0 || len(bm.Config.URLs) == 0 {
+			t.Fatalf("base %s missing expected manifest metadata precondition: %+v", md.Digest, bm)
+		}
+		if bm.Subject != nil {
+			sawSubject = true
+		}
+		if len(bCfg.Config.Labels) == 0 || bCfg.Author == "" {
+			t.Fatalf("base %s missing expected config metadata precondition: author=%q labels=%v", md.Digest, bCfg.Author, bCfg.Config.Labels)
+		}
+	}
+	if !sawSubject {
+		t.Fatal("base index missing expected Subject precondition on windows child")
 	}
 
 	winTree := filepath.Join(scratch, "win-tree")
@@ -408,12 +528,137 @@ func TestBuildIndexDeterminismAndPublishLifecycle(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	pubTagRef, err := name.ParseReference(basePubTag)
+	if err != nil {
+		t.Fatal(err)
+	}
+	publishedBaseIdx, err := remote.Index(pubTagRef)
+	if err != nil {
+		t.Fatalf("remote.Index(%s): %v", basePubTag, err)
+	}
+	assertValidOCIIndex(t, publishedBaseIdx, 2)
 	pulledArm, err := ofs.Pull(context.Background(), basePubTag, PullWithPlatform(v1.Platform{OS: "linux", Architecture: "arm64", Variant: "v8"}))
 	if err != nil {
 		t.Fatalf("strict PullWithPlatform(linux/arm64/v8) failed: %v", err)
 	}
 	if pulledArm.ConfigFile().Variant != "v8" {
 		t.Fatalf("pulled arm64 config Variant = %q, want v8", pulledArm.ConfigFile().Variant)
+	}
+	if len(pulledArm.ConfigFile().Config.Labels) != 0 || pulledArm.ConfigFile().Author != "" {
+		t.Fatalf("pulled arm64 config leaked metadata: author=%q labels=%v", pulledArm.ConfigFile().Author, pulledArm.ConfigFile().Config.Labels)
+	}
+}
+
+type extraManifestMetaImage struct {
+	v1.Image
+	annotations  map[string]string
+	subject      *v1.Descriptor
+	artifactType string
+	cfgAnns      map[string]string
+	cfgURLs      []string
+	cfgPlatform  *v1.Platform
+	cfgArtType   string
+	cfgData      []byte
+}
+
+func withExtraManifestMeta(base v1.Image, anns map[string]string, subject *v1.Descriptor, artifactType string, cfgAnns map[string]string, cfgURLs []string) v1.Image {
+	return extraManifestMetaImage{
+		Image:        base,
+		annotations:  anns,
+		subject:      subject,
+		artifactType: artifactType,
+		cfgAnns:      cfgAnns,
+		cfgURLs:      cfgURLs,
+	}
+}
+
+func (e extraManifestMetaImage) Manifest() (*v1.Manifest, error) {
+	m, err := e.Image.Manifest()
+	if err != nil {
+		return nil, err
+	}
+	cp := m.DeepCopy()
+	cp.Annotations = e.annotations
+	cp.Subject = e.subject
+	cp.ArtifactType = e.artifactType
+	cp.Config.Annotations = e.cfgAnns
+	cp.Config.URLs = e.cfgURLs
+	cp.Config.Platform = e.cfgPlatform
+	cp.Config.ArtifactType = e.cfgArtType
+	cp.Config.Data = e.cfgData
+	return cp, nil
+}
+
+func (e extraManifestMetaImage) RawManifest() ([]byte, error) {
+	m, err := e.Manifest()
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(m)
+}
+
+func (e extraManifestMetaImage) Digest() (v1.Hash, error) {
+	raw, err := e.RawManifest()
+	if err != nil {
+		return v1.Hash{}, err
+	}
+	h, _, err := v1.SHA256(bytes.NewReader(raw))
+	return h, err
+}
+
+func (e extraManifestMetaImage) Size() (int64, error) {
+	raw, err := e.RawManifest()
+	if err != nil {
+		return 0, err
+	}
+	return int64(len(raw)), nil
+}
+
+func TestCleanManifestImageStripsMetadata(t *testing.T) {
+	base := testPlatformImage(t, v1.Platform{OS: "linux", Architecture: "amd64"}, "bin/tool", "ok")
+	dirty := extraManifestMetaImage{
+		Image:        base,
+		annotations:  map[string]string{"org.opencontainers.image.source": "https://example.com/base"},
+		subject:      &v1.Descriptor{MediaType: types.OCIManifestSchema1, Size: 7, Digest: v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("cd", 32)}},
+		artifactType: "application/vnd.example.artifact+json",
+		cfgAnns:      map[string]string{"k": "v"},
+		cfgURLs:      []string{"https://example.com/cfg"},
+		cfgPlatform:  &v1.Platform{OS: "linux", Architecture: "amd64"},
+		cfgArtType:   "application/vnd.example.cfg+json",
+		cfgData:      []byte(`{}`),
+	}
+	cleaned := cleanManifestImage{dirty}
+	m, err := cleaned.Manifest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(m.Annotations) != 0 || m.Subject != nil || m.ArtifactType != "" {
+		t.Fatalf("cleaned manifest leaked top-level fields: %+v", m)
+	}
+	if len(m.Config.Annotations) != 0 || len(m.Config.URLs) != 0 || m.Config.Platform != nil || m.Config.ArtifactType != "" || len(m.Config.Data) != 0 {
+		t.Fatalf("cleaned manifest leaked Config descriptor extras: %+v", m.Config)
+	}
+	if m.Config.MediaType == "" || m.Config.Size == 0 || m.Config.Digest.Hex == "" {
+		t.Fatalf("cleaned manifest lost Config identity fields: %+v", m.Config)
+	}
+	raw1, err := cleaned.RawManifest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw2, err := cleaned.RawManifest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(raw1, raw2) {
+		t.Fatal("cleanManifestImage.RawManifest is not deterministic")
+	}
+	d, err := cleaned.Digest()
+	if err != nil || d != sha256HashOf(raw1) {
+		t.Fatalf("Digest = %s (%v), want %s", d, err, sha256HashOf(raw1))
+	}
+	sz, err := cleaned.Size()
+	if err != nil || sz != int64(len(raw1)) {
+		t.Fatalf("Size = %d (%v), want %d", sz, err, len(raw1))
 	}
 }
 
