@@ -6,6 +6,7 @@ import (
 	"archive/tar"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"os"
 	"path/filepath"
@@ -603,4 +604,137 @@ func TestMergedRootRecord(t *testing.T) {
 		t.Fatalf("lookup under recorded root: %v %v", ok, err)
 	}
 	a.Close()
+}
+
+// TestDirVerifierMatchesFNV64aReference pins that OpenDir's inline
+// zero-allocation FNV-1a verifier matches the reference fnv.New64a +
+// fmt.Fprintf transcript byte-for-byte across opaque, upper entries,
+// and whiteout markers.
+func TestDirVerifierMatchesFNV64aReference(t *testing.T) {
+	view := mustView(t,
+		ldir("d"),
+		lfile("d/base-keep"),
+		lfile("d/base-wh"),
+		lfile("d/base-shadow"),
+	)
+	inner := mustNew(t, view, nil, capsFull)
+	root, w := newUpperFor(t)
+	if err := w.Mkdir("d", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Opaque("d"); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.PublishFile("d/base-shadow", strings.NewReader("v1"), 0o644, upTime, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.PublishFile("d/upper-only", strings.NewReader("v2"), 0o644, upTime, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Whiteout("d/base-wh"); err != nil {
+		t.Fatal(err)
+	}
+	m := mustMerged(t, inner, root)
+	d := mustLookup(t, m, m.Root(), "d")
+	defer d.Close()
+
+	snap, err := m.OpenDir(d)
+	if err != nil {
+		t.Fatalf("OpenDir: %v", err)
+	}
+	idx := m.index()
+	h := fnv.New64a()
+	if idx.st.Opaque["d"] {
+		h.Write([]byte("opq\x00"))
+	}
+	for _, name := range idx.kids["d"] {
+		ue := idx.st.Entries[childPath("d", name)]
+		fmt.Fprintf(h, "e\x00%s\x00%d\x00", name, ue.Ino)
+	}
+	for _, name := range idx.wh["d"] {
+		fmt.Fprintf(h, "w\x00%s\x00", name)
+	}
+	if snap.Verifier() != h.Sum64() {
+		t.Fatalf("verifier = %#x, want reference fnv64a %#x", snap.Verifier(), h.Sum64())
+	}
+	// Verify DirSnapshot.Seek boundaries on the resulting snapshot.
+	if got := snap.Seek(""); got != 0 {
+		t.Fatalf("Seek('') = %d, want 0", got)
+	}
+	if got := snap.Seek("base-shadow"); got != 1 {
+		t.Fatalf("Seek(base-shadow) = %d, want 1", got)
+	}
+	if got := snap.Seek("zzz"); got != snap.Len() {
+		t.Fatalf("Seek(zzz) = %d, want %d", got, snap.Len())
+	}
+}
+
+// TestMergedOpenDirStaleDirWithoutViewResolvesShadowID pins that a
+// directory node captured while occluded (dir.view == nil) still
+// resolves shadow-in-place base IDs for plain upper children while
+// assigning upper-born IDs to whiteout-recreated and hardlinked
+// children after the directory whiteout is cleared and Refresh runs.
+func TestMergedOpenDirStaleDirWithoutViewResolvesShadowID(t *testing.T) {
+	view := mustView(t, ldir("d"), lfile("d/f"), lfile("d/linked"), lfile("d/recreated"))
+	inner := mustNew(t, view, nil, capsFull)
+	baseDir, _ := inner.Lookup(inner.Root(), "d")
+	baseFile, _ := inner.Lookup(baseDir, "f")
+
+	root, w := newUpperFor(t)
+	if err := w.Whiteout("d"); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Mkdir("d", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.PublishFile("d/f", strings.NewReader("new"), 0o644, upTime, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Whiteout("d/recreated"); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.PublishFile("d/recreated", strings.NewReader("reborn"), 0o644, upTime, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.PublishFile("d/linked", strings.NewReader("shared"), 0o644, upTime, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(filepath.Join(root, "d", "linked"), filepath.Join(root, "d", "linked2")); err != nil {
+		t.Fatal(err)
+	}
+	m := mustMerged(t, inner, root)
+	// Captured while d is whited out, so staleDir.view is nil.
+	staleDir := mustLookup(t, m, m.Root(), "d")
+	defer staleDir.Close()
+	if staleDir.view != nil {
+		t.Fatalf("expected occluded dir node to have nil view")
+	}
+
+	// Remove d's whiteout externally and refresh.
+	if err := os.Remove(filepath.Join(root, upper.WhiteoutPrefix+"d")); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Refresh(); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := m.OpenDir(staleDir)
+	if err != nil {
+		t.Fatalf("OpenDir on stale dir: %v", err)
+	}
+	recreatedID := upperIDBase | ID(inoOf(t, filepath.Join(root, "d", "recreated")))
+	linkedID := upperIDBase | ID(inoOf(t, filepath.Join(root, "d", "linked")))
+	want := map[string]ID{
+		"f":         baseFile.ID(),
+		"linked":    linkedID,
+		"linked2":   linkedID,
+		"recreated": recreatedID,
+	}
+	if snap.Len() != len(want) {
+		t.Fatalf("stale dir OpenDir len = %d, want %d (%+v)", snap.Len(), len(want), snap.Entries())
+	}
+	for _, de := range snap.Entries() {
+		if wantID, ok := want[de.Name]; !ok || de.ID != wantID {
+			t.Fatalf("stale dir entry %q ID = %d, want %d", de.Name, de.ID, wantID)
+		}
+	}
 }

@@ -5,11 +5,10 @@ package projection
 import (
 	"archive/tar"
 	"fmt"
-	"hash/fnv"
 	"maps"
 	"os"
-	"path"
-	"sort"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -115,10 +114,10 @@ func (m *Merged) Refresh() error {
 		idx.wh[d] = append(idx.wh[d], b)
 	}
 	for _, l := range idx.kids {
-		sort.Strings(l)
+		slices.Sort(l)
 	}
 	for _, l := range idx.wh {
-		sort.Strings(l)
+		slices.Sort(l)
 	}
 	m.mu.Lock()
 	m.idx = idx
@@ -141,12 +140,11 @@ func (m *Merged) index() *upperIndex {
 }
 
 func splitParent(p string) (dir, base string) {
-	d, b := path.Split(p)
-	d = strings.TrimSuffix(d, "/")
-	if d == "" {
-		d = "."
+	i := strings.LastIndexByte(p, '/')
+	if i < 0 {
+		return ".", p
 	}
-	return d, b
+	return p[:i], p[i+1:]
 }
 
 func childPath(dir, name string) string {
@@ -162,6 +160,28 @@ func childPath(dir, name string) string {
 // root — so no root arm exists.
 func baseDead(idx *upperIndex, p string) bool {
 	return idx.st.OccludesBase(p)
+}
+
+// dirBaseOccluded reports whether every base child beneath dirPath is
+// already occluded by dirPath's own whiteout or opaque marker or by an
+// occluded ancestor.
+func dirBaseOccluded(idx *upperIndex, dirPath string) bool {
+	if dirPath == "." {
+		return false
+	}
+	st := idx.st
+	if len(st.Whiteouts) == 0 && len(st.Opaque) == 0 {
+		return false
+	}
+	if st.Whiteouts[dirPath] {
+		return true
+	}
+	if st.Opaque[dirPath] {
+		if _, ok := st.Entries[dirPath]; ok {
+			return true
+		}
+	}
+	return st.AncestorOccluded(dirPath)
 }
 
 // Node is one presented entry of the merge. Immutable after
@@ -335,18 +355,31 @@ func (m *Merged) Lookup(dir *Node, name string) (*Node, bool, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	idx := m.idx
-	p := childPath(dir.path, name)
-	if ue, ok := idx.st.Entries[p]; ok {
-		n, err := m.materialize(p, name, ue, idx, true)
-		if err != nil {
-			return nil, false, err
+	if len(idx.kids) > 0 {
+		if kids := idx.kids[dir.path]; len(kids) > 0 {
+			if _, found := slices.BinarySearch(kids, name); found {
+				p := childPath(dir.path, name)
+				if ue, ok := idx.st.Entries[p]; ok {
+					n, err := m.materialize(p, name, ue, idx, true)
+					if err != nil {
+						return nil, false, err
+					}
+					return n, true, nil
+				}
+			}
 		}
-		return n, true, nil
-	}
-	if baseDead(idx, p) {
-		return nil, false, nil
 	}
 	if dir.view == nil || dir.view.Kind() != KindDir {
+		return nil, false, nil
+	}
+	if len(idx.wh) > 0 {
+		if wh := idx.wh[dir.path]; len(wh) > 0 {
+			if _, found := slices.BinarySearch(wh, name); found {
+				return nil, false, nil
+			}
+		}
+	}
+	if dirBaseOccluded(idx, dir.path) {
 		return nil, false, nil
 	}
 	ve, ok := m.inner.Lookup(dir.view, name)
@@ -464,14 +497,24 @@ func (m *Merged) viewAt(p string) (*Entry, bool) {
 	if p == "." {
 		return cur, true
 	}
-	for _, part := range strings.Split(p, "/") {
+	for {
+		slash := strings.IndexByte(p, '/')
+		var part string
+		if slash < 0 {
+			part = p
+		} else {
+			part = p[:slash]
+		}
 		next, ok := m.inner.Lookup(cur, part)
 		if !ok {
 			return nil, false
 		}
 		cur = next
+		if slash < 0 {
+			return cur, true
+		}
+		p = p[slash+1:]
 	}
-	return cur, true
 }
 
 // DirEntry is one row of an enumeration snapshot: enough for a
@@ -491,7 +534,6 @@ type DirEntry struct {
 type DirSnapshot struct {
 	entries  []DirEntry
 	verifier uint64
-	cmp      func(a, b string) int
 }
 
 func (s *DirSnapshot) Len() int            { return len(s.entries) }
@@ -503,9 +545,16 @@ func (s *DirSnapshot) Entries() []DirEntry { return s.entries }
 // name — the resume position for an enumeration that last returned
 // name.
 func (s *DirSnapshot) Seek(name string) int {
-	return sort.Search(len(s.entries), func(i int) bool {
-		return s.cmp(s.entries[i].Name, name) > 0
-	})
+	lo, hi := 0, len(s.entries)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if s.entries[mid].Name <= name {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo
 }
 
 // OpenDir builds the enumeration snapshot for dir: base children
@@ -519,59 +568,159 @@ func (m *Merged) OpenDir(dir *Node) (*DirSnapshot, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	idx := m.idx
-	cmp := m.inner.caps.compare
 
-	var rows []DirEntry
-	for _, name := range idx.kids[dir.path] {
-		p := childPath(dir.path, name)
-		ue := idx.st.Entries[p]
-		id, _, err := m.presentedID(p, ue, 0, idx)
-		if err != nil {
-			return nil, err
-		}
-		rows = append(rows, DirEntry{Name: name, ID: id, Kind: kindFromUpper(ue.Kind)})
+	var kids, wh []string
+	if len(idx.kids) > 0 {
+		kids = idx.kids[dir.path]
 	}
-	if dir.view != nil && dir.view.Kind() == KindDir {
-		for _, ve := range dir.view.Children() {
-			p := ve.Path()
-			if _, shadowed := idx.st.Entries[p]; shadowed {
-				continue
+	if len(idx.wh) > 0 {
+		wh = idx.wh[dir.path]
+	}
+	occluded := dirBaseOccluded(idx, dir.path)
+	hasViewDir := dir.view != nil && dir.view.Kind() == KindDir
+
+	verifier := fnvOffset64
+	if len(idx.st.Opaque) > 0 && idx.st.Opaque[dir.path] {
+		verifier = fnvWriteString(verifier, "opq\x00")
+	}
+
+	if len(kids) == 0 && len(wh) == 0 && !occluded {
+		if !hasViewDir {
+			return &DirSnapshot{verifier: verifier}, nil
+		}
+		bc := dir.view.Children()
+		rows := make([]DirEntry, len(bc))
+		for i, ve := range bc {
+			rows[i] = DirEntry{Name: ve.Name(), ID: ve.ID(), Kind: ve.Kind()}
+		}
+		return &DirSnapshot{entries: rows, verifier: verifier}, nil
+	}
+
+	var baseChildren []*Entry
+	if hasViewDir && !occluded {
+		baseChildren = dir.view.Children()
+	}
+
+	// Both kids and baseChildren are strictly byte-sorted (NewMerged
+	// enforces a byte-order inner projection), and wh is byte-sorted as
+	// well. A linear merge produces sorted rows directly and feeds upper
+	// entries into the FNV-1a verifier in exact sorted order.
+	rows := make([]DirEntry, 0, len(kids)+len(baseChildren))
+	var numBuf [20]byte
+	ui, bi, wi := 0, 0, 0
+	isWh := func(name string) bool {
+		for wi < len(wh) && wh[wi] < name {
+			wi++
+		}
+		return wi < len(wh) && wh[wi] == name
+	}
+
+	for ui < len(kids) || bi < len(baseChildren) {
+		switch {
+		case ui < len(kids) && (bi >= len(baseChildren) || kids[ui] < baseChildren[bi].Name()):
+			name := kids[ui]
+			ui++
+			whHit := isWh(name)
+			p := childPath(dir.path, name)
+			ue := idx.st.Entries[p]
+			verifier = fnvWriteUpperEntry(verifier, name, ue.Ino, numBuf[:0])
+
+			linked := ue.Kind != upper.KindDir && ue.Nlink > 1
+			var id ID
+			if !hasViewDir && !occluded && !whHit && !linked {
+				if ve, ok := m.viewAt(p); ok {
+					id = ve.ID()
+				} else {
+					if ue.Ino >= uint64(upperIDBase) {
+						return nil, fmt.Errorf("upper inode %d for %q: %w", ue.Ino, p, ErrIdentityRange)
+					}
+					id = upperIDBase | ID(ue.Ino)
+				}
+			} else {
+				if ue.Ino >= uint64(upperIDBase) {
+					return nil, fmt.Errorf("upper inode %d for %q: %w", ue.Ino, p, ErrIdentityRange)
+				}
+				id = upperIDBase | ID(ue.Ino)
 			}
-			if baseDead(idx, p) {
+			rows = append(rows, DirEntry{Name: name, ID: id, Kind: kindFromUpper(ue.Kind)})
+
+		case ui < len(kids) && bi < len(baseChildren) && kids[ui] == baseChildren[bi].Name():
+			name := kids[ui]
+			ve := baseChildren[bi]
+			ui++
+			bi++
+			whHit := isWh(name)
+			p := ve.Path()
+			ue := idx.st.Entries[p]
+			verifier = fnvWriteUpperEntry(verifier, name, ue.Ino, numBuf[:0])
+
+			linked := ue.Kind != upper.KindDir && ue.Nlink > 1
+			var id ID
+			if !whHit && !linked {
+				id = ve.ID()
+			} else {
+				if ue.Ino >= uint64(upperIDBase) {
+					return nil, fmt.Errorf("upper inode %d for %q: %w", ue.Ino, p, ErrIdentityRange)
+				}
+				id = upperIDBase | ID(ue.Ino)
+			}
+			rows = append(rows, DirEntry{Name: name, ID: id, Kind: kindFromUpper(ue.Kind)})
+
+		default:
+			ve := baseChildren[bi]
+			bi++
+			if isWh(ve.Name()) {
 				continue
 			}
 			rows = append(rows, DirEntry{Name: ve.Name(), ID: ve.ID(), Kind: ve.Kind()})
 		}
 	}
-	sort.Slice(rows, func(i, j int) bool { return cmp(rows[i].Name, rows[j].Name) < 0 })
+
+	for _, name := range wh {
+		verifier = fnvWriteString(verifier, "w\x00")
+		verifier = fnvWriteString(verifier, name)
+		verifier = fnvWriteByte(verifier, 0)
+	}
 
 	return &DirSnapshot{
 		entries:  rows,
-		verifier: dirVerifier(dir.path, idx),
-		cmp:      cmp,
+		verifier: verifier,
 	}, nil
 }
 
-// dirVerifier hashes the upper's contribution to one directory's
-// listing — entry names with their inode identities, whiteout
-// names, the opaque flag — so the verifier changes exactly when the
-// upper mutates the listing (REQ-proj-enumeration). A kind change
-// cannot happen without an inode change, so the inode carries both.
-// Attribute-only mutation of children moves nothing, and the
-// immutable base contribution needs no hashing. fnv64a is not
-// collision-resistant: a crafted collision costs only a missed
-// cookie invalidation for the mutator who crafted it.
-func dirVerifier(dirPath string, idx *upperIndex) uint64 {
-	h := fnv.New64a()
-	if idx.st.Opaque[dirPath] {
-		h.Write([]byte("opq\x00"))
+const (
+	fnvOffset64 uint64 = 14695981039346656037
+	fnvPrime64  uint64 = 1099511628211
+)
+
+func fnvWriteByte(h uint64, b byte) uint64 {
+	h ^= uint64(b)
+	h *= fnvPrime64
+	return h
+}
+
+func fnvWriteString(h uint64, s string) uint64 {
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= fnvPrime64
 	}
-	for _, name := range idx.kids[dirPath] {
-		ue := idx.st.Entries[childPath(dirPath, name)]
-		fmt.Fprintf(h, "e\x00%s\x00%d\x00", name, ue.Ino)
+	return h
+}
+
+func fnvWriteBytes(h uint64, b []byte) uint64 {
+	for _, c := range b {
+		h ^= uint64(c)
+		h *= fnvPrime64
 	}
-	for _, name := range idx.wh[dirPath] {
-		fmt.Fprintf(h, "w\x00%s\x00", name)
-	}
-	return h.Sum64()
+	return h
+}
+
+// fnvWriteUpperEntry appends "e\x00<name>\x00<ino>\x00" to the
+// FNV-1a directory verifier state without heap allocation.
+func fnvWriteUpperEntry(h uint64, name string, ino uint64, numBuf []byte) uint64 {
+	h = fnvWriteString(h, "e\x00")
+	h = fnvWriteString(h, name)
+	h = fnvWriteByte(h, 0)
+	h = fnvWriteBytes(h, strconv.AppendUint(numBuf, ino, 10))
+	return fnvWriteByte(h, 0)
 }

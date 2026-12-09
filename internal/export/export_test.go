@@ -485,16 +485,35 @@ func TestHardlinkChainMaterializes(t *testing.T) {
 // spelling was already created is diagnosed naming both paths, while
 // other errors pass through untouched.
 func TestCollisionErrorNamesBothPaths(t *testing.T) {
-	folded := map[string]string{"etc/config": "etc/Config"}
-	err := collisionError(folded, "etc/config", fs.ErrExist)
+	entries := []layer.Entry{
+		{Header: tar.Header{Name: ".", Typeflag: tar.TypeDir}},
+		{Header: tar.Header{Name: "etc/IgnoredChar", Typeflag: tar.TypeChar}},
+		{Header: tar.Header{Name: "etc/DeferredLink", Typeflag: tar.TypeLink}},
+		{Header: tar.Header{Name: "etc/Config", Typeflag: tar.TypeReg}},
+	}
+	links := []layer.Entry{
+		{Header: tar.Header{Name: "etc/LinkedFile", Typeflag: tar.TypeLink}},
+	}
+	err := collisionError(entries, nil, "etc/config", fs.ErrExist)
 	if err == nil || !strings.Contains(err.Error(), `"etc/Config"`) || !strings.Contains(err.Error(), `"etc/config"`) {
 		t.Fatalf("collision diagnosis = %v, want both spellings named", err)
 	}
-	if err := collisionError(folded, "etc/other", fs.ErrExist); !errors.Is(err, fs.ErrExist) || strings.Contains(err.Error(), "distinct") {
+	// Deferred links and omitted device entries in entries must not report false collisions.
+	if err := collisionError(entries, nil, "etc/ignoredchar", fs.ErrExist); !errors.Is(err, fs.ErrExist) || strings.Contains(err.Error(), "distinct") {
+		t.Fatalf("omitted device reported collision: %v", err)
+	}
+	if err := collisionError(entries, nil, "etc/deferredlink", fs.ErrExist); !errors.Is(err, fs.ErrExist) || strings.Contains(err.Error(), "distinct") {
+		t.Fatalf("uncreated deferred link reported collision: %v", err)
+	}
+	// Once created in the links pass, a deferred link collides with a later case-folded link.
+	if err := collisionError(entries, links, "etc/linkedfile", fs.ErrExist); err == nil || !strings.Contains(err.Error(), `"etc/LinkedFile"`) || !strings.Contains(err.Error(), `"etc/linkedfile"`) {
+		t.Fatalf("deferred link collision diagnosis = %v, want both spellings named", err)
+	}
+	if err := collisionError(entries, links, "etc/other", fs.ErrExist); !errors.Is(err, fs.ErrExist) || strings.Contains(err.Error(), "distinct") {
 		t.Fatalf("non-colliding EEXIST rewritten: %v", err)
 	}
 	sentinel := errors.New("io broke")
-	if err := collisionError(folded, "etc/config", sentinel); !errors.Is(err, sentinel) || errors.Is(err, fs.ErrExist) {
+	if err := collisionError(entries, links, "etc/config", sentinel); !errors.Is(err, sentinel) || errors.Is(err, fs.ErrExist) {
 		t.Fatalf("unrelated error rewritten: %v", err)
 	}
 }

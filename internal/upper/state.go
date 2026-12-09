@@ -1,6 +1,6 @@
 package upper
 
-import "path"
+import "strings"
 
 // AncestorOccluded reports whether an upper marker or opaque on an
 // ancestor of p already hides the base content at p: a whiteout at
@@ -9,17 +9,24 @@ import "path"
 // occluded base entry contributes nothing to the presented merge and
 // is not comparison truth for commit's elision.
 func (s *State) AncestorOccluded(p string) bool {
-	for d := path.Dir(p); d != "." && d != "/"; d = path.Dir(d) {
-		if s.Whiteouts[d] {
+	if len(s.Whiteouts) == 0 && len(s.Opaque) == 0 {
+		return false
+	}
+	for {
+		i := strings.LastIndexByte(p, '/')
+		if i <= 0 {
+			return false
+		}
+		p = p[:i]
+		if s.Whiteouts[p] {
 			return true
 		}
-		if s.Opaque[d] {
-			if _, ok := s.Entries[d]; ok {
+		if s.Opaque[p] {
+			if _, ok := s.Entries[p]; ok {
 				return true
 			}
 		}
 	}
-	return false
 }
 
 // OccludesBase reports whether the upper hides the base entry at p
@@ -27,5 +34,8 @@ func (s *State) AncestorOccluded(p string) bool {
 // Shadowing by an upper entry is not occlusion — the path stays
 // presented, from the upper.
 func (s *State) OccludesBase(p string) bool {
+	if len(s.Whiteouts) == 0 && len(s.Opaque) == 0 {
+		return false
+	}
 	return s.Whiteouts[p] || s.AncestorOccluded(p)
 }

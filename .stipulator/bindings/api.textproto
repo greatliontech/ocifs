@@ -178,7 +178,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/ocifs/internal/projection.Projection.addExtraDirs"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "af46395eb7d964f08f7b600d026afd4af6267f696c0753e7439a8fe6cc0ac2ef"
+  shape_hash: "31ac61cfa1da7168bcb9500271a39232515b39ec8388745d5f6257fa55bcd46d"
 }
 
 bindings {

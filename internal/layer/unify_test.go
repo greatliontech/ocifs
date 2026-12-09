@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"pgregory.net/rapid"
 )
 
 // --- entry construction helpers ---
@@ -596,5 +598,53 @@ func TestInputNotMutated(t *testing.T) {
 			in[i].Header.Typeflag != origs[i].Typeflag {
 			t.Errorf("input header %d mutated: %+v -> %+v", i, origs[i], in[i].Header)
 		}
+	}
+}
+
+func TestCleanNameEquivalence(t *testing.T) {
+	cases := []string{
+		"", "/", "///", ".", "./", "./.", ".//a", "./a", "./a/b",
+		"./../a", "./a/..", "./a/.", "./a//b", "../a", "..",
+		"a", "a/b", "a/b/", "a//b", "a/./b", "a/../b", "a/b/.",
+		"a/b/..", ".hidden", "..hidden", "a/.hidden/..hidden",
+		"a/.wh.b", "/a/b/c", "///./a/b", "///a/b/", "/./",
+		"a/b/c/d", ".wh..wh..opq", "dir/.wh..wh..opq",
+	}
+	for _, s := range cases {
+		want := path.Clean(strings.TrimLeft(s, "/"))
+		if got := cleanName(s); got != want {
+			t.Errorf("cleanName(%q) = %q, want %q", s, got, want)
+		}
+	}
+	rapid.Check(t, func(t *rapid.T) {
+		tokens := rapid.SliceOfN(
+			rapid.SampledFrom([]string{"", "/", ".", "..", "a", "bb", ".a", "..a", ".wh.x", "dir"}),
+			0, 10,
+		).Draw(t, "tokens")
+		s := strings.Join(tokens, "")
+		want := path.Clean(strings.TrimLeft(s, "/"))
+		if got := cleanName(s); got != want {
+			t.Fatalf("cleanName(%q) = %q, want %q", s, got, want)
+		}
+	})
+}
+
+func TestSplitDirBaseAndReservedComponent(t *testing.T) {
+	for _, s := range []string{".", "a", "a/b", "a/b/c", ".wh.x", "d/.wh.x", "d/.wh.x/y", "d/x.wh.y"} {
+		wantDir, wantBase := path.Split(s)
+		wantDir = strings.TrimSuffix(wantDir, "/")
+		if wantDir == "" {
+			wantDir = "."
+		}
+		gotDir, gotBase := splitDirBase(s)
+		if gotDir != wantDir || gotBase != wantBase {
+			t.Errorf("splitDirBase(%q) = (%q, %q), want (%q, %q)", s, gotDir, gotBase, wantDir, wantBase)
+		}
+	}
+	if !reservedComponent(".wh.x") || !reservedComponent("a/.wh.x/b") || !reservedComponent("a/b/.wh.") {
+		t.Fatal("reservedComponent missed whiteout-prefixed component")
+	}
+	if reservedComponent("a/b/c") || reservedComponent("a/foo.wh.bar/c") || reservedComponent(".") {
+		t.Fatal("reservedComponent flagged non-whiteout path")
 	}
 }

@@ -605,3 +605,64 @@ func TestReportListAlwaysPresent(t *testing.T) {
 		t.Fatal("the caller's edit reached the projection")
 	}
 }
+
+func TestProjectionNewComparatorInsertAndSearchBoundaries(t *testing.T) {
+	// Byte order sorts uppercase before lowercase ("B", "Z", "a", "b", "m"),
+	// while case-insensitive foldCompare orders "a" < "B" (== "b") < "m" < "Z",
+	// exercising tail-collision, mid-slice binary-search insert, and Seek/Lookup
+	// boundaries under both Compare == nil and Compare != nil.
+	view := mustView(t,
+		lfile("B"),
+		lfile("Z"),
+		lfile("a"),
+		lfile("b"),
+		lfile("m"),
+	)
+	pf := mustNew(t, view, nil, Capabilities{Compare: foldCompare, Symlinks: true, FIFOs: true, Devices: true})
+	var names []string
+	for _, c := range pf.Root().Children() {
+		names = append(names, c.Name())
+	}
+	want := []string{"a", "B", "m", "Z"}
+	if len(names) != len(want) {
+		t.Fatalf("folded children = %v, want %v", names, want)
+	}
+	for i := range want {
+		if names[i] != want[i] {
+			t.Fatalf("folded children = %v, want %v", names, want)
+		}
+	}
+	if e, ok := pf.Lookup(pf.Root(), "b"); !ok || e.Name() != "B" {
+		t.Fatalf("folded Lookup(b) = (%v, %v), want canonical B", e, ok)
+	}
+	if _, ok := pf.Lookup(pf.Root(), "missing"); ok {
+		t.Fatal("folded Lookup(missing) unexpectedly matched")
+	}
+	if got := pf.Seek(pf.Root(), "0"); got != 0 {
+		t.Fatalf("folded Seek(0) = %d, want 0", got)
+	}
+	if got := pf.Seek(pf.Root(), "b"); got != 2 {
+		t.Fatalf("folded Seek(b) = %d, want 2 (m)", got)
+	}
+	if got := pf.Seek(pf.Root(), "z"); got != 4 {
+		t.Fatalf("folded Seek(z) = %d, want 4", got)
+	}
+
+	// Byte-order comparator (Compare == nil) boundaries.
+	pb := mustNew(t, view, nil, capsFull)
+	if got := pb.Seek(pb.Root(), ""); got != 0 {
+		t.Fatalf("byte Seek('') = %d, want 0", got)
+	}
+	if got := pb.Seek(pb.Root(), "Z"); got != 2 {
+		t.Fatalf("byte Seek(Z) = %d, want 2 (a)", got)
+	}
+	if got := pb.Seek(pb.Root(), "z"); got != 5 {
+		t.Fatalf("byte Seek(z) = %d, want 5", got)
+	}
+	if e, ok := pb.Lookup(pb.Root(), "b"); !ok || e.Name() != "b" {
+		t.Fatalf("byte Lookup(b) = (%v, %v)", e, ok)
+	}
+	if _, ok := pb.Lookup(pb.Root(), "c"); ok {
+		t.Fatal("byte Lookup(c) unexpectedly matched")
+	}
+}

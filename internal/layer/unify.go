@@ -2,9 +2,10 @@ package layer
 
 import (
 	"archive/tar"
+	"cmp"
 	"fmt"
 	"path"
-	"sort"
+	"slices"
 	"strings"
 )
 
@@ -30,32 +31,70 @@ const ErrPathEscape Error = "layer entry escapes the image root"
 // names make full-path construction quadratic in depth.
 const maxNameLen = 4096
 
-// reservedComponent reports whether any non-basename component of a
-// cleaned name lies in the whiteout namespace: such a path is
-// unrepresentable in the layer dialect (re-serializing it would read
-// back as markers), so entries under it are inert.
+// reservedComponent reports whether any component of a cleaned name
+// lies in the whiteout namespace: such a path is unrepresentable in
+// the layer dialect (re-serializing it would read back as markers), so
+// entries under it are inert.
 func reservedComponent(name string) bool {
-	for c := range strings.SplitSeq(name, "/") {
+	if !strings.Contains(name, whiteoutPrefix) {
+		return false
+	}
+	for {
+		i := strings.IndexByte(name, '/')
+		var c string
+		if i < 0 {
+			c = name
+		} else {
+			c = name[:i]
+		}
 		if strings.HasPrefix(c, whiteoutPrefix) {
 			return true
 		}
+		if i < 0 {
+			return false
+		}
+		name = name[i+1:]
 	}
-	return false
 }
 
-// node is one tree position during unification. entry is nil for an
-// implied directory (children exist, no layer spoke about the path
-// itself). children is non-nil exactly for directories, implied or
-// explicit.
+const (
+	layerNone   = -1
+	layerStaged = -2
+)
+
+// node is one tree position during unification. layerIdx is layerNone
+// for an implied directory (children exist, no layer spoke about the
+// path itself), layerStaged for a modified entry stored in staged, or
+// a non-negative index into layers. children is non-nil exactly for
+// directories, implied or explicit.
 type node struct {
-	entry    *Entry
-	children map[string]*node
+	layerIdx int
+	entryIdx int
+	children map[string]int
 }
 
 func (n *node) isDir() bool { return n.children != nil }
 
-func newDirNode(e *Entry) *node {
-	return &node{entry: e, children: map[string]*node{}}
+// isCleanRelPath reports whether s is already in cleaned relative path
+// form: non-empty, no leading or trailing slash, no empty components,
+// and no "." or ".." components.
+func isCleanRelPath(s string) bool {
+	n := len(s)
+	if n == 0 || s[0] == '/' || s[n-1] == '/' {
+		return false
+	}
+	start := 0
+	for i := 0; i < n; i++ {
+		if s[i] == '/' {
+			seg := s[start:i]
+			if len(seg) == 0 || seg == "." || seg == ".." {
+				return false
+			}
+			start = i + 1
+		}
+	}
+	seg := s[start:]
+	return seg != "." && seg != ".."
 }
 
 // cleanName normalizes a tar entry name to the model's path form:
@@ -64,7 +103,27 @@ func newDirNode(e *Entry) *node {
 // to detect instead of being silently absorbed by a root-anchored
 // clean. The empty name and "/" clean to ".".
 func cleanName(name string) string {
-	return path.Clean(strings.TrimLeft(name, "/"))
+	for len(name) > 0 && name[0] == '/' {
+		name = name[1:]
+	}
+	if len(name) == 0 || name == "." || name == "./" {
+		return "."
+	}
+	if isCleanRelPath(name) {
+		return name
+	}
+	if len(name) > 2 && name[0] == '.' && name[1] == '/' && isCleanRelPath(name[2:]) {
+		return name[2:]
+	}
+	return path.Clean(name)
+}
+
+func splitDirBase(name string) (dir, base string) {
+	i := strings.LastIndexByte(name, '/')
+	if i < 0 {
+		return ".", name
+	}
+	return name[:i], name[i+1:]
 }
 
 // escapes reports whether a cleaned name points above the image root
@@ -86,14 +145,27 @@ func metaType(flag byte) bool {
 // Unify resolves a stack of layers, ordered base to top, into the
 // unified view (docs/specs/layer-semantics.md).
 func Unify(layers []Layer) (*View, error) {
-	root := newDirNode(nil)
+	totalEntries := 0
+	maxLayerLen := 0
+	for _, l := range layers {
+		totalEntries += len(l)
+		if len(l) > maxLayerLen {
+			maxLayerLen = len(l)
+		}
+	}
+
+	nodes := make([]node, 1, totalEntries+1)
+	nodes[0] = node{layerIdx: layerNone, children: map[string]int{}}
+	var staged []Entry
+	cleaned := make([]string, maxLayerLen)
 
 	for li, l := range layers {
 		// Pass 1 — whiteout markers, applied to the state built from
 		// lower layers only. Content entries of this same layer are
 		// invisible here, which is what makes whiteout application
 		// independent of tar order.
-		for _, e := range l {
+		for ei := range l {
+			e := &l[ei]
 			if metaType(e.Header.Typeflag) {
 				continue
 			}
@@ -101,18 +173,15 @@ func Unify(layers []Layer) (*View, error) {
 			if escapes(name) || len(name) > maxNameLen {
 				return nil, fmt.Errorf("layer %d entry %q: %w", li, e.Header.Name, ErrPathEscape)
 			}
-			dir, base := path.Split(name)
-			dir = strings.TrimSuffix(dir, "/")
-			if dir == "" {
-				dir = "."
-			}
-			if base == opaqueMarker {
-				if d := lookupNode(root, dir); d != nil && d.isDir() {
-					d.children = map[string]*node{}
-				}
+			cleaned[ei] = name
+			dir, base := splitDirBase(name)
+			if !strings.HasPrefix(base, whiteoutPrefix) {
 				continue
 			}
-			if !strings.HasPrefix(base, whiteoutPrefix) {
+			if base == opaqueMarker {
+				if dIdx := lookupNode(nodes, dir); dIdx >= 0 && nodes[dIdx].isDir() {
+					clear(nodes[dIdx].children)
+				}
 				continue
 			}
 			target := base[len(whiteoutPrefix):]
@@ -120,60 +189,79 @@ func Unify(layers []Layer) (*View, error) {
 			if target == "" || target == "." || target == ".." || strings.HasPrefix(target, whiteoutPrefix) {
 				continue
 			}
-			if d := lookupNode(root, dir); d != nil && d.isDir() {
-				delete(d.children, target)
+			if dIdx := lookupNode(nodes, dir); dIdx >= 0 && nodes[dIdx].isDir() {
+				delete(nodes[dIdx].children, target)
 			}
 		}
 
 		// Pass 2 — content entries in tar order. Later entries
 		// overwrite earlier ones (sequential-extraction semantics).
-		for _, e := range l {
+		for ei := range l {
+			e := &l[ei]
 			if metaType(e.Header.Typeflag) {
 				continue
 			}
-			name := cleanName(e.Header.Name)
-			base := path.Base(name)
+			name := cleaned[ei]
+			_, base := splitDirBase(name)
 			if strings.HasPrefix(base, whiteoutPrefix) {
 				continue // marker, already applied in pass 1
 			}
 			if reservedComponent(name) {
 				continue // unrepresentable path: inert (REQ-unify-clean)
 			}
-			if e.Header.Typeflag == 0 { // legacy regular-file flag
-				e.Header.Typeflag = tar.TypeReg
+			tf := e.Header.Typeflag
+			if tf == 0 { // legacy regular-file flag
+				tf = tar.TypeReg
 			}
-			isDir := e.Header.Typeflag == tar.TypeDir
+			isDir := tf == tar.TypeDir
 
 			if name == "." {
 				if !isDir {
 					return nil, fmt.Errorf("layer %d entry %q: non-directory at the image root: %w", li, e.Header.Name, ErrPathEscape)
 				}
-				e.Header.Name = "."
-				root.entry = &e
+				if e.Header.Name == "." && e.Header.Typeflag == tar.TypeDir {
+					nodes[0].layerIdx = li
+					nodes[0].entryIdx = ei
+				} else {
+					ec := *e
+					ec.Header.Name = "."
+					ec.Header.Typeflag = tar.TypeDir
+					nodes[0].layerIdx = layerStaged
+					nodes[0].entryIdx = len(staged)
+					staged = append(staged, ec)
+				}
 				continue
 			}
 
-			parent := root
-			components := strings.Split(name, "/")
+			parentIdx := 0
+			rem := name
 			discarded := false
-			for _, c := range components[:len(components)-1] {
-				child, ok := parent.children[c]
+			for {
+				slash := strings.IndexByte(rem, '/')
+				if slash < 0 {
+					break
+				}
+				c := rem[:slash]
+				rem = rem[slash+1:]
+				childIdx, ok := nodes[parentIdx].children[c]
 				if !ok {
-					child = newDirNode(nil) // implied directory
-					parent.children[c] = child
-				} else if !child.isDir() {
+					childIdx = len(nodes)
+					nodes = append(nodes, node{layerIdx: layerNone, children: map[string]int{}})
+					nodes[parentIdx].children[c] = childIdx
+				} else if !nodes[childIdx].isDir() {
 					// Ancestor is a non-directory: the entry is
 					// discarded (REQ-unify-clean).
 					discarded = true
 					break
 				}
-				parent = child
+				parentIdx = childIdx
 			}
 			if discarded {
 				continue
 			}
 
-			if e.Header.Typeflag == tar.TypeLink {
+			srcLayer, srcEntry := li, ei
+			if tf == tar.TypeLink {
 				// Hardlinks resolve at their own position, like
 				// os.Link at extraction time. The captured content
 				// identity rides the entry (REQ-unify-hardlink).
@@ -181,107 +269,198 @@ func Unify(layers []Layer) (*View, error) {
 				if target == name {
 					continue // self-link: linking to one's own inode is a no-op
 				}
-				tn := lookupNode(root, target)
-				if tn == nil || tn.entry == nil ||
-					(tn.entry.Header.Typeflag != tar.TypeReg && tn.entry.Header.Typeflag != tar.TypeLink) {
+				tnIdx := lookupNode(nodes, target)
+				if tnIdx < 0 || nodes[tnIdx].layerIdx == layerNone {
 					continue // unresolvable link: omitted
 				}
-				e.Digest = tn.entry.Digest
-				e.Header.Size = tn.entry.Header.Size
+				var te *Entry
+				if nodes[tnIdx].layerIdx == layerStaged {
+					te = &staged[nodes[tnIdx].entryIdx]
+				} else {
+					te = &layers[nodes[tnIdx].layerIdx][nodes[tnIdx].entryIdx]
+				}
+				if te.Header.Typeflag != tar.TypeReg && te.Header.Typeflag != tar.TypeLink {
+					continue // unresolvable link: omitted
+				}
+				ec := *e
+				ec.Digest = te.Digest
+				ec.Header.Size = te.Header.Size
 				// A hardlink shares its target's inode, so the
 				// inode attributes are the target's, not the link
 				// header's.
-				e.Header.Mode = tn.entry.Header.Mode
-				e.Header.Uid = tn.entry.Header.Uid
-				e.Header.Gid = tn.entry.Header.Gid
-				e.Header.Uname = tn.entry.Header.Uname
-				e.Header.Gname = tn.entry.Header.Gname
-				e.Header.ModTime = tn.entry.Header.ModTime
-				e.Header.AccessTime = tn.entry.Header.AccessTime
-				e.Header.ChangeTime = tn.entry.Header.ChangeTime
-				e.Header.Xattrs = tn.entry.Header.Xattrs //nolint:staticcheck // carried for legacy producers
-				e.Header.PAXRecords = tn.entry.Header.PAXRecords
-				e.Header.Linkname = target
+				ec.Header.Mode = te.Header.Mode
+				ec.Header.Uid = te.Header.Uid
+				ec.Header.Gid = te.Header.Gid
+				ec.Header.Uname = te.Header.Uname
+				ec.Header.Gname = te.Header.Gname
+				ec.Header.ModTime = te.Header.ModTime
+				ec.Header.AccessTime = te.Header.AccessTime
+				ec.Header.ChangeTime = te.Header.ChangeTime
+				ec.Header.Xattrs = te.Header.Xattrs //nolint:staticcheck // carried for legacy producers
+				ec.Header.PAXRecords = te.Header.PAXRecords
+				ec.Header.Linkname = target
+				ec.Header.Name = name
+				srcLayer = layerStaged
+				srcEntry = len(staged)
+				staged = append(staged, ec)
+			} else if e.Header.Name != name || e.Header.Typeflag == 0 {
+				ec := *e
+				ec.Header.Typeflag = tf
+				ec.Header.Name = name
+				srcLayer = layerStaged
+				srcEntry = len(staged)
+				staged = append(staged, ec)
 			}
 
-			e.Header.Name = name
-			existing := parent.children[base]
+			existingIdx, hasExisting := nodes[parentIdx].children[base]
 			switch {
-			case isDir && existing != nil && existing.isDir():
+			case isDir && hasExisting && nodes[existingIdx].isDir():
 				// Directory over directory: attributes update,
 				// children survive.
-				existing.entry = &e
+				nodes[existingIdx].layerIdx = srcLayer
+				nodes[existingIdx].entryIdx = srcEntry
 			case isDir:
-				parent.children[base] = newDirNode(&e)
+				nIdx := len(nodes)
+				nodes = append(nodes, node{layerIdx: srcLayer, entryIdx: srcEntry, children: map[string]int{}})
+				nodes[parentIdx].children[base] = nIdx
 			default:
 				// Non-directory placement replaces whatever was
 				// there, subtree included.
-				parent.children[base] = &node{entry: &e}
+				nIdx := len(nodes)
+				nodes = append(nodes, node{layerIdx: srcLayer, entryIdx: srcEntry})
+				nodes[parentIdx].children[base] = nIdx
 			}
 		}
 	}
 
-	return buildView(root), nil
+	return buildView(layers, nodes, staged), nil
 }
 
-func lookupNode(root *node, name string) *node {
+func lookupNode(nodes []node, name string) int {
 	if name == "." {
-		return root
+		return 0
 	}
-	n := root
-	for c := range strings.SplitSeq(name, "/") {
-		if !n.isDir() {
-			return nil
+	cur := 0
+	for {
+		if !nodes[cur].isDir() {
+			return -1
 		}
-		child, ok := n.children[c]
+		slash := strings.IndexByte(name, '/')
+		var c string
+		if slash < 0 {
+			c = name
+		} else {
+			c = name[:slash]
+		}
+		childIdx, ok := nodes[cur].children[c]
 		if !ok {
-			return nil
+			return -1
 		}
-		n = child
+		cur = childIdx
+		if slash < 0 {
+			return cur
+		}
+		name = name[slash+1:]
 	}
-	return n
 }
 
-func buildView(root *node) *View {
-	var entries []Entry
-	if root.entry != nil {
-		entries = append(entries, *root.entry)
+type viewRef struct {
+	name     string
+	layerIdx int
+	entryIdx int
+}
+
+func nodeEntryName(layers []Layer, staged []Entry, n *node) string {
+	if n.layerIdx == layerStaged {
+		return staged[n.entryIdx].Header.Name
 	}
-	var walk func(prefix string, n *node)
-	walk = func(prefix string, n *node) {
-		for name, child := range n.children {
-			full := name
-			if prefix != "" {
-				full = prefix + "/" + name
+	return layers[n.layerIdx][n.entryIdx].Header.Name
+}
+
+func buildView(layers []Layer, nodes []node, staged []Entry) *View {
+	count := 0
+	if nodes[0].layerIdx != layerNone {
+		count++
+	}
+	var countWalk func(idx int)
+	countWalk = func(idx int) {
+		for _, childIdx := range nodes[idx].children {
+			child := &nodes[childIdx]
+			if child.layerIdx != layerNone || child.isDir() {
+				count++
 			}
+			if child.isDir() {
+				countWalk(childIdx)
+			}
+		}
+	}
+	countWalk(0)
+
+	// Sort compact viewRef records rather than full tar.Header-bearing
+	// Entry structs, then copy each surviving entry once into its final
+	// sorted slot.
+	refs := make([]viewRef, 0, count)
+	if nodes[0].layerIdx != layerNone {
+		refs = append(refs, viewRef{
+			name:     nodeEntryName(layers, staged, &nodes[0]),
+			layerIdx: nodes[0].layerIdx,
+			entryIdx: nodes[0].entryIdx,
+		})
+	}
+	var walk func(prefix string, idx int)
+	walk = func(prefix string, idx int) {
+		for name, childIdx := range nodes[idx].children {
+			child := &nodes[childIdx]
 			switch {
-			case child.entry != nil:
+			case child.layerIdx != layerNone:
 				// The placement site already wrote the cleaned full
 				// path. A second write here would be a redundant
 				// source that could silently disagree.
-				entries = append(entries, *child.entry)
+				full := nodeEntryName(layers, staged, child)
+				refs = append(refs, viewRef{
+					name:     full,
+					layerIdx: child.layerIdx,
+					entryIdx: child.entryIdx,
+				})
+				if child.isDir() {
+					walk(full, childIdx)
+				}
 			case child.isDir():
-				// Implied directory: extraction made it real, so
-				// the view carries it as a synthesized plain
-				// directory (REQ-unify-sorted).
-				entries = append(entries, Entry{Header: tar.Header{
-					Name:     full,
-					Typeflag: tar.TypeDir,
-					Mode:     0o755,
-				}})
-			}
-			if child.isDir() {
-				walk(full, child)
+				full := name
+				if prefix != "" {
+					full = prefix + "/" + name
+				}
+				refs = append(refs, viewRef{
+					name:     full,
+					layerIdx: layerNone,
+				})
+				walk(full, childIdx)
 			}
 		}
 	}
-	walk("", root)
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].Header.Name < entries[j].Header.Name
+	walk("", 0)
+	slices.SortFunc(refs, func(a, b viewRef) int {
+		return cmp.Compare(a.name, b.name)
 	})
-	index := make(map[string]int, len(entries))
-	for i := range entries {
-		index[entries[i].Header.Name] = i
+	entries := make([]Entry, len(refs))
+	index := make(map[string]int, len(refs))
+	for i, r := range refs {
+		switch r.layerIdx {
+		case layerNone:
+			// Implied directory: extraction made it real, so the view
+			// carries it as a synthesized plain directory
+			// (REQ-unify-sorted).
+			entries[i] = Entry{Header: tar.Header{
+				Name:     r.name,
+				Typeflag: tar.TypeDir,
+				Mode:     0o755,
+			}}
+		case layerStaged:
+			entries[i] = staged[r.entryIdx]
+		default:
+			entries[i] = layers[r.layerIdx][r.entryIdx]
+		}
+		index[r.name] = i
 	}
 	return &View{entries: entries, index: index}
 }

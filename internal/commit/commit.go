@@ -17,13 +17,15 @@ package commit
 import (
 	"archive/tar"
 	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"path"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -50,51 +52,69 @@ func Layer(base *layer.View, up *upper.State, w io.Writer) error {
 		hdr  tar.Header
 		src  string // host path for file content ("" for none)
 	}
-	var out []emission
+	out := make([]emission, 0, len(up.Entries)+len(up.Whiteouts)+len(up.Opaque)+1)
 	emit := func(p string, hdr tar.Header, src string) {
 		hdr.Name = p
 		hdr.Format = tar.FormatPAX
 		out = append(out, emission{path: p, hdr: hdr, src: src})
 	}
 
-	// Per-commit caches avoid re-evaluating entryDiffers across hardlink
-	// group checks and emission, and avoid hashing a shared hardlinked
-	// upper inode more than once.
-	fileHashes := map[uint64]string{}
-	diffMemo := map[string]bool{}
-	differs := func(p string) bool {
-		if d, ok := diffMemo[p]; ok {
-			return d
-		}
-		d := entryDiffers(base, up, p, fileHashes)
-		diffMemo[p] = d
-		return d
-	}
-
+	var scratch commitScratch
 	// Hardlink groups: paths sharing an upper inode with more than
 	// one member emit as one content entry (sorted-first) plus link
 	// entries (REQ-writable-hardlink).
-	groups := map[uint64][]string{}
+	var groups map[uint64][]string
 	for p, e := range up.Entries {
 		if e.Kind == upper.KindFile && !e.StandIn && e.Nlink > 1 {
+			if groups == nil {
+				groups = map[uint64][]string{}
+			}
 			groups[e.Ino] = append(groups[e.Ino], p)
 		}
 	}
-	linkTarget := map[string]string{} // member path -> sorted-first path
-	groupEmits := map[string]bool{}   // sorted-first paths force-emitted
+
+	// Per-commit caches avoid re-evaluating entryDiffers across hardlink
+	// group checks and emission, and avoid hashing a shared hardlinked
+	// upper inode more than once. Allocate them only when hardlink
+	// groups exist.
+	var fileHashes map[uint64]string
+	var diffMemo map[string]bool
+	if len(groups) > 0 {
+		fileHashes = map[uint64]string{}
+		diffMemo = map[string]bool{}
+	}
+	differs := func(p string, e upper.Entry) bool {
+		if diffMemo != nil {
+			if d, ok := diffMemo[p]; ok {
+				return d
+			}
+		}
+		d := entryDiffers(base, up, p, e, fileHashes, &scratch)
+		if diffMemo != nil {
+			diffMemo[p] = d
+		}
+		return d
+	}
+
+	var linkTarget map[string]string // member path -> sorted-first path
+	var groupEmits map[string]bool   // sorted-first paths force-emitted
 	for _, members := range groups {
 		if len(members) < 2 {
 			continue
 		}
-		sort.Strings(members)
+		slices.Sort(members)
 		anyDiffers := false
 		for _, p := range members {
-			if differs(p) {
+			if differs(p, up.Entries[p]) {
 				anyDiffers = true
 			}
 		}
 		if !anyDiffers {
 			continue
+		}
+		if linkTarget == nil {
+			linkTarget = map[string]string{}
+			groupEmits = map[string]bool{}
 		}
 		first := members[0]
 		groupEmits[first] = true
@@ -191,20 +211,20 @@ func Layer(base *layer.View, up *upper.State, w io.Writer) error {
 			// (REQ-writable-commit).
 			continue
 		}
-		if _, isLink := linkTarget[p]; isLink {
+		if target, isLink := linkTarget[p]; isLink {
 			// Link members: emitted iff they differ (or their group
 			// forced), as TypeLink onto the sorted-first path.
-			if !differs(p) && !groupEmits[linkTarget[p]] {
+			if !differs(p, e) && !groupEmits[target] {
 				continue
 			}
 			hdr := headerFor(e)
 			hdr.Typeflag = tar.TypeLink
-			hdr.Linkname = linkTarget[p]
+			hdr.Linkname = target
 			hdr.Size = 0
 			emit(p, hdr, "")
 			continue
 		}
-		if !groupEmits[p] && !differs(p) {
+		if !groupEmits[p] && !differs(p, e) {
 			continue
 		}
 		hdr := headerFor(e)
@@ -225,8 +245,9 @@ func Layer(base *layer.View, up *upper.State, w io.Writer) error {
 		emit("./", hdr, "")
 	}
 
-	sort.Slice(out, func(i, j int) bool { return out[i].path < out[j].path })
-	for _, em := range out {
+	slices.SortFunc(out, func(a, b emission) int { return cmp.Compare(a.path, b.path) })
+	for i := range out {
+		em := &out[i]
 		if err := tw.WriteHeader(&em.hdr); err != nil {
 			return err
 		}
@@ -235,7 +256,10 @@ func Layer(base *layer.View, up *upper.State, w io.Writer) error {
 			if err != nil {
 				return err
 			}
-			if _, err := io.Copy(tw, f); err != nil {
+			if scratch.buf == nil {
+				scratch.buf = make([]byte, 32*1024)
+			}
+			if err := copyFileBuf(tw, f, scratch.buf); err != nil {
 				f.Close()
 				return fmt.Errorf("commit: entry %q: %w", em.hdr.Name, err)
 			}
@@ -276,7 +300,7 @@ func headerFor(e upper.Entry) tar.Header {
 		hdr.Devminor = int64(e.Rdev.Minor)
 	}
 	if len(e.Xattrs) > 0 {
-		hdr.PAXRecords = map[string]string{}
+		hdr.PAXRecords = make(map[string]string, len(e.Xattrs))
 		for k, v := range e.Xattrs {
 			hdr.PAXRecords["SCHILY.xattr."+k] = v
 		}
@@ -288,8 +312,7 @@ func headerFor(e upper.Entry) tar.Header {
 // differently from the base entry at p — kind, content, target,
 // device, mode, ownership, mtime, or xattrs (REQ-writable-commit's
 // emit-iff-differs).
-func entryDiffers(base *layer.View, up *upper.State, p string, fileHashes map[uint64]string) bool {
-	e := up.Entries[p]
+func entryDiffers(base *layer.View, up *upper.State, p string, e upper.Entry, fileHashes map[uint64]string, scratch *commitScratch) bool {
 	if e.Kind == upper.KindSocket {
 		return false // sockets never commit (headerFor)
 	}
@@ -329,24 +352,24 @@ func entryDiffers(base *layer.View, up *upper.State, p string, fileHashes map[ui
 		if be.Header.Size != e.Size {
 			return true
 		}
-		var (
-			sum string
-			err error
-		)
-		if !e.StandIn && e.Ino != 0 && e.Nlink > 1 {
-			if cached, ok := fileHashes[e.Ino]; ok {
-				sum = cached
-			} else {
-				sum, err = hashFile(e.HostPath)
-				if err == nil {
-					fileHashes[e.Ino] = sum
+		if !e.StandIn && e.Ino != 0 && e.Nlink > 1 && fileHashes != nil {
+			sum, ok := fileHashes[e.Ino]
+			if !ok {
+				var err error
+				sum, err = scratch.hashFile(e.HostPath)
+				if err != nil {
+					return true
 				}
+				fileHashes[e.Ino] = sum
+			}
+			if sum != be.Digest.Hex {
+				return true
 			}
 		} else {
-			sum, err = hashFile(e.HostPath)
-		}
-		if err != nil || sum != be.Digest.Hex {
-			return true
+			same, err := scratch.fileDigestEquals(e.HostPath, be.Digest.Hex)
+			if err != nil || !same {
+				return true
+			}
 		}
 	case upper.KindSymlink:
 		if be.Header.Linkname != e.Target {
@@ -418,17 +441,77 @@ func xattrsEqual(a, b map[string]string) bool {
 	return true
 }
 
-func hashFile(p string) (string, error) {
+type commitScratch struct {
+	h      hash.Hash
+	buf    []byte
+	sum    [sha256.Size]byte
+	hexBuf [sha256.Size * 2]byte
+}
+
+// copyFileBuf streams f into dst using buf directly. Unlike
+// io.CopyBuffer, it never dispatches to (*os.File).WriteTo (which
+// ignores the caller's buffer and allocates a fresh 32 KiB buffer per
+// non-file destination).
+func copyFileBuf(dst io.Writer, f *os.File, buf []byte) error {
+	for {
+		nr, rerr := f.Read(buf)
+		if nr > 0 {
+			nw, werr := dst.Write(buf[:nr])
+			if werr != nil {
+				return werr
+			}
+			if nw != nr {
+				return io.ErrShortWrite
+			}
+		}
+		if rerr != nil {
+			if rerr == io.EOF {
+				return nil
+			}
+			return rerr
+		}
+	}
+}
+
+func (s *commitScratch) hashFileSum(p string) error {
 	f, err := os.Open(p)
 	if err != nil {
-		return "", err
+		return err
 	}
 	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
+	if s.h == nil {
+		s.h = sha256.New()
+	} else {
+		s.h.Reset()
+	}
+	if s.buf == nil {
+		s.buf = make([]byte, 32*1024)
+	}
+	if err := copyFileBuf(s.h, f, s.buf); err != nil {
+		return err
+	}
+	s.h.Sum(s.sum[:0])
+	return nil
+}
+
+func (s *commitScratch) hashFile(p string) (string, error) {
+	if err := s.hashFileSum(p); err != nil {
 		return "", err
 	}
-	return hex.EncodeToString(h.Sum(nil)), nil
+	return hex.EncodeToString(s.sum[:]), nil
+}
+
+func (s *commitScratch) fileDigestEquals(p, wantHex string) (bool, error) {
+	if err := s.hashFileSum(p); err != nil {
+		return false, err
+	}
+	hex.Encode(s.hexBuf[:], s.sum[:])
+	return string(s.hexBuf[:]) == wantHex, nil
+}
+
+func hashFile(p string) (string, error) {
+	var s commitScratch
+	return s.hashFile(p)
 }
 
 // ancestorOccluded is upper.State.AncestorOccluded — the shared
@@ -442,10 +525,16 @@ func ancestorOccluded(up *upper.State, p string) bool {
 func baseHasChildren(base *layer.View, dir string) bool {
 	prefix := dir + "/"
 	entries := base.Entries()
-	i := sort.Search(len(entries), func(i int) bool {
-		return entries[i].Header.Name >= prefix
-	})
-	return i < len(entries) && strings.HasPrefix(entries[i].Header.Name, prefix)
+	lo, hi := 0, len(entries)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if entries[mid].Header.Name < prefix {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo < len(entries) && strings.HasPrefix(entries[lo].Header.Name, prefix)
 }
 
 // LayerBytes is Layer into memory, plus the digest of the produced

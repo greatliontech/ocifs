@@ -53,7 +53,7 @@ func verify(ctx context.Context, root *os.Root, view *layer.View, allowChmod boo
 	}
 
 	entries := view.Entries()
-	expected := make(map[string]*layer.Entry, len(entries))
+	expected := make(map[string]int, len(entries))
 	var dotEntry *layer.Entry
 	for i := range entries {
 		e := &entries[i]
@@ -64,7 +64,7 @@ func verify(ctx context.Context, root *os.Root, view *layer.View, allowChmod boo
 			dotEntry = e
 			continue
 		}
-		expected[e.Header.Name] = e
+		expected[e.Header.Name] = i
 	}
 
 	rootInfo, err := root.Lstat(".")
@@ -86,7 +86,12 @@ func verify(ctx context.Context, root *os.Root, view *layer.View, allowChmod boo
 		}
 	}
 
-	visited := make(map[string]struct{}, len(expected))
+	scratch := &copyScratch{
+		h:   sha256.New(),
+		buf: make([]byte, 32*1024),
+	}
+	seen := make([]bool, len(entries))
+	seenCount := 0
 	var walkDir func(dir string, dirMode fs.FileMode) (retErr error)
 	walkDir = func(dir string, dirMode fs.FileMode) (retErr error) {
 		if err := ctx.Err(); err != nil {
@@ -142,12 +147,16 @@ func verify(ctx context.Context, root *os.Root, view *layer.View, allowChmod boo
 			if dir != "." {
 				rel = dir + "/" + rel
 			}
-			exp, ok := expected[rel]
+			idx, ok := expected[rel]
 			if !ok {
 				return fmt.Errorf("%w: unexpected entry %q", ErrDirtyExport, rel)
 			}
-			visited[rel] = struct{}{}
-			entryMode, err := verifyEntry(ctx, root, rel, exp, allowChmod)
+			if !seen[idx] {
+				seen[idx] = true
+				seenCount++
+			}
+			exp := &entries[idx]
+			entryMode, err := verifyEntry(ctx, root, rel, exp, allowChmod, scratch)
 			if err != nil {
 				return err
 			}
@@ -163,9 +172,9 @@ func verify(ctx context.Context, root *os.Root, view *layer.View, allowChmod boo
 	if err := walkDir(".", liveRootMode); err != nil {
 		return err
 	}
-	if len(visited) != len(expected) {
-		for rel := range expected {
-			if _, ok := visited[rel]; !ok {
+	if seenCount != len(expected) {
+		for rel, idx := range expected {
+			if !seen[idx] {
 				return fmt.Errorf("%w: missing entry %q", ErrDirtyExport, rel)
 			}
 		}
@@ -173,7 +182,7 @@ func verify(ctx context.Context, root *os.Root, view *layer.View, allowChmod boo
 	return nil
 }
 
-func verifyEntry(ctx context.Context, root *os.Root, rel string, exp *layer.Entry, allowChmod bool) (fs.FileMode, error) {
+func verifyEntry(ctx context.Context, root *os.Root, rel string, exp *layer.Entry, allowChmod bool, scratch *copyScratch) (fs.FileMode, error) {
 	fi, err := root.Lstat(rel)
 	if err != nil {
 		return 0, fmt.Errorf("%w: lstat %q: %v", ErrDirtyExport, rel, err)
@@ -238,14 +247,14 @@ func verifyEntry(ctx context.Context, root *os.Root, rel string, exp *layer.Entr
 				return 0, fmt.Errorf("%w: file %q mode %v, want %v", ErrDirtyExport, rel, fullMode, want)
 			}
 		}
-		return fullMode, verifyRootFileDigest(ctx, root, rel, exp.Header.Size, exp.Digest, fullMode, allowChmod)
+		return fullMode, verifyRootFileDigest(ctx, root, rel, exp.Header.Size, exp.Digest, fullMode, allowChmod, scratch)
 
 	default:
 		return 0, fmt.Errorf("%w: unsupported entry type %q for %q", ErrDirtyExport, exp.Header.Typeflag, rel)
 	}
 }
 
-func verifyRootFileDigest(ctx context.Context, root *os.Root, rel string, wantSize int64, want v1.Hash, fileMode fs.FileMode, allowChmod bool) (retErr error) {
+func verifyRootFileDigest(ctx context.Context, root *os.Root, rel string, wantSize int64, want v1.Hash, fileMode fs.FileMode, allowChmod bool, scratch *copyScratch) (retErr error) {
 	if want.Algorithm != "sha256" || want.Hex == "" {
 		return fmt.Errorf("%w: missing or unsupported sha256 digest %q for %q", ErrDirtyExport, want, rel)
 	}
@@ -265,27 +274,36 @@ func verifyRootFileDigest(ctx context.Context, root *os.Root, rel string, wantSi
 	}
 	defer f.Close()
 
-	h := sha256.New()
-	var total int64
+	h := scratch.h
+	h.Reset()
+	buf := scratch.buf
+	var total, sinceCheck int64
 	for {
-		if err := ctx.Err(); err != nil {
-			return err
+		if sinceCheck == 0 || sinceCheck >= copyChunk {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			sinceCheck = 0
 		}
-		n, err := io.CopyN(h, f, copyChunk)
-		total += n
-		if err != nil {
-			if err == io.EOF {
+		nr, rerr := f.Read(buf)
+		if nr > 0 {
+			_, _ = h.Write(buf[:nr])
+			total += int64(nr)
+			sinceCheck += int64(nr)
+		}
+		if rerr != nil {
+			if rerr == io.EOF {
 				break
 			}
-			return fmt.Errorf("%w: read %q: %v", ErrDirtyExport, rel, err)
+			return fmt.Errorf("%w: read %q: %v", ErrDirtyExport, rel, rerr)
 		}
 	}
 	if total != wantSize {
 		return fmt.Errorf("%w: %q read %d bytes, want %d", ErrDirtyExport, rel, total, wantSize)
 	}
-	gotHex := hex.EncodeToString(h.Sum(nil))
-	if gotHex != want.Hex {
-		return fmt.Errorf("%w: %q digest sha256:%s, want %s", ErrDirtyExport, rel, gotHex, want)
+	hex.Encode(scratch.hexBuf[:], h.Sum(scratch.sum[:0]))
+	if string(scratch.hexBuf[:]) != want.Hex {
+		return fmt.Errorf("%w: %q digest sha256:%s, want %s", ErrDirtyExport, rel, string(scratch.hexBuf[:]), want)
 	}
 	return nil
 }

@@ -4,6 +4,7 @@ package upper
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -773,5 +774,161 @@ func TestChmodOnFifoStoresNatively(t *testing.T) {
 	}
 	if st.Entries["p"].Mode != 0o644 {
 		t.Fatalf("fifo mode %o", st.Entries["p"].Mode)
+	}
+}
+
+func TestWalkRootPathFormsAndAncestorOccluded(t *testing.T) {
+	root, w := newUpper(t)
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Mkdir("a", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.PublishFile("a/f", strings.NewReader("hi"), 0o644, fixedTime, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Whiteout("a/gone"); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Opaque("a"); err != nil {
+		t.Fatal(err)
+	}
+
+	checkWalk := func(label, pathArg string) {
+		t.Helper()
+		st, err := Walk(pathArg)
+		if err != nil {
+			t.Fatalf("Walk(%s=%q): %v", label, pathArg, err)
+		}
+		if _, ok := st.Entries["a"]; !ok {
+			t.Fatalf("Walk(%s): missing entry a", label)
+		}
+		if _, ok := st.Entries["a/f"]; !ok {
+			t.Fatalf("Walk(%s): missing entry a/f", label)
+		}
+		if !st.Whiteouts["a/gone"] {
+			t.Fatalf("Walk(%s): missing whiteout a/gone", label)
+		}
+		if !st.Opaque["a"] {
+			t.Fatalf("Walk(%s): missing opaque a", label)
+		}
+	}
+
+	checkWalk("clean-abs", absRoot)
+	checkWalk("trailing-slash", absRoot+"/")
+
+	t.Chdir(filepath.Dir(absRoot))
+	relName := filepath.Base(absRoot)
+	checkWalk("rel", relName)
+	checkWalk("dot-rel", "./"+relName)
+
+	t.Chdir(absRoot)
+	checkWalk("dot", ".")
+	checkWalk("dot-slash", "./")
+
+	if _, err := Walk(""); err == nil {
+		t.Fatal("Walk('') unexpectedly succeeded")
+	}
+
+	// AncestorOccluded / OccludesBase edge cases.
+	empty := &State{}
+	if empty.OccludesBase("a/b") || empty.AncestorOccluded("a/b") {
+		t.Fatal("empty state occluded path")
+	}
+	st := &State{
+		Entries:   map[string]Entry{"op": {Path: "op", Kind: KindDir}},
+		Whiteouts: map[string]bool{"wh": true},
+		Opaque:    map[string]bool{"op": true, "dangling-op": true},
+	}
+	if !st.AncestorOccluded("wh/child") || !st.AncestorOccluded("wh//child") {
+		t.Fatal("whiteout ancestor did not occlude child")
+	}
+	if !st.AncestorOccluded("op/sub/leaf") {
+		t.Fatal("opaque ancestor with entry did not occlude descendant")
+	}
+	if st.AncestorOccluded("dangling-op/leaf") {
+		t.Fatal("opaque without Entries[d] must not occlude")
+	}
+	if st.AncestorOccluded("wh") || !st.OccludesBase("wh") {
+		t.Fatal("self whiteout semantics wrong")
+	}
+}
+
+func TestStatErrorsAndXattrERANGEGrowth(t *testing.T) {
+	root, w := newUpper(t)
+	if err := w.PublishFile("plain", strings.NewReader("ok"), 0o644, fixedTime, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := Stat(root, "missing"); err != nil || ok {
+		t.Fatalf("Stat(missing) = (ok=%v, err=%v), want (false, nil)", ok, err)
+	}
+	if _, ok, err := Stat(root, "plain/child"); err == nil || ok {
+		t.Fatalf("Stat(plain/child) = (ok=%v, err=%v), want ENOTDIR error", ok, err)
+	}
+	e, ok, err := Stat(root, "plain")
+	if err != nil || !ok || e.Kind != KindFile || e.Size != 2 {
+		t.Fatalf("Stat(plain) = (%+v, %v, %v)", e, ok, err)
+	}
+
+	// Exercise ERANGE buffer growth in both getXattrBuf (>256B value)
+	// and listXattrRaw (>1024B total NUL-terminated name list), followed
+	// by ordinary files reusing the grown scratch buffers during Walk.
+	if err := w.PublishFile("bigval", strings.NewReader("v"), 0o644, fixedTime, nil); err != nil {
+		t.Fatal(err)
+	}
+	bigVal := strings.Repeat("x", 400)
+	if err := unix.Lsetxattr(filepath.Join(root, "bigval"), "user.bigval", []byte(bigVal), 0); err != nil {
+		if errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.EOPNOTSUPP) {
+			t.Skip("filesystem does not support user xattrs")
+		}
+		t.Fatalf("set bigval xattr: %v", err)
+	}
+
+	if err := w.PublishFile("manynames", strings.NewReader("m"), 0o644, fixedTime, nil); err != nil {
+		t.Fatal(err)
+	}
+	manyPath := filepath.Join(root, "manynames")
+	wantNames := map[string]string{}
+	// 45 names of ~32 bytes each exceeds the initial 1024-byte listBuf.
+	for i := 0; i < 45; i++ {
+		name := fmt.Sprintf("user.erange_growth_attr_key_%03d", i)
+		val := fmt.Sprintf("v%03d", i)
+		if err := unix.Lsetxattr(manyPath, name, []byte(val), 0); err != nil {
+			if errors.Is(err, unix.ENOSPC) || errors.Is(err, unix.E2BIG) {
+				// Filesystem caps per-inode xattr space below 1.4 KiB; skip only the list growth arm.
+				wantNames = nil
+				break
+			}
+			t.Fatalf("set xattr %s: %v", name, err)
+		}
+		wantNames[name] = val
+	}
+
+	if err := w.PublishFile("zz_after", strings.NewReader("after"), 0o644, fixedTime, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := Walk(root)
+	if err != nil {
+		t.Fatalf("Walk: %v", err)
+	}
+	if got := st.Entries["bigval"].Xattrs["user.bigval"]; got != bigVal {
+		t.Fatalf("bigval xattr len=%d, want %d", len(got), len(bigVal))
+	}
+	if wantNames != nil {
+		gotMap := st.Entries["manynames"].Xattrs
+		if len(gotMap) != len(wantNames) {
+			t.Fatalf("manynames xattr count = %d, want %d", len(gotMap), len(wantNames))
+		}
+		for k, v := range wantNames {
+			if gotMap[k] != v {
+				t.Fatalf("manynames[%q] = %q, want %q", k, gotMap[k], v)
+			}
+		}
+	}
+	if st.Entries["zz_after"].Size != 5 || len(st.Entries["zz_after"].Xattrs) != 0 {
+		t.Fatalf("zz_after after scratch reuse = %+v", st.Entries["zz_after"])
 	}
 }

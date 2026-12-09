@@ -15,11 +15,34 @@ import (
 
 type binWriter struct{ buf []byte }
 
-func (w *binWriter) u64(v uint64)   { w.buf = binary.AppendUvarint(w.buf, v) }
-func (w *binWriter) i64(v int64)    { w.buf = binary.AppendVarint(w.buf, v) }
+func (w *binWriter) u64(v uint64) {
+	if v < 0x80 {
+		w.buf = append(w.buf, byte(v))
+		return
+	}
+	w.buf = binary.AppendUvarint(w.buf, v)
+}
+
+func (w *binWriter) i64(v int64) {
+	ux := uint64(v) << 1
+	if v < 0 {
+		ux = ^ux
+	}
+	if ux < 0x80 {
+		w.buf = append(w.buf, byte(ux))
+		return
+	}
+	w.buf = binary.AppendUvarint(w.buf, ux)
+}
+
 func (w *binWriter) byteVal(b byte) { w.buf = append(w.buf, b) }
 func (w *binWriter) str(s string) {
-	w.u64(uint64(len(s)))
+	n := uint64(len(s))
+	if n < 0x80 {
+		w.buf = append(w.buf, byte(n))
+	} else {
+		w.buf = binary.AppendUvarint(w.buf, n)
+	}
 	w.buf = append(w.buf, s...)
 }
 
@@ -28,9 +51,30 @@ const (
 	errBinTrailing  Error = "trailing bytes in bookkeeping record"
 )
 
-type binReader struct{ buf []byte }
+type binReader struct {
+	buf []byte
+	// raw optionally holds a single immutable copy of buf captured via
+	// internBacking. While non-empty, len(raw) >= len(buf) and
+	// raw[len(raw)-len(buf):] matches buf byte-for-byte, allowing str
+	// to slice decoded strings without per-field heap allocations while
+	// staying detached from borrowed transaction slices.
+	raw string
+}
+
+func (r *binReader) internBacking() {
+	if len(r.buf) > 0 {
+		r.raw = string(r.buf)
+	}
+}
 
 func (r *binReader) u64() (uint64, error) {
+	if len(r.buf) == 0 {
+		return 0, errBinTruncated
+	}
+	if b := r.buf[0]; b < 0x80 {
+		r.buf = r.buf[1:]
+		return uint64(b), nil
+	}
 	v, n := binary.Uvarint(r.buf)
 	if n <= 0 {
 		return 0, errBinTruncated
@@ -40,6 +84,17 @@ func (r *binReader) u64() (uint64, error) {
 }
 
 func (r *binReader) i64() (int64, error) {
+	if len(r.buf) == 0 {
+		return 0, errBinTruncated
+	}
+	if b := r.buf[0]; b < 0x80 {
+		r.buf = r.buf[1:]
+		x := int64(b >> 1)
+		if b&1 != 0 {
+			x = ^x
+		}
+		return x, nil
+	}
 	v, n := binary.Varint(r.buf)
 	if n <= 0 {
 		return 0, errBinTruncated
@@ -62,10 +117,19 @@ func (r *binReader) str() (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if n == 0 {
+		return "", nil
+	}
 	if uint64(len(r.buf)) < n {
 		return "", errBinTruncated
 	}
-	s := string(r.buf[:n])
+	var s string
+	if r.raw != "" {
+		start := len(r.raw) - len(r.buf)
+		s = r.raw[start : start+int(n)]
+	} else {
+		s = string(r.buf[:n])
+	}
 	r.buf = r.buf[n:]
 	return s, nil
 }

@@ -3,11 +3,11 @@
 package upper
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
-	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -15,6 +15,15 @@ import (
 
 	"golang.org/x/sys/unix"
 )
+
+type xattrScratch struct {
+	listBuf []byte
+	valBuf  []byte
+}
+
+func hasPrefixString(b []byte, prefix string) bool {
+	return len(b) >= len(prefix) && string(b[:len(prefix)]) == prefix
+}
 
 // Walk reads the dialect tree at root into its abstract state
 // (REQ-writable-dialect). Reserved temporaries are ignored — they
@@ -30,22 +39,42 @@ func Walk(root string) (*State, error) {
 		Whiteouts: map[string]bool{},
 		Opaque:    map[string]bool{},
 	}
+	cleanRoot := filepath.Clean(root)
+	prefix := cleanRoot + "/"
+	if cleanRoot == "/" {
+		prefix = "/"
+	}
+	scratch := xattrScratch{
+		listBuf: make([]byte, 1024),
+		valBuf:  make([]byte, 256),
+	}
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		rel, err := filepath.Rel(root, p)
-		if err != nil {
-			return err
+		var rel string
+		switch {
+		case p == root:
+			return nil
+		case cleanRoot == ".":
+			rel = p
+		case strings.HasPrefix(p, prefix):
+			rel = p[len(prefix):]
+		default:
+			var rerr error
+			rel, rerr = filepath.Rel(root, p)
+			if rerr != nil {
+				return rerr
+			}
 		}
-		rel = filepath.ToSlash(rel)
 		if rel == "." {
 			return nil
 		}
-		base := path.Base(rel)
-		dir := path.Dir(rel)
-		if dir == "." {
-			dir = ""
+		var dir, base string
+		if slash := strings.LastIndexByte(rel, '/'); slash < 0 {
+			base = rel
+		} else {
+			dir, base = rel[:slash], rel[slash+1:]
 		}
 
 		switch {
@@ -71,11 +100,15 @@ func Walk(root string) (*State, error) {
 			if d.IsDir() {
 				return fmt.Errorf("upper: whiteout marker %q is a directory — markers are files", rel)
 			}
-			st.Whiteouts[path.Join(dir, target)] = true
+			whPath := target
+			if dir != "" {
+				whPath = dir + "/" + target
+			}
+			st.Whiteouts[whPath] = true
 			return nil
 		}
 
-		e, err := readEntry(root, rel, p)
+		e, err := readEntry(rel, p, &scratch)
 		if err != nil {
 			return err
 		}
@@ -85,7 +118,7 @@ func Walk(root string) (*State, error) {
 	if err != nil {
 		return nil, err
 	}
-	r, err := StatRoot(root)
+	r, err := statRootWithScratch(root, &scratch)
 	if err != nil {
 		return nil, err
 	}
@@ -98,15 +131,34 @@ func Walk(root string) (*State, error) {
 // Machinery on the root without the record is damage — the provider
 // stamps the record before any other root machinery.
 func StatRoot(root string) (*Entry, error) {
-	names, err := listXattrs(root)
+	scratch := xattrScratch{
+		listBuf: make([]byte, 1024),
+		valBuf:  make([]byte, 256),
+	}
+	return statRootWithScratch(root, &scratch)
+}
+
+func statRootWithScratch(root string, scratch *xattrScratch) (*Entry, error) {
+	raw, err := listXattrRaw(root, &scratch.listBuf)
 	if err != nil {
 		return nil, err
 	}
 	machinery, recorded := false, false
-	for _, name := range names {
-		if strings.HasPrefix(name, XattrNS) {
+	for len(raw) > 0 {
+		var nameBytes []byte
+		if nul := bytes.IndexByte(raw, 0); nul >= 0 {
+			nameBytes = raw[:nul]
+			raw = raw[nul+1:]
+		} else {
+			nameBytes = raw
+			raw = nil
+		}
+		if len(nameBytes) == 0 {
+			continue
+		}
+		if hasPrefixString(nameBytes, XattrNS) {
 			machinery = true
-			if name == XattrOwner {
+			if string(nameBytes) == XattrOwner {
 				recorded = true
 			}
 		}
@@ -117,7 +169,7 @@ func StatRoot(root string) (*Entry, error) {
 	if !recorded {
 		return nil, fmt.Errorf("upper: root carries machinery without a root record — the provider never writes one")
 	}
-	e, err := readEntry(root, ".", root)
+	e, err := readEntry(".", root, scratch)
 	if err != nil {
 		return nil, err
 	}
@@ -133,13 +185,18 @@ func StatRoot(root string) (*Entry, error) {
 // REQ-proj-upper-truth). ok=false when no node exists at rel.
 func Stat(root, rel string) (Entry, bool, error) {
 	hostPath := filepath.Join(root, filepath.FromSlash(rel))
-	if _, err := os.Lstat(hostPath); err != nil {
+	var lst unix.Stat_t
+	if err := unix.Lstat(hostPath, &lst); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return Entry{}, false, nil
 		}
-		return Entry{}, false, err
+		return Entry{}, false, &os.PathError{Op: "lstat", Path: hostPath, Err: err}
 	}
-	e, err := readEntry(root, rel, hostPath)
+	scratch := xattrScratch{
+		listBuf: make([]byte, 1024),
+		valBuf:  make([]byte, 256),
+	}
+	e, err := readEntryStat(rel, hostPath, &lst, &scratch)
 	if err != nil {
 		return Entry{}, false, err
 	}
@@ -147,11 +204,15 @@ func Stat(root, rel string) (Entry, bool, error) {
 }
 
 // readEntry resolves one non-marker node into its presented truth.
-func readEntry(root, rel, hostPath string) (Entry, error) {
+func readEntry(rel, hostPath string, scratch *xattrScratch) (Entry, error) {
 	var lst unix.Stat_t
 	if err := unix.Lstat(hostPath, &lst); err != nil {
 		return Entry{}, &os.PathError{Op: "lstat", Path: hostPath, Err: err}
 	}
+	return readEntryStat(rel, hostPath, &lst, scratch)
+}
+
+func readEntryStat(rel, hostPath string, lst *unix.Stat_t, scratch *xattrScratch) (Entry, error) {
 	e := Entry{
 		Path:     rel,
 		Mode:     uint32(lst.Mode) & 0o7777,
@@ -191,13 +252,25 @@ func readEntry(root, rel, hostPath string) (Entry, error) {
 		return Entry{}, fmt.Errorf("upper: %q has host node type %#o the dialect never stores", rel, uint32(lst.Mode)&unix.S_IFMT)
 	}
 
-	names, err := listXattrs(hostPath)
+	raw, err := listXattrRaw(hostPath, &scratch.listBuf)
 	if err != nil {
 		return Entry{}, err
 	}
-	for _, name := range names {
-		if !strings.HasPrefix(name, XattrNS) {
-			val, err := getXattr(hostPath, name)
+	for len(raw) > 0 {
+		var nameBytes []byte
+		if nul := bytes.IndexByte(raw, 0); nul >= 0 {
+			nameBytes = raw[:nul]
+			raw = raw[nul+1:]
+		} else {
+			nameBytes = raw
+			raw = nil
+		}
+		if len(nameBytes) == 0 {
+			continue
+		}
+		name := string(nameBytes)
+		if !hasPrefixString(nameBytes, XattrNS) {
+			val, err := getXattrBuf(hostPath, name, &scratch.valBuf)
 			if err != nil {
 				return Entry{}, err
 			}
@@ -207,7 +280,7 @@ func readEntry(root, rel, hostPath string) (Entry, error) {
 			e.Xattrs[name] = val
 			continue
 		}
-		val, err := getXattr(hostPath, name)
+		val, err := getXattrBuf(hostPath, name, &scratch.valBuf)
 		if err != nil {
 			return Entry{}, err
 		}
@@ -309,14 +382,16 @@ func standInKind(v string) (Kind, error) {
 	return 0, fmt.Errorf("unknown stand-in kind %q", v)
 }
 
-// listXattrs returns the node's xattr names, tolerating filesystems
-// without xattr support (no names, not an error).
-func listXattrs(p string) ([]string, error) {
-	buf := make([]byte, 1024)
+// listXattrRaw returns the raw NUL-separated xattr name list in *buf,
+// growing *buf on ERANGE and tolerating filesystems without xattr support.
+func listXattrRaw(p string, buf *[]byte) ([]byte, error) {
+	if len(*buf) == 0 {
+		*buf = make([]byte, 1024)
+	}
 	for {
-		n, err := unix.Llistxattr(p, buf)
+		n, err := unix.Llistxattr(p, *buf)
 		if errors.Is(err, unix.ERANGE) {
-			buf = make([]byte, len(buf)*2)
+			*buf = make([]byte, len(*buf)*2)
 			continue
 		}
 		if errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.EOPNOTSUPP) {
@@ -325,27 +400,56 @@ func listXattrs(p string) ([]string, error) {
 		if err != nil {
 			return nil, &os.PathError{Op: "llistxattr", Path: p, Err: err}
 		}
-		var names []string
-		for _, s := range strings.Split(string(buf[:n]), "\x00") {
-			if s != "" {
-				names = append(names, s)
-			}
+		if n == 0 {
+			return nil, nil
 		}
-		return names, nil
+		return (*buf)[:n], nil
 	}
 }
 
-func getXattr(p, name string) (string, error) {
-	buf := make([]byte, 256)
+// listXattrs returns the node's xattr names, tolerating filesystems
+// without xattr support (no names, not an error).
+func listXattrs(p string) ([]string, error) {
+	buf := make([]byte, 1024)
+	raw, err := listXattrRaw(p, &buf)
+	if err != nil || len(raw) == 0 {
+		return nil, err
+	}
+	var names []string
+	for len(raw) > 0 {
+		var nameBytes []byte
+		if nul := bytes.IndexByte(raw, 0); nul >= 0 {
+			nameBytes = raw[:nul]
+			raw = raw[nul+1:]
+		} else {
+			nameBytes = raw
+			raw = nil
+		}
+		if len(nameBytes) > 0 {
+			names = append(names, string(nameBytes))
+		}
+	}
+	return names, nil
+}
+
+func getXattrBuf(p, name string, buf *[]byte) (string, error) {
+	if len(*buf) == 0 {
+		*buf = make([]byte, 256)
+	}
 	for {
-		n, err := unix.Lgetxattr(p, name, buf)
+		n, err := unix.Lgetxattr(p, name, *buf)
 		if errors.Is(err, unix.ERANGE) {
-			buf = make([]byte, len(buf)*2)
+			*buf = make([]byte, len(*buf)*2)
 			continue
 		}
 		if err != nil {
 			return "", &os.PathError{Op: "lgetxattr", Path: p + ":" + name, Err: err}
 		}
-		return string(buf[:n]), nil
+		return string((*buf)[:n]), nil
 	}
+}
+
+func getXattr(p, name string) (string, error) {
+	buf := make([]byte, 256)
+	return getXattrBuf(p, name, &buf)
 }

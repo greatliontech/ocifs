@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"os"
 	"time"
@@ -31,8 +32,24 @@ func layerKey(d v1.Hash) []byte {
 	return k
 }
 
+func encodedLayerCap(l layer.Layer) int {
+	size := 1 + binary.MaxVarintLen64
+	for i := range l {
+		h := &l[i].Header
+		size += 48 + len(h.Name) + len(h.Linkname) + len(h.Uname) + len(h.Gname) +
+			len(l[i].Digest.Algorithm) + len(l[i].Digest.Hex)
+		if len(h.PAXRecords) > 0 {
+			size += len(h.PAXRecords) * 64
+		}
+		if len(h.Xattrs) > 0 { //nolint:staticcheck // legacy producers round-trip
+			size += len(h.Xattrs) * 64 //nolint:staticcheck // legacy producers round-trip
+		}
+	}
+	return size
+}
+
 func encodeLayer(l layer.Layer) []byte {
-	w := &binWriter{}
+	w := &binWriter{buf: make([]byte, 0, encodedLayerCap(l))}
 	w.byteVal(layerIdxVersion)
 	w.u64(uint64(len(l)))
 	for i := range l {
@@ -85,9 +102,16 @@ func decodeLayer(data []byte) (layer.Layer, error) {
 	if n > uint64(len(r.buf))/21 {
 		return nil, errBinTruncated
 	}
-	l := make(layer.Layer, 0, n)
-	for i := uint64(0); i < n; i++ {
-		var e layer.Entry
+	l := make(layer.Layer, n)
+	if n > 0 {
+		// Copy the remaining payload into one immutable backing string
+		// so every decoded string field slices from it with zero
+		// per-string allocations while remaining detached from pando's
+		// borrowed transaction slice.
+		r.internBacking()
+	}
+	for i := range l {
+		e := &l[i]
 		h := &e.Header
 		if h.Typeflag, err = r.byteVal(); err != nil {
 			return nil, err
@@ -150,7 +174,6 @@ func decodeLayer(data []byte) (layer.Layer, error) {
 			return nil, err
 		}
 		e.Digest = v1.Hash{Algorithm: algo, Hex: hex}
-		l = append(l, e)
 	}
 	if err := r.done(); err != nil {
 		return nil, err

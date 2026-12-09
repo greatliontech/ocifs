@@ -524,3 +524,28 @@ func TestBaseHasChildrenBinarySearchEdgeCases(t *testing.T) {
 		t.Fatal("absent directory reported children")
 	}
 }
+
+func TestCommitSameSizeContentChangeAndRestoredElision(t *testing.T) {
+	base, err := layer.Unify([]layer.Layer{{
+		bfile("keep", "keep", 0o644, baseTime),
+		bfile("flip", "same", 0o644, baseTime),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, w := newUpperDir(t)
+	if err := w.PublishFile("keep", strings.NewReader("keep"), 0o644, baseTime, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.PublishFile("flip", strings.NewReader("diff"), 0o644, baseTime, nil); err != nil {
+		t.Fatal(err)
+	}
+	entries := tarEntries(t, mustLayer(t, base, root))
+	if _, ok := entries["keep"]; ok {
+		t.Fatal("restored equal-content file was emitted")
+	}
+	got, ok := entries["flip"]
+	if !ok || got.content != "diff" {
+		t.Fatalf("same-size modified file = (%+v, %v), want emitted with content %q", got, ok, "diff")
+	}
+}

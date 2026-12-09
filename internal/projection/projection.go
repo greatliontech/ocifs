@@ -17,11 +17,10 @@ package projection
 
 import (
 	"archive/tar"
-	"bytes"
 	"fmt"
 	"maps"
 	"path"
-	"sort"
+	"slices"
 	"strings"
 
 	v1 "github.com/google/go-containerregistry/pkg/v1"
@@ -117,7 +116,7 @@ type Capabilities struct {
 
 func (c Capabilities) compare(a, b string) int {
 	if c.Compare == nil {
-		return bytes.Compare([]byte(a), []byte(b))
+		return strings.Compare(a, b)
 	}
 	return c.Compare(a, b)
 }
@@ -187,15 +186,36 @@ func (e *Entry) At(i int) *Entry { return e.children[i] }
 func (e *Entry) Children() []*Entry { return e.children }
 
 // projection-internal: find the insertion/match position for name
-// under cmp. Children are sorted by cmp, so binary search applies.
+// under cmp (nil means byte order). Children are strictly ordered by
+// cmp, so binary search applies.
 func searchChildren(children []*Entry, name string, cmp func(a, b string) int) (int, bool) {
-	i := sort.Search(len(children), func(i int) bool {
-		return cmp(children[i].name, name) >= 0
-	})
-	if i < len(children) && cmp(children[i].name, name) == 0 {
-		return i, true
+	lo, hi := 0, len(children)
+	if cmp == nil {
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			c := children[mid].name
+			if c < name {
+				lo = mid + 1
+			} else if c > name {
+				hi = mid
+			} else {
+				return mid, true
+			}
+		}
+		return lo, false
 	}
-	return i, false
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		d := cmp(children[mid].name, name)
+		if d < 0 {
+			lo = mid + 1
+		} else if d > 0 {
+			hi = mid
+		} else {
+			return mid, true
+		}
+	}
+	return lo, false
 }
 
 // Projection is the immutable kernel state one mount serves.
@@ -226,7 +246,7 @@ func (p *Projection) Lookup(dir *Entry, name string) (*Entry, bool) {
 	if dir.kind != KindDir {
 		return nil, false
 	}
-	i, ok := searchChildren(dir.children, name, p.caps.compare)
+	i, ok := searchChildren(dir.children, name, p.caps.Compare)
 	if !ok {
 		return nil, false
 	}
@@ -237,10 +257,29 @@ func (p *Projection) Lookup(dir *Entry, name string) (*Entry, bool) {
 // after name — the resume position for an enumeration that last
 // returned name (REQ-proj-enumeration).
 func (p *Projection) Seek(dir *Entry, name string) int {
-	cmp := p.caps.compare
-	return sort.Search(len(dir.children), func(i int) bool {
-		return cmp(dir.children[i].name, name) > 0
-	})
+	children := dir.children
+	lo, hi := 0, len(children)
+	if cmp := p.caps.Compare; cmp == nil {
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if children[mid].name <= name {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		return lo
+	} else {
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if cmp(children[mid].name, name) <= 0 {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		return lo
+	}
 }
 
 // Report returns a copy of the projection report accumulated at
@@ -313,33 +352,45 @@ func syntheticDirHeader(name string) tar.Header {
 // earlier entry (the first in unified-view order wins,
 // REQ-proj-case), or containment inside an omitted directory.
 func New(view *layer.View, extraDirs []string, caps Capabilities) (*Projection, error) {
+	viewEntries := view.Entries()
 	p := &Projection{
 		caps: caps,
-		byID: make(map[ID]*Entry),
+		byID: make(map[ID]*Entry, len(viewEntries)+1+len(extraDirs)),
 	}
-	p.root = &Entry{
+	// Allocate the root plus every presented view entry from one
+	// contiguous arena whose capacity bounds the maximum possible
+	// placements (1 + len(viewEntries)), so pointers never move.
+	entryArena := make([]Entry, 1, len(viewEntries)+1)
+	entryArena[0] = Entry{
 		name:   ".",
 		path:   ".",
 		id:     RootID,
 		kind:   KindDir,
 		header: syntheticDirHeader("."),
 	}
+	p.root = &entryArena[0]
 
-	byPath := map[string]*Entry{".": p.root}
+	byPath := make(map[string]*Entry, len(viewEntries)+1)
+	byPath["."] = p.root
 	// omitted maps an omitted directory path to the reason its
 	// descendants inherit: containment inside an entry the backend
 	// does not present.
-	omitted := map[string]Reason{}
-	// viewKids records, per view directory, every child name with
-	// whether it is a non-directory — presented or not — so
-	// extra-directory conflicts are judged against the view under the
-	// backend comparator (api.md REQ-api-extra-dirs): the comparator
-	// is matrix-declared per backend, but within one comparator the
-	// outcome never depends on the capability set.
-	viewKids := map[string][]viewKid{}
+	var omitted map[string]Reason
+	// viewNonDirs records, per view directory, every non-directory
+	// child name — presented or not — only when extraDirs is non-empty,
+	// so extra-directory conflicts are judged against the view under
+	// the backend comparator (api.md REQ-api-extra-dirs): the
+	// comparator is matrix-declared per backend, but within one
+	// comparator the outcome never depends on the capability set.
+	hasExtras := len(extraDirs) > 0
+	var viewNonDirs map[string][]string
+	if hasExtras {
+		viewNonDirs = map[string][]string{}
+	}
 
 	nextViewID := viewIDBase
-	for _, ve := range view.Entries() {
+	for ei := range viewEntries {
+		ve := &viewEntries[ei]
 		// View names arrive cleaned (layer-semantics.md). The kernel
 		// trusts that contract and errors below when it is broken.
 		name := ve.Header.Name
@@ -353,19 +404,24 @@ func New(view *layer.View, extraDirs []string, caps Capabilities) (*Projection, 
 		id := nextViewID
 		nextViewID++
 
-		dir, base := path.Split(name)
-		dir = strings.TrimSuffix(dir, "/")
-		if dir == "" {
-			dir = "."
+		var dir, base string
+		if slash := strings.LastIndexByte(name, '/'); slash < 0 {
+			dir, base = ".", name
+		} else {
+			dir, base = name[:slash], name[slash+1:]
 		}
 
 		kind, ok := kindOf(&hdr)
 		if !ok {
-			viewKids[dir] = append(viewKids[dir], viewKid{name: base, nonDir: true})
+			if hasExtras {
+				viewNonDirs[dir] = append(viewNonDirs[dir], base)
+			}
 			p.report.add(name, ReasonKindUnknown, fmt.Sprintf("tar type %q", hdr.Typeflag))
 			continue
 		}
-		viewKids[dir] = append(viewKids[dir], viewKid{name: base, nonDir: kind != KindDir})
+		if hasExtras && kind != KindDir {
+			viewNonDirs[dir] = append(viewNonDirs[dir], base)
+		}
 		switch kind {
 		case KindCharDevice, KindBlockDevice:
 			// Every backend envelope presents devices as typed nodes
@@ -408,6 +464,9 @@ func New(view *layer.View, extraDirs []string, caps Capabilities) (*Projection, 
 		if caps.ValidName != nil && !caps.ValidName(base) {
 			p.report.add(name, ReasonNameUnrepresentable, "")
 			if kind == KindDir {
+				if omitted == nil {
+					omitted = map[string]Reason{}
+				}
 				omitted[name] = ReasonNameUnrepresentable
 			}
 			continue
@@ -415,21 +474,41 @@ func New(view *layer.View, extraDirs []string, caps Capabilities) (*Projection, 
 		if ok, reason := caps.supported(kind); !ok {
 			p.report.add(name, reason, "")
 			if kind == KindDir {
+				if omitted == nil {
+					omitted = map[string]Reason{}
+				}
 				omitted[name] = reason
 			}
 			continue
 		}
 
-		e := &Entry{
-			name:   base,
-			path:   name,
-			id:     id,
-			kind:   kind,
-			header: hdr,
-			digest: ve.Digest,
-			parent: parent,
+		// View entries arrive sorted in byte order, so under byte order
+		// (and most comparator-ordered inserts) the new child belongs
+		// at the tail in O(1) without binary search or slice shift.
+		n := len(parent.children)
+		var i int
+		var exists bool
+		if n == 0 {
+			i = 0
+		} else if caps.Compare == nil {
+			last := parent.children[n-1].name
+			if base > last {
+				i = n
+			} else if base == last {
+				i, exists = n-1, true
+			} else {
+				i, exists = searchChildren(parent.children, base, nil)
+			}
+		} else {
+			d := caps.Compare(parent.children[n-1].name, base)
+			if d < 0 {
+				i = n
+			} else if d == 0 {
+				i, exists = n-1, true
+			} else {
+				i, exists = searchChildren(parent.children, base, caps.Compare)
+			}
 		}
-		i, exists := searchChildren(parent.children, base, caps.compare)
 		if exists {
 			// Two view names collide under the backend comparator:
 			// the first entry in unified-view order won already
@@ -437,19 +516,40 @@ func New(view *layer.View, extraDirs []string, caps Capabilities) (*Projection, 
 			winner := parent.children[i]
 			p.report.add(name, ReasonCaseCollision, "collides with "+winner.path)
 			if kind == KindDir {
+				if omitted == nil {
+					omitted = map[string]Reason{}
+				}
 				omitted[name] = ReasonCaseCollision
 			}
 			continue
 		}
-		parent.children = append(parent.children, nil)
-		copy(parent.children[i+1:], parent.children[i:])
-		parent.children[i] = e
+
+		idx := len(entryArena)
+		entryArena = append(entryArena, Entry{
+			name:   base,
+			path:   name,
+			id:     id,
+			kind:   kind,
+			header: hdr,
+			digest: ve.Digest,
+			parent: parent,
+		})
+		e := &entryArena[idx]
+		if i == n {
+			parent.children = append(parent.children, e)
+		} else {
+			parent.children = append(parent.children, nil)
+			copy(parent.children[i+1:], parent.children[i:])
+			parent.children[i] = e
+		}
 		byPath[name] = e
 		p.byID[id] = e
 	}
 
-	if err := p.addExtraDirs(extraDirs, viewKids); err != nil {
-		return nil, err
+	if hasExtras {
+		if err := p.addExtraDirs(extraDirs, viewNonDirs); err != nil {
+			return nil, err
+		}
 	}
 
 	p.byID[RootID] = p.root
@@ -463,15 +563,7 @@ func New(view *layer.View, extraDirs []string, caps Capabilities) (*Projection, 
 // configuration projects the same IDs across remounts. A component
 // that exists as a non-directory is a configuration conflict, not an
 // omission.
-// viewKid is one view directory child as the view records it: the
-// base name and whether it is a non-directory, independent of what
-// any envelope presents.
-type viewKid struct {
-	name   string
-	nonDir bool
-}
-
-func (p *Projection) addExtraDirs(extraDirs []string, viewKids map[string][]viewKid) error {
+func (p *Projection) addExtraDirs(extraDirs []string, viewNonDirs map[string][]string) error {
 	dirs := make([]string, 0, len(extraDirs))
 	for _, d := range extraDirs {
 		clean := path.Clean(d)
@@ -493,7 +585,7 @@ func (p *Projection) addExtraDirs(extraDirs []string, viewKids map[string][]view
 		}
 		dirs = append(dirs, clean)
 	}
-	sort.Strings(dirs)
+	slices.Sort(dirs)
 
 	nextID := syntheticIDBase
 	for _, d := range dirs {
@@ -511,19 +603,19 @@ func (p *Projection) addExtraDirs(extraDirs []string, viewKids map[string][]view
 			// same configuration under every capability set, and a
 			// synthetic directory must never occupy an omitted view
 			// entry's name slot.
-			for _, k := range viewKids[cur.path] {
+			for _, nonDirName := range viewNonDirs[cur.path] {
 				// Unrepresentable view names are omitted, never
 				// presented, so they cannot conflict — and the
 				// platform comparator must not see them (it may
 				// reject bytes like NUL that the validator filters).
-				if p.caps.ValidName != nil && !p.caps.ValidName(k.name) {
+				if p.caps.ValidName != nil && !p.caps.ValidName(nonDirName) {
 					continue
 				}
-				if k.nonDir && p.caps.compare(k.name, part) == 0 {
-					return fmt.Errorf("extra directory %q: %q in %q exists as a non-directory in the view: %w", d, k.name, cur.path, ErrNotDir)
+				if p.caps.compare(nonDirName, part) == 0 {
+					return fmt.Errorf("extra directory %q: %q in %q exists as a non-directory in the view: %w", d, nonDirName, cur.path, ErrNotDir)
 				}
 			}
-			i, exists := searchChildren(cur.children, part, p.caps.compare)
+			i, exists := searchChildren(cur.children, part, p.caps.Compare)
 			if exists {
 				next := cur.children[i]
 				if next.kind != KindDir {

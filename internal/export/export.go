@@ -15,6 +15,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"io/fs"
 	"os"
@@ -86,6 +87,13 @@ func MaterializeVerified(ctx context.Context, root *os.Root, view *layer.View, b
 	return materialize(ctx, root, view, blobPath, true)
 }
 
+type copyScratch struct {
+	h      hash.Hash
+	buf    []byte
+	sum    [sha256.Size]byte
+	hexBuf [sha256.Size * 2]byte
+}
+
 func materialize(ctx context.Context, root *os.Root, view *layer.View, blobPath func(v1.Hash) string, verify bool) error {
 	// euid 0 includes user-namespace root: recorded ownership is
 	// applied natively there too, and a recorded id outside the
@@ -95,18 +103,11 @@ func materialize(ctx context.Context, root *os.Root, view *layer.View, blobPath 
 	// makes that id's half of the chown a no-op rather than an
 	// applied value.
 	privileged := os.Geteuid() == 0
-	// folded maps the case-folded spelling of every created path to
-	// its original: on a case-insensitive target two distinct view
-	// paths land on one filesystem entry, the second create fails
-	// EEXIST, and the export refuses naming both paths
-	// (REQ-export-fidelity).
-	folded := make(map[string]string, view.Len())
-	collide := func(name string, err error) error {
-		return collisionError(folded, name, err)
-	}
-	created := func(name string) {
-		if _, ok := folded[strings.ToLower(name)]; !ok {
-			folded[strings.ToLower(name)] = name
+	var scratch *copyScratch
+	if verify {
+		scratch = &copyScratch{
+			h:   sha256.New(),
+			buf: make([]byte, 32*1024),
 		}
 	}
 
@@ -126,11 +127,11 @@ func materialize(ctx context.Context, root *os.Root, view *layer.View, blobPath 
 		case tar.TypeDir:
 			// Mode applied in the reverse pass, after contents.
 			if err := root.Mkdir(name, 0o755); err != nil {
-				return collide(name, err)
+				return collisionError(entries[:i], nil, name, err)
 			}
 		case tar.TypeReg:
-			if err := copyBlob(ctx, root, name, e, blobPath, verify); err != nil {
-				return collide(name, err)
+			if err := copyBlob(ctx, root, name, e, blobPath, scratch); err != nil {
+				return collisionError(entries[:i], nil, name, err)
 			}
 			if err := applyFileAttrs(root, name, e, privileged); err != nil {
 				return err
@@ -144,7 +145,7 @@ func materialize(ctx context.Context, root *os.Root, view *layer.View, blobPath 
 			// targets are the consumer's to interpret inside their
 			// root (REQ-export-fidelity).
 			if err := root.Symlink(e.Header.Linkname, name); err != nil {
-				return collide(name, err)
+				return collisionError(entries[:i], nil, name, err)
 			}
 			if privileged {
 				if err := root.Lchown(name, e.Header.Uid, e.Header.Gid); err != nil {
@@ -159,7 +160,7 @@ func materialize(ctx context.Context, root *os.Root, view *layer.View, blobPath 
 			}
 		case tar.TypeFifo:
 			if err := mkfifo(root, name); err != nil {
-				return collide(name, err)
+				return collisionError(entries[:i], nil, name, err)
 			}
 			if err := applyFileAttrs(root, name, e, privileged); err != nil {
 				return err
@@ -171,7 +172,6 @@ func materialize(ctx context.Context, root *os.Root, view *layer.View, blobPath 
 		default:
 			return fmt.Errorf("entry %q has unsupported type %q", name, e.Header.Typeflag)
 		}
-		created(name)
 	}
 
 	// A deferred link's target may itself be a deferred link — the
@@ -190,10 +190,12 @@ func materialize(ctx context.Context, root *os.Root, view *layer.View, blobPath 
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := materializeLink(ctx, root, view, &links[i], blobPath, privileged, verify, collide); err != nil {
+		collide := func(name string, err error) error {
+			return collisionError(entries, links[:i], name, err)
+		}
+		if err := materializeLink(ctx, root, view, &links[i], blobPath, privileged, scratch, collide); err != nil {
 			return err
 		}
-		created(links[i].Header.Name)
 	}
 
 	// Reverse pass: directory attributes, children before parents,
@@ -249,13 +251,33 @@ func applyDirAttrs(root *os.Root, name string, e *layer.Entry, privileged bool) 
 // export root means the target filesystem folded this path onto an
 // earlier one (case-insensitive hosts), and the export refuses
 // naming both paths — exact or refused, never silently substituted
-// (REQ-export-fidelity).
-func collisionError(folded map[string]string, name string, err error) error {
+// (REQ-export-fidelity). Prior entries are scanned only on EEXIST so
+// the normal non-colliding path pays zero map or lowercasing work.
+func collisionError(entries, links []layer.Entry, name string, err error) error {
 	if !errors.Is(err, fs.ErrExist) {
 		return err
 	}
-	if prior, ok := folded[strings.ToLower(name)]; ok && prior != name {
-		return fmt.Errorf("target filesystem cannot hold both %q and %q as distinct entries", prior, name)
+	want := strings.ToLower(name)
+	for i := range entries {
+		e := &entries[i]
+		prior := e.Header.Name
+		if prior == "." || prior == name {
+			continue
+		}
+		switch e.Header.Typeflag {
+		case tar.TypeDir, tar.TypeReg, tar.TypeSymlink, tar.TypeFifo:
+		default:
+			continue
+		}
+		if strings.ToLower(prior) == want {
+			return fmt.Errorf("target filesystem cannot hold both %q and %q as distinct entries", prior, name)
+		}
+	}
+	for i := range links {
+		prior := links[i].Header.Name
+		if prior != name && strings.ToLower(prior) == want {
+			return fmt.Errorf("target filesystem cannot hold both %q and %q as distinct entries", prior, name)
+		}
 	}
 	return err
 }
@@ -269,8 +291,10 @@ func modeSpecial(e *layer.Entry) fs.FileMode {
 // copyBlob copies the entry's content out of the CAS into a fresh
 // exported file — a copy, never a link into the store
 // (REQ-export-copy). The CAS entry itself is never opened for
-// writing (REQ-export-immutable).
-func copyBlob(ctx context.Context, root *os.Root, name string, e *layer.Entry, blobPath func(v1.Hash) string, verify bool) error {
+// writing (REQ-export-immutable). A non-nil scratch enables single-pass
+// SHA-256 verification reusing its hasher and copy buffer across files.
+func copyBlob(ctx context.Context, root *os.Root, name string, e *layer.Entry, blobPath func(v1.Hash) string, scratch *copyScratch) error {
+	verify := scratch != nil
 	srcPath := blobPath(e.Digest)
 	if verify && (e.Digest.Algorithm != "sha256" || e.Digest.Hex == "") {
 		return &IntegrityError{Digest: e.Digest, Path: srcPath, Detail: fmt.Sprintf("missing or unsupported digest %q", e.Digest)}
@@ -309,8 +333,9 @@ func copyBlob(ctx context.Context, root *os.Root, name string, e *layer.Entry, b
 
 	// Single-pass verified copy: hash the exact bytes written to dst,
 	// halving CAS reads and closing the verify-to-copy TOCTOU window.
-	h := sha256.New()
-	buf := make([]byte, 32*1024)
+	h := scratch.h
+	h.Reset()
+	buf := scratch.buf
 	var sinceCheck int64
 	for {
 		if sinceCheck == 0 || sinceCheck >= copyChunk {
@@ -340,9 +365,9 @@ func copyBlob(ctx context.Context, root *os.Root, name string, e *layer.Entry, b
 	if err := dst.Close(); err != nil {
 		return err
 	}
-	gotHex := hex.EncodeToString(h.Sum(nil))
-	if gotHex != e.Digest.Hex {
-		return &IntegrityError{Digest: e.Digest, Actual: gotHex, Path: srcPath}
+	hex.Encode(scratch.hexBuf[:], h.Sum(scratch.sum[:0]))
+	if string(scratch.hexBuf[:]) != e.Digest.Hex {
+		return &IntegrityError{Digest: e.Digest, Actual: string(scratch.hexBuf[:]), Path: srcPath}
 	}
 	return nil
 }
@@ -373,7 +398,7 @@ func applyFileAttrs(root *os.Root, name string, e *layer.Entry, privileged bool)
 // captured, an independent copy of the captured content otherwise —
 // fidelity within the tree, never a link into the CAS
 // (REQ-export-copy).
-func materializeLink(ctx context.Context, root *os.Root, view *layer.View, e *layer.Entry, blobPath func(v1.Hash) string, privileged, verify bool, collide func(string, error) error) error {
+func materializeLink(ctx context.Context, root *os.Root, view *layer.View, e *layer.Entry, blobPath func(v1.Hash) string, privileged bool, scratch *copyScratch, collide func(string, error) error) error {
 	name := e.Header.Name
 	target := e.Header.Linkname
 	// Linking requires more than equal content identity: the two
@@ -400,7 +425,7 @@ func materializeLink(ctx context.Context, root *os.Root, view *layer.View, e *la
 			return nil
 		}
 	}
-	if err := copyBlob(ctx, root, name, e, blobPath, verify); err != nil {
+	if err := copyBlob(ctx, root, name, e, blobPath, scratch); err != nil {
 		return collide(name, err)
 	}
 	return applyFileAttrs(root, name, e, privileged)
