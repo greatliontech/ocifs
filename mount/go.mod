@@ -6,7 +6,7 @@ require (
 	github.com/ebitengine/purego v0.10.1
 	github.com/google/go-containerregistry v0.22.0
 	github.com/greatliontech/fskit-go v0.0.0-20260620205607-69c8738759fc
-	github.com/greatliontech/ocifs v0.15.4
+	github.com/greatliontech/ocifs v0.15.5
 	github.com/greatliontech/oslock v0.1.1
 	github.com/greatliontech/projfs-go v0.0.0-20260525064235-9bffba15968f
 	github.com/hanwen/go-fuse/v2 v2.12.1
@@ -21,7 +21,7 @@ require (
 	github.com/docker/docker-credential-helpers v0.9.3 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/greatliontech/hamt v0.1.3 // indirect
-	github.com/greatliontech/pando v0.1.3 // indirect
+	github.com/greatliontech/pando v0.1.4 // indirect
 	github.com/greatliontech/xaes v0.1.0 // indirect
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
 	github.com/klauspost/compress v1.19.2 // indirect
