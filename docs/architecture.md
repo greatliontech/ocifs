@@ -77,7 +77,7 @@ A store initialized at `<workdir>` uses a tiered directory layout verified on ev
 │   └── blobs/<algo>/<hex>         # Raw OCI manifests, configs, and layer tarballs
 ├── blobs/<algo>/<hex>             # Unpacked regular-file content CAS
 ├── bookkeeping/
-│   ├── db                         # Transactional pando KV store
+│   ├── db                         # Transactional pando KV store (format v2)
 │   └── db.lock                    # Cross-process pando coordination sidecar
 ├── exports/<algo>/<hex>/          # Digest-keyed cached export trees (shared, read-only)
 ├── mounts/<mount-id>/mnt/         # Default store-managed mountpoint directory
@@ -92,7 +92,7 @@ A store initialized at `<workdir>` uses a tiered directory layout verified on ev
 
 ### Bookkeeping Keyspaces (`pando`)
 
-`internal/store/bookkeeping.go` stores all mutable metadata inside a single cross-process `pando` database (`bookkeeping/db`, paired with its `pando`-managed `bookkeeping/db.lock` sidecar). Structured rows (`layeridx`, `mounts`, `ops`, `localimages`) use compact, length-prefixed, version-tagged binary records (`binenc.go`) with bounded pre-allocation checks, while `refs` and `uppers` store plain ASCII digest strings:
+`internal/store/bookkeeping.go` stores all mutable metadata inside a single cross-process `pando` format-v2 database (`bookkeeping/db`, paired with its `pando`-managed `bookkeeping/db.lock` sidecar) and refuses pre-pando or incompatible-format-version databases before creating store tiers (`ErrPrePandoStore`, `ErrIncompatibleBookkeepingStore`). Structured rows (`layeridx`, `mounts`, `ops`, `localimages`) use compact, length-prefixed, version-tagged binary records (`binenc.go`) with bounded pre-allocation checks, while `refs` and `uppers` store plain ASCII digest strings:
 
 - `refs`: `<lowercased-registry>\x00<repository>\x00<identifier>` to the plain ASCII top-level manifest or index digest string.
 - `layeridx`: unpacked tar header indexes keyed by `<algo>\x00<hex>`. Regenerable caches that self-heal from retained OCI blobs when missing, truncated, or written by a foreign format version.
