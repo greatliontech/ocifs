@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -49,8 +50,9 @@ var emptyHash = v1.Hash{}
 const refSep = 0x00
 
 const (
-	pandoSlotMagic = "pando\x00db"
-	pandoLockMagic = "pnd\x00lock"
+	pandoSlotMagic     = "pando\x00db"
+	pandoLockMagic     = "pnd\x00lock"
+	pandoFormatVersion = 2
 )
 
 // bkMaxSize bounds one open handle's virtual-address-space mapping
@@ -85,6 +87,16 @@ func initBookkeepingTrees(tx *pando.Tx) error {
 	return nil
 }
 
+func classifyPandoSlot(hdr []byte, n int) (hasMagic bool, version uint32) {
+	if n < len(pandoSlotMagic) || string(hdr[:len(pandoSlotMagic)]) != pandoSlotMagic {
+		return false, 0
+	}
+	if n >= 12 {
+		return true, binary.LittleEndian.Uint32(hdr[8:12])
+	}
+	return true, 0
+}
+
 func probeDBFile(root, dbPath string) (bool, error) {
 	st, err := os.Stat(dbPath)
 	if errors.Is(err, os.ErrNotExist) {
@@ -103,7 +115,7 @@ func probeDBFile(root, dbPath string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	var hdr0, hdr1 [8]byte
+	var hdr0, hdr1 [12]byte
 	n0, err0 := f.ReadAt(hdr0[:], 0)
 	if err0 != nil && !errors.Is(err0, io.EOF) {
 		_ = f.Close()
@@ -115,8 +127,22 @@ func probeDBFile(root, dbPath string) (bool, error) {
 		return false, err1
 	}
 	_ = f.Close()
-	if (n0 != 8 || string(hdr0[:]) != pandoSlotMagic) && (n1 != 8 || string(hdr1[:]) != pandoSlotMagic) {
+	magic0, ver0 := classifyPandoSlot(hdr0[:], n0)
+	magic1, ver1 := classifyPandoSlot(hdr1[:], n1)
+	if !magic0 && !magic1 {
 		return false, fmt.Errorf("%s: %w", root, ErrPrePandoStore)
+	}
+	if (magic0 && ver0 == pandoFormatVersion) || (magic1 && ver1 == pandoFormatVersion) {
+		return true, nil
+	}
+	var incompatibleVer uint32
+	if magic0 && ver0 != 0 {
+		incompatibleVer = ver0
+	} else if magic1 && ver1 != 0 {
+		incompatibleVer = ver1
+	}
+	if incompatibleVer != 0 {
+		return false, fmt.Errorf("%s: %w (format version %d, want %d)", root, ErrIncompatibleBookkeepingStore, incompatibleVer, pandoFormatVersion)
 	}
 	return true, nil
 }

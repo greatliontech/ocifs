@@ -81,6 +81,13 @@ const ErrPreDatabaseStore Error = "work directory holds a pre-database ocifs sto
 // no mounts are live and re-pull).
 const ErrPrePandoStore Error = "work directory holds a pre-pando bookkeeping database; delete it and re-pull"
 
+// ErrIncompatibleBookkeepingStore reports a work directory whose
+// bookkeeping/ tier holds a pando database written with an unsupported
+// format version (REQ-store-adopt refuses without modifying or deleting
+// unrecognized state: delete the directory when no mounts are live and
+// re-pull).
+const ErrIncompatibleBookkeepingStore Error = "work directory holds an incompatible bookkeeping database format version; delete it and re-pull"
+
 // errIncomplete classifies the read-only assembly pass finding local
 // state missing or unreadable. The caller retries with a mutating
 // pass that may fetch and unpack. Never returned by a mutating pass.

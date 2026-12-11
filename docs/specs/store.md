@@ -193,8 +193,8 @@ foreign-version conservatism.
 **REQ-store-adopt** (behavior): Store initialization MUST refuse a
 work directory holding store state it does not recognize as this
 layout — including stores written by ocifs versions predating the
-bookkeeping database or predating pando — with an error directing
-deletion, and
+bookkeeping database, predating pando, or using an incompatible pando
+format version — with an error directing deletion, and
 refusing a filesystem whose advisory locking is unsound (probed at
 open: a second open file description's try-lock against a held
 lock conflicts, or the store is refused — and a probe that can

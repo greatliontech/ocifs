@@ -1115,13 +1115,14 @@ func TestPreDatabaseStoreRejected(t *testing.T) {
 }
 
 // TestPrePandoStoreRejected pins REQ-store-adopt's refusal of a
-// pre-pando or unrecognized bookkeeping database (a foreign, empty,
-// or truncated database file, a foreign or empty orphaned lock
-// sidecar, directory collisions, legacy WAL sidecars, or a
-// non-directory bookkeeping entry) without modifying or deleting its
-// files or creating locks/ or other store tiers — while accepting
-// valid pando stores with a torn meta slot 0 or a mid-init/crashed
-// zeroed db.lock sidecar.
+// pre-pando, incompatible-version, or unrecognized bookkeeping
+// database (a foreign, empty, truncated, or incompatible-format-version
+// database file, a foreign or empty orphaned lock sidecar, directory
+// collisions, legacy WAL sidecars, or a non-directory bookkeeping
+// entry) without modifying or deleting its files or creating locks/ or
+// other store tiers — while accepting valid pando v2 stores with a torn
+// meta slot 0 (magic or version) or a mid-init/crashed zeroed db.lock
+// sidecar.
 func TestPrePandoStoreRejected(t *testing.T) {
 	assertNoStoreSkeleton := func(t *testing.T, dir string) {
 		t.Helper()
@@ -1286,6 +1287,143 @@ func TestPrePandoStoreRejected(t *testing.T) {
 		if err != nil || !ok || got != want {
 			t.Fatalf("RefGet after reopen = (%v, %v, %v), want (%v, true, nil)", got, ok, err, want)
 		}
+	})
+
+	t.Run("incompatible-pando-format-version-rejected", func(t *testing.T) {
+		makeSlot := func(ver uint32) []byte {
+			slot := make([]byte, 96)
+			copy(slot[:8], pandoSlotMagic)
+			binary.LittleEndian.PutUint32(slot[8:12], ver)
+			return slot
+		}
+		makeTwoSlotDB := func(slot0, slot1 []byte) []byte {
+			buf := make([]byte, 8192)
+			copy(buf[0:], slot0)
+			copy(buf[4096:], slot1)
+			return buf
+		}
+		for _, tc := range []struct {
+			name    string
+			data    []byte
+			wantVer string
+		}{
+			{
+				name:    "v1-both-slots",
+				data:    makeTwoSlotDB(makeSlot(1), makeSlot(1)),
+				wantVer: "format version 1, want 2",
+			},
+			{
+				name:    "v1-slot1-only-torn-slot0",
+				data:    makeTwoSlotDB(make([]byte, 96), makeSlot(1)),
+				wantVer: "format version 1, want 2",
+			},
+			{
+				name:    "v1-slot1-with-version-zero-slot0",
+				data:    makeTwoSlotDB(makeSlot(0), makeSlot(1)),
+				wantVer: "format version 1, want 2",
+			},
+			{
+				name:    "future-v3-both-slots",
+				data:    makeTwoSlotDB(makeSlot(3), makeSlot(3)),
+				wantVer: "format version 3, want 2",
+			},
+			{
+				name:    "v1-slot0-truncated-before-slot1",
+				data:    makeSlot(1),
+				wantVer: "format version 1, want 2",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := scratchDir(t)
+				bkDir := filepath.Join(dir, "bookkeeping")
+				if err := os.MkdirAll(bkDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				dbFile := filepath.Join(bkDir, "db")
+				if err := os.WriteFile(dbFile, tc.data, 0o644); err != nil {
+					t.Fatal(err)
+				}
+				_, err := NewStore(Config{Path: dir, Auth: nil, PullPolicy: PullNever})
+				if !errors.Is(err, ErrIncompatibleBookkeepingStore) {
+					t.Fatalf("NewStore over %s: %v, want ErrIncompatibleBookkeepingStore", tc.name, err)
+				}
+				if !strings.Contains(err.Error(), tc.wantVer) {
+					t.Fatalf("NewStore over %s error = %q, want substring %q", tc.name, err.Error(), tc.wantVer)
+				}
+				got, rErr := os.ReadFile(dbFile)
+				if rErr != nil || !bytes.Equal(got, tc.data) {
+					t.Fatalf("refusal mutated bookkeeping/db: len=%d err=%v", len(got), rErr)
+				}
+				assertNoStoreSkeleton(t, dir)
+			})
+		}
+
+		t.Run("torn-version-zero-and-truncated-magic-surface-pando-corruption", func(t *testing.T) {
+			for _, tc := range []struct {
+				name string
+				data []byte
+			}{
+				{"version-zero-both-slots", makeTwoSlotDB(makeSlot(0), makeSlot(0))},
+				{"magic-only-8-bytes", []byte(pandoSlotMagic)},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					dir := scratchDir(t)
+					bkDir := filepath.Join(dir, "bookkeeping")
+					if err := os.MkdirAll(bkDir, 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(bkDir, "db"), tc.data, 0o644); err != nil {
+						t.Fatal(err)
+					}
+					_, err := NewStore(Config{Path: dir, Auth: nil, PullPolicy: PullNever})
+					if !errors.Is(err, pando.ErrCorrupt) {
+						t.Fatalf("NewStore over %s = %v, want pando.ErrCorrupt", tc.name, err)
+					}
+				})
+			}
+		})
+
+		t.Run("valid-v2-recovers-when-slot0-version-torn-to-v1", func(t *testing.T) {
+			dir := scratchDir(t)
+			s1, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ref, err := name.ParseReference("r.io/adopt/v2heal:v1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("cd", 32)}
+			if err := s1.bk.RefPut(context.Background(), ref, want); err != nil {
+				t.Fatal(err)
+			}
+			if err := s1.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			dbFile := filepath.Join(dir, "bookkeeping", "db")
+			f, err := os.OpenFile(dbFile, os.O_RDWR, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var v1Bytes [4]byte
+			binary.LittleEndian.PutUint32(v1Bytes[:], 1)
+			if _, err := f.WriteAt(v1Bytes[:], 8); err != nil {
+				_ = f.Close()
+				t.Fatal(err)
+			}
+			_ = f.Close()
+
+			s2, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+			if err != nil {
+				t.Fatalf("NewStore rejected valid v2 store with torn slot 0 version: %v", err)
+			}
+			defer s2.Close()
+			got, ok, err := s2.bk.RefGet(context.Background(), ref)
+			if err != nil || !ok || got != want {
+				t.Fatalf("RefGet after reopen = (%v, %v, %v), want (%v, true, nil)", got, ok, err, want)
+			}
+		})
 	})
 
 	t.Run("reopen-succeeds-when-all-reader-slots-occupied", func(t *testing.T) {

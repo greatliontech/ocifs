@@ -6,7 +6,7 @@ require (
 	github.com/google/go-containerregistry v0.22.0
 	github.com/google/uuid v1.6.0
 	github.com/greatliontech/oslock v0.1.1
-	github.com/greatliontech/pando v0.1.3
+	github.com/greatliontech/pando v0.1.4
 	golang.org/x/sys v0.48.0
 	pgregory.net/rapid v1.3.0
 )
