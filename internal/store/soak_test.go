@@ -68,15 +68,15 @@ func soakChild(t *testing.T) {
 // and collecting children die mid-flight repeatedly; the survivors'
 // invariants hold after every round.
 func TestCrashStormSharedStore(t *testing.T) {
+	if testing.Short() {
+		t.Skip("soak skipped in short mode")
+	}
 	if os.Getenv(soakChildEnv) != "" {
 		soakChild(t)
 		return
 	}
 	if os.Getenv("OCIFS_MUTATION_CAMPAIGN") != "" {
 		t.Skip("process-killing soak skipped under mutation campaign")
-	}
-	if testing.Short() {
-		t.Skip("soak skipped in short mode")
 	}
 
 	reg := newTestRegistry()

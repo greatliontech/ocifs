@@ -208,17 +208,21 @@ func newTestStore(t *testing.T, policy PullPolicy, rt http.RoundTripper) (*Store
 	return s, dir
 }
 
-func readEntry(t *testing.T, s *Store, img *Image, path string) []byte {
-	t.Helper()
+func readEntryErr(s *Store, img *Image, path string) ([]byte, error) {
 	view, err := img.Unify()
 	if err != nil {
-		t.Fatal(err)
+		return nil, err
 	}
 	e, ok := view.Lookup(path)
 	if !ok {
-		t.Fatalf("path %q not in view", path)
+		return nil, errors.New("path not in view: " + path)
 	}
-	data, err := os.ReadFile(s.BlobPath(e.Digest))
+	return os.ReadFile(s.BlobPath(e.Digest))
+}
+
+func readEntry(t *testing.T, s *Store, img *Image, path string) []byte {
+	t.Helper()
+	data, err := readEntryErr(s, img, path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -690,21 +694,21 @@ func TestPullAlwaysRevalidates(t *testing.T) {
 	}
 }
 
-func TestConcurrentPullsSameRef(t *testing.T) {
-	rt := newTestRegistry()
-	refStr := testHost + "/test/conc:v1"
-	push(t, rt, refStr, makeImage(t, newRawLayer(t, tarBytes(t, tfile("c", "concurrent")))))
-
-	s, dir := newTestStore(t, PullIfNotPresent, rt)
+func runConcurrentImagePulls(t *testing.T, stores []*Store, refs []string, entryName string, wantByIndex func(int) string) {
+	t.Helper()
 	var wg sync.WaitGroup
-	errs := make([]error, 8)
-	for i := range errs {
+	errs := make([]error, len(refs))
+	for i, refStr := range refs {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			img, err := s.Image(context.Background(), refStr, nil)
+			st := stores[i%len(stores)]
+			img, err := st.Image(context.Background(), refStr, nil)
 			if err == nil {
-				if got := string(readEntry(t, s, img, "c")); got != "concurrent" {
+				raw, rErr := readEntryErr(st, img, entryName)
+				if rErr != nil {
+					err = rErr
+				} else if got, want := string(raw), wantByIndex(i); got != want {
 					err = errors.New("wrong content: " + got)
 				}
 			}
@@ -717,6 +721,19 @@ func TestConcurrentPullsSameRef(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+}
+
+func TestConcurrentPullsSameRef(t *testing.T) {
+	rt := newTestRegistry()
+	refStr := testHost + "/test/conc:v1"
+	push(t, rt, refStr, makeImage(t, newRawLayer(t, tarBytes(t, tfile("c", "concurrent")))))
+
+	s, dir := newTestStore(t, PullIfNotPresent, rt)
+	refs := make([]string, 8)
+	for i := range refs {
+		refs[i] = refStr
+	}
+	runConcurrentImagePulls(t, []*Store{s}, refs, "c", func(int) string { return "concurrent" })
 	if n := descriptorCount(t, dir); n != 1 {
 		t.Fatalf("%d descriptors after concurrent pulls, want 1", n)
 	}
@@ -737,27 +754,7 @@ func TestConcurrentPullsDistinctRefs(t *testing.T) {
 	}
 
 	s, dir := newTestStore(t, PullIfNotPresent, rt)
-	var wg sync.WaitGroup
-	errs := make([]error, n)
-	for i := range refs {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			img, err := s.Image(context.Background(), refs[i], nil)
-			if err == nil {
-				if got := string(readEntry(t, s, img, "id")); got != strconv.Itoa(i) {
-					err = errors.New("wrong content: " + got)
-				}
-			}
-			errs[i] = err
-		}()
-	}
-	wg.Wait()
-	for _, err := range errs {
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
+	runConcurrentImagePulls(t, []*Store{s}, refs, "id", strconv.Itoa)
 	if got := descriptorCount(t, dir); got != n {
 		t.Fatalf("%d descriptors after %d distinct concurrent pulls (lost update)", got, n)
 	}
@@ -788,28 +785,7 @@ func TestConcurrentInstancesOneRoot(t *testing.T) {
 		stores[i] = s
 	}
 
-	var wg sync.WaitGroup
-	errs := make([]error, n)
-	for i := range refs {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			s := stores[i%len(stores)]
-			img, err := s.Image(context.Background(), refs[i], nil)
-			if err == nil {
-				if got := string(readEntry(t, s, img, "id")); got != strconv.Itoa(i) {
-					err = errors.New("wrong content: " + got)
-				}
-			}
-			errs[i] = err
-		}()
-	}
-	wg.Wait()
-	for _, err := range errs {
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
+	runConcurrentImagePulls(t, stores, refs, "id", strconv.Itoa)
 	if got := descriptorCount(t, dir); got != n {
 		t.Fatalf("%d descriptors after cross-instance pulls, want %d", got, n)
 	}
@@ -1120,7 +1096,7 @@ func TestPreDatabaseStoreRejected(t *testing.T) {
 // database file, a foreign or empty orphaned lock sidecar, directory
 // collisions, legacy WAL sidecars, or a non-directory bookkeeping
 // entry) without modifying or deleting its files or creating locks/ or
-// other store tiers — while accepting valid pando v2 stores with a torn
+// other store tiers — while accepting valid pando v3 stores with a torn
 // meta slot 0 (magic or version) or a mid-init/crashed zeroed db.lock
 // sidecar.
 func TestPrePandoStoreRejected(t *testing.T) {
@@ -1135,11 +1111,14 @@ func TestPrePandoStoreRejected(t *testing.T) {
 
 	for _, tc := range []struct {
 		name string
+		file string
 		data []byte
 	}{
-		{"foreign-db-file", []byte("GMDB\x00\x00\x01\x00legacy-bookkeeping-header")},
-		{"empty-db-file", nil},
-		{"truncated-db-file", []byte("pando")},
+		{"foreign-db-file", "db", []byte("GMDB\x00\x00\x01\x00legacy-bookkeeping-header")},
+		{"empty-db-file", "db", nil},
+		{"truncated-db-file", "db", []byte("pando")},
+		{"foreign-lock-sidecar", "db.lock", []byte("mdblock2\x00\x10\x00\x00legacy-lock-header")},
+		{"empty-orphaned-lock-sidecar", "db.lock", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := scratchDir(t)
@@ -1147,44 +1126,16 @@ func TestPrePandoStoreRejected(t *testing.T) {
 			if err := os.MkdirAll(bkDir, 0o755); err != nil {
 				t.Fatal(err)
 			}
-			dbFile := filepath.Join(bkDir, "db")
-			if err := os.WriteFile(dbFile, tc.data, 0o644); err != nil {
+			targetFile := filepath.Join(bkDir, tc.file)
+			if err := os.WriteFile(targetFile, tc.data, 0o644); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := NewStore(Config{Path: dir, Auth: nil, PullPolicy: PullNever}); !errors.Is(err, ErrPrePandoStore) {
 				t.Fatalf("NewStore over %s: %v, want ErrPrePandoStore", tc.name, err)
 			}
-			got, err := os.ReadFile(dbFile)
+			got, err := os.ReadFile(targetFile)
 			if err != nil || !bytes.Equal(got, tc.data) {
-				t.Fatalf("refusal mutated bookkeeping/db: (%q, %v)", got, err)
-			}
-			assertNoStoreSkeleton(t, dir)
-		})
-	}
-
-	for _, tc := range []struct {
-		name string
-		data []byte
-	}{
-		{"foreign-lock-sidecar", []byte("mdblock2\x00\x10\x00\x00legacy-lock-header")},
-		{"empty-orphaned-lock-sidecar", nil},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			dir := scratchDir(t)
-			bkDir := filepath.Join(dir, "bookkeeping")
-			if err := os.MkdirAll(bkDir, 0o755); err != nil {
-				t.Fatal(err)
-			}
-			lockFile := filepath.Join(bkDir, "db.lock")
-			if err := os.WriteFile(lockFile, tc.data, 0o644); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := NewStore(Config{Path: dir, Auth: nil, PullPolicy: PullNever}); !errors.Is(err, ErrPrePandoStore) {
-				t.Fatalf("NewStore over %s: %v, want ErrPrePandoStore", tc.name, err)
-			}
-			got, err := os.ReadFile(lockFile)
-			if err != nil || !bytes.Equal(got, tc.data) {
-				t.Fatalf("refusal mutated bookkeeping/db.lock: (%q, %v)", got, err)
+				t.Fatalf("refusal mutated bookkeeping/%s: (%q, %v)", tc.file, got, err)
 			}
 			assertNoStoreSkeleton(t, dir)
 		})
@@ -1310,27 +1261,42 @@ func TestPrePandoStoreRejected(t *testing.T) {
 			{
 				name:    "v1-both-slots",
 				data:    makeTwoSlotDB(makeSlot(1), makeSlot(1)),
-				wantVer: "format version 1, want 2",
+				wantVer: "format version 1, want 3",
 			},
 			{
 				name:    "v1-slot1-only-torn-slot0",
 				data:    makeTwoSlotDB(make([]byte, 96), makeSlot(1)),
-				wantVer: "format version 1, want 2",
+				wantVer: "format version 1, want 3",
 			},
 			{
 				name:    "v1-slot1-with-version-zero-slot0",
 				data:    makeTwoSlotDB(makeSlot(0), makeSlot(1)),
-				wantVer: "format version 1, want 2",
-			},
-			{
-				name:    "future-v3-both-slots",
-				data:    makeTwoSlotDB(makeSlot(3), makeSlot(3)),
-				wantVer: "format version 3, want 2",
+				wantVer: "format version 1, want 3",
 			},
 			{
 				name:    "v1-slot0-truncated-before-slot1",
 				data:    makeSlot(1),
-				wantVer: "format version 1, want 2",
+				wantVer: "format version 1, want 3",
+			},
+			{
+				name:    "v2-both-slots",
+				data:    makeTwoSlotDB(makeSlot(2), makeSlot(2)),
+				wantVer: "format version 2, want 3",
+			},
+			{
+				name:    "v2-slot1-only-torn-slot0",
+				data:    makeTwoSlotDB(make([]byte, 96), makeSlot(2)),
+				wantVer: "format version 2, want 3",
+			},
+			{
+				name:    "v2-slot0-only-untouched-slot1",
+				data:    makeTwoSlotDB(makeSlot(2), make([]byte, 96)),
+				wantVer: "format version 2, want 3",
+			},
+			{
+				name:    "future-v4-both-slots",
+				data:    makeTwoSlotDB(makeSlot(4), makeSlot(4)),
+				wantVer: "format version 4, want 3",
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -1383,45 +1349,49 @@ func TestPrePandoStoreRejected(t *testing.T) {
 			}
 		})
 
-		t.Run("valid-v2-recovers-when-slot0-version-torn-to-v1", func(t *testing.T) {
-			dir := scratchDir(t)
-			s1, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
-			if err != nil {
-				t.Fatal(err)
-			}
-			ref, err := name.ParseReference("r.io/adopt/v2heal:v1")
-			if err != nil {
-				t.Fatal(err)
-			}
-			want := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("cd", 32)}
-			if err := s1.bk.RefPut(context.Background(), ref, want); err != nil {
-				t.Fatal(err)
-			}
-			if err := s1.Close(); err != nil {
-				t.Fatal(err)
-			}
+		t.Run("valid-v3-recovers-when-slot0-version-torn", func(t *testing.T) {
+			for _, tornVer := range []uint32{1, 2} {
+				t.Run("slot0-torn-to-v"+strconv.Itoa(int(tornVer)), func(t *testing.T) {
+					dir := scratchDir(t)
+					s1, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+					if err != nil {
+						t.Fatal(err)
+					}
+					ref, err := name.ParseReference("r.io/adopt/v3heal:v1")
+					if err != nil {
+						t.Fatal(err)
+					}
+					want := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("cd", 32)}
+					if err := s1.bk.RefPut(context.Background(), ref, want); err != nil {
+						t.Fatal(err)
+					}
+					if err := s1.Close(); err != nil {
+						t.Fatal(err)
+					}
 
-			dbFile := filepath.Join(dir, "bookkeeping", "db")
-			f, err := os.OpenFile(dbFile, os.O_RDWR, 0)
-			if err != nil {
-				t.Fatal(err)
-			}
-			var v1Bytes [4]byte
-			binary.LittleEndian.PutUint32(v1Bytes[:], 1)
-			if _, err := f.WriteAt(v1Bytes[:], 8); err != nil {
-				_ = f.Close()
-				t.Fatal(err)
-			}
-			_ = f.Close()
+					dbFile := filepath.Join(dir, "bookkeeping", "db")
+					f, err := os.OpenFile(dbFile, os.O_RDWR, 0)
+					if err != nil {
+						t.Fatal(err)
+					}
+					var verBytes [4]byte
+					binary.LittleEndian.PutUint32(verBytes[:], tornVer)
+					if _, err := f.WriteAt(verBytes[:], 8); err != nil {
+						_ = f.Close()
+						t.Fatal(err)
+					}
+					_ = f.Close()
 
-			s2, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
-			if err != nil {
-				t.Fatalf("NewStore rejected valid v2 store with torn slot 0 version: %v", err)
-			}
-			defer s2.Close()
-			got, ok, err := s2.bk.RefGet(context.Background(), ref)
-			if err != nil || !ok || got != want {
-				t.Fatalf("RefGet after reopen = (%v, %v, %v), want (%v, true, nil)", got, ok, err, want)
+					s2, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+					if err != nil {
+						t.Fatalf("NewStore rejected valid v3 store with slot 0 version torn to v%d: %v", tornVer, err)
+					}
+					defer s2.Close()
+					got, ok, err := s2.bk.RefGet(context.Background(), ref)
+					if err != nil || !ok || got != want {
+						t.Fatalf("RefGet after reopen = (%v, %v, %v), want (%v, true, nil)", got, ok, err, want)
+					}
+				})
 			}
 		})
 	})

@@ -61,12 +61,12 @@ func crossNSChild() {
 // classification, no aging window). The retired identity design
 // documented exactly this corpse as its unjudgeable residual class.
 func TestCrossNamespaceMountReclaimedAfterKill(t *testing.T) {
+	if testing.Short() {
+		t.Skip("subprocess test skipped in short mode")
+	}
 	if os.Getenv(crossNSChildEnv) != "" {
 		crossNSChild()
 		return
-	}
-	if testing.Short() {
-		t.Skip("subprocess test skipped in short mode")
 	}
 
 	dir := scratchDir(t)

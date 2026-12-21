@@ -52,7 +52,7 @@ const refSep = 0x00
 const (
 	pandoSlotMagic     = "pando\x00db"
 	pandoLockMagic     = "pnd\x00lock"
-	pandoFormatVersion = 2
+	pandoFormatVersion = 3
 )
 
 // bkMaxSize bounds one open handle's virtual-address-space mapping

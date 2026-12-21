@@ -132,7 +132,10 @@ func TestProbeAcquireWaits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	done := make(chan struct{})
+	t.Cleanup(func() { <-done })
 	go func() {
+		defer close(done)
 		time.Sleep(100 * time.Millisecond)
 		held.Close()
 	}()
