@@ -547,22 +547,22 @@ func (s *Store) unreachableItems(ctx context.Context, reachable map[string]bool)
 	}); err != nil {
 		return nil, err
 	}
-	// exports tier + stray temporaries.
+	// exports tier.
 	exportsRoot := filepath.Join(s.path, "exports")
 	if algos, err := os.ReadDir(exportsRoot); err == nil {
 		for _, a := range algos {
+			if !a.IsDir() {
+				continue
+			}
 			entries, err := os.ReadDir(filepath.Join(exportsRoot, a.Name()))
 			if err != nil {
 				continue
 			}
 			for _, e := range entries {
-				p := filepath.Join(exportsRoot, a.Name(), e.Name())
-				if strings.HasPrefix(e.Name(), ".export-") {
-					if !s.tempOwnedByLiveOp(ctx, p) {
-						items = append(items, gcItem{tier: "path", path: p})
-					}
+				if strings.HasPrefix(e.Name(), ".") {
 					continue
 				}
+				p := filepath.Join(exportsRoot, a.Name(), e.Name())
 				h := v1.Hash{Algorithm: a.Name(), Hex: e.Name()}
 				if !reachable["export\x00"+h.Algorithm+"\x00"+h.Hex] {
 					// Keyed by path, judged by digest: the re-mark
@@ -574,8 +574,16 @@ func (s *Store) unreachableItems(ctx context.Context, reachable map[string]bool)
 			}
 		}
 	}
+	// In-store op temporaries owned by no live ops row.
+	orphanTemps, err := s.unownedOpTempPaths(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range orphanTemps {
+		items = append(items, gcItem{tier: "path", path: p})
+	}
 	// layeridx rows.
-	err := viewContext(ctx, s.bk.db, func(rtx *pando.Tx) error {
+	err = viewContext(ctx, s.bk.db, func(rtx *pando.Tx) error {
 		ks, err := rtx.Tree(ksLayerIdx)
 		if err != nil {
 			return err
@@ -664,7 +672,62 @@ func walkDigestTier(root string, fn func(v1.Hash)) error {
 	return nil
 }
 
-// tempOwnedByLiveOp reports whether any live ops row records p.
+// unownedOpTempPaths enumerates in-store op-temporary paths not owned
+// by any live ops row: dot-prefixed entries under exports/<algo>/ and
+// .load-* archive-staging directories under oci/ (leaving oci/.tmp-*
+// atomicfile write temporaries untouched).
+func (s *Store) unownedOpTempPaths(ctx context.Context) ([]string, error) {
+	var paths []string
+	exportsRoot := filepath.Join(s.path, "exports")
+	algos, err := os.ReadDir(exportsRoot)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	for _, a := range algos {
+		if !a.IsDir() {
+			continue
+		}
+		entries, err := os.ReadDir(filepath.Join(exportsRoot, a.Name()))
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return nil, err
+		}
+		for _, e := range entries {
+			if !strings.HasPrefix(e.Name(), ".") {
+				continue
+			}
+			p := filepath.Join(exportsRoot, a.Name(), e.Name())
+			if !s.tempOwnedByLiveOp(ctx, p) {
+				paths = append(paths, p)
+			}
+		}
+	}
+
+	ociRoot := s.ociDir
+	if ociRoot == "" {
+		ociRoot = filepath.Join(s.path, "oci")
+	}
+	ociEntries, err := os.ReadDir(ociRoot)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	for _, e := range ociEntries {
+		if !strings.HasPrefix(e.Name(), ".load-") {
+			continue
+		}
+		p := filepath.Join(ociRoot, e.Name())
+		if !s.tempOwnedByLiveOp(ctx, p) {
+			paths = append(paths, p)
+		}
+	}
+	return paths, nil
+}
+
+// tempOwnedByLiveOp reports whether any live ops row records p, or
+// conservatively treats p as owned while a live foreign-version ops
+// row holds its claim lock (REQ-store-bookkeeping).
 func (s *Store) tempOwnedByLiveOp(ctx context.Context, p string) bool {
 	if rest, ok := strings.CutPrefix(filepath.Base(p), ".export-gc-"); ok {
 		if opID, _, ok := strings.Cut(rest, "."); ok && strings.HasPrefix(opID, opKindSweep+"-") && validMountID(opID) {
@@ -680,8 +743,9 @@ func (s *Store) tempOwnedByLiveOp(ctx context.Context, p string) bool {
 		}
 	}
 	type opTemps struct {
-		id    string
-		temps []string
+		id      string
+		temps   []string
+		foreign bool
 	}
 	var rows []opTemps
 	verr := dbView(ctx, s.bk.db, func(rtx *pando.Tx) error {
@@ -692,7 +756,8 @@ func (s *Store) tempOwnedByLiveOp(ctx context.Context, p string) bool {
 		return walkTree(ks, func(k, v []byte) error {
 			rec, foreign := decodeOpRow(v)
 			if foreign {
-				return nil // foreign temps unreadable: not matchable
+				rows = append(rows, opTemps{id: string(k), foreign: true})
+				return nil
 			}
 			rows = append(rows, opTemps{id: string(k), temps: rec.Temps})
 			return nil
@@ -705,6 +770,12 @@ func (s *Store) tempOwnedByLiveOp(ctx context.Context, p string) bool {
 		return true
 	}
 	for _, r := range rows {
+		if r.foreign {
+			if s.opClaimHeld(r.id) {
+				return true
+			}
+			continue
+		}
 		for _, t := range r.temps {
 			if t == p && s.opClaimHeld(r.id) {
 				return true
@@ -1261,9 +1332,8 @@ func (s *Store) reclaimDeadOps(ctx context.Context, res *GCResult) error {
 }
 
 // DebrisSweep is the initialization sweep (REQ-store-gc-collect):
-// dead mount and ops rows, stranded lock files, unowned export
-// temporaries, orphaned tier files — no reachability mark, no
-// grace.
+// dead mount and ops rows, stranded lock files, unowned in-store op
+// temporaries — no reachability mark, no grace.
 func (s *Store) DebrisSweep(ctx context.Context) (*GCResult, error) {
 	res := &GCResult{}
 	reclaimed, err := s.ReclaimDeadMounts(ctx)
@@ -1275,24 +1345,13 @@ func (s *Store) DebrisSweep(ctx context.Context) (*GCResult, error) {
 		return nil, err
 	}
 	s.sweepLockTier(ctx)
-	// Unowned export temporaries inside the store.
-	exportsRoot := filepath.Join(s.path, "exports")
-	if algos, err := os.ReadDir(exportsRoot); err == nil {
-		for _, a := range algos {
-			entries, err := os.ReadDir(filepath.Join(exportsRoot, a.Name()))
-			if err != nil {
-				continue
-			}
-			for _, e := range entries {
-				if strings.HasPrefix(e.Name(), ".export-") {
-					p := filepath.Join(exportsRoot, a.Name(), e.Name())
-					if !s.tempOwnedByLiveOp(ctx, p) {
-						if err := forceRemoveTree(p); err == nil {
-							res.CollectedPaths = append(res.CollectedPaths, p)
-						}
-					}
-				}
-			}
+	orphanTemps, err := s.unownedOpTempPaths(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range orphanTemps {
+		if err := removeOpTemp(p); err == nil {
+			res.CollectedPaths = append(res.CollectedPaths, p)
 		}
 	}
 	return res, nil

@@ -1400,3 +1400,33 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "08cc96b973578fa77d375916d8f34957a04098885ae41d256b8407285121d2db"
 }
+
+bindings {
+  requirement_id: "REQ-api-load"
+  content_hash: "79036e7b818f4345768586949c3da93630d8dd669ae153d5cf6837e7ae653b59"
+  source_hash: "48cf8f344890b1e150f9907a2ce86202068f70cb84bf6ac69f364b9cfd7ac5fd"
+  backend: "go"
+  symbol: "github.com/greatliontech/ocifs/internal/store.Store.readVerifiedArchive"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "5d5325ebf240cb1724075cc548b03499cc84f0b2d2ab07fb4f6a84cf40edb78f"
+}
+
+bindings {
+  requirement_id: "REQ-api-load"
+  content_hash: "79036e7b818f4345768586949c3da93630d8dd669ae153d5cf6837e7ae653b59"
+  source_hash: "48cf8f344890b1e150f9907a2ce86202068f70cb84bf6ac69f364b9cfd7ac5fd"
+  backend: "go"
+  symbol: "github.com/greatliontech/ocifs.TestLoadArchiveStagesInWorkDirWithoutAmbientTempDir"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "c120ef30ea57ee3e1284bcc8819c3549aa01ca4b78fd8dcbfbcb33d8b91b2089"
+}
+
+bindings {
+  requirement_id: "REQ-api-load"
+  content_hash: "79036e7b818f4345768586949c3da93630d8dd669ae153d5cf6837e7ae653b59"
+  source_hash: "48cf8f344890b1e150f9907a2ce86202068f70cb84bf6ac69f364b9cfd7ac5fd"
+  backend: "go"
+  symbol: "github.com/greatliontech/ocifs/internal/store.TestLoadAndExportOpTempTeardownAndScopedStaging"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "2e675830bdd1ff03a27fbc7bc1bc0f602e82d77a46c288317e9f25c1554ad3e6"
+}

@@ -23,6 +23,7 @@ import (
 
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/types"
+	"github.com/google/uuid"
 	"github.com/klauspost/compress/zstd"
 
 	"github.com/greatliontech/ocifs/internal/atomicfile"
@@ -1563,29 +1564,9 @@ func (s *Store) Load(ctx context.Context, srcPath string) (v1.Hash, []v1.Platfor
 			return v1.Hash{}, nil, err
 		}
 	} else if lfi.Mode().IsRegular() {
-		tmpDir, err := os.MkdirTemp("", "ocifs-load-*")
+		vIdx, err = s.readVerifiedArchive(ctx, cleanPath, srcPath)
 		if err != nil {
 			return v1.Hash{}, nil, err
-		}
-		defer os.RemoveAll(tmpDir)
-		tmpRoot, err := os.OpenRoot(tmpDir)
-		if err != nil {
-			return v1.Hash{}, nil, err
-		}
-		defer tmpRoot.Close()
-
-		if err := extractBoundedArchive(ctx, cleanPath, tmpRoot); err != nil {
-			return v1.Hash{}, nil, fmt.Errorf("load %s: %w", srcPath, err)
-		}
-		if _, statErr := tmpRoot.Lstat("oci-layout"); statErr == nil {
-			vIdx, err = readVerifiedLayoutRoot(ctx, tmpRoot, true)
-		} else if errors.Is(statErr, fs.ErrNotExist) {
-			vIdx, err = readVerifiedDockerSaveRoot(ctx, tmpRoot)
-		} else {
-			err = statErr
-		}
-		if err != nil {
-			return v1.Hash{}, nil, fmt.Errorf("load %s: %w", srcPath, err)
 		}
 	} else {
 		return v1.Hash{}, nil, fmt.Errorf("load: %s is neither a directory nor a regular file", srcPath)
@@ -1596,6 +1577,43 @@ func (s *Store) Load(ctx context.Context, srcPath string) (v1.Hash, []v1.Platfor
 		return v1.Hash{}, nil, err
 	}
 	return topDigest, vIdx.Platforms(), nil
+}
+
+func (s *Store) readVerifiedArchive(ctx context.Context, cleanPath, displayPath string) (*VerifiedIndex, error) {
+	uid, err := uuid.NewRandom()
+	if err != nil {
+		return nil, err
+	}
+	tmpDir := filepath.Join(s.ociDir, ".load-"+uid.String())
+	opClaim, err := s.BeginOp(ctx, opKindLoad, nil, []string{tmpDir})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = s.EndOpWithTemps(context.WithoutCancel(ctx), opClaim, tmpDir) }()
+	if err := os.Mkdir(tmpDir, 0o755); err != nil {
+		return nil, err
+	}
+	tmpRoot, err := os.OpenRoot(tmpDir)
+	if err != nil {
+		return nil, err
+	}
+	defer tmpRoot.Close()
+
+	if err := extractBoundedArchive(ctx, cleanPath, tmpRoot); err != nil {
+		return nil, fmt.Errorf("load %s: %w", displayPath, err)
+	}
+	var vIdx *VerifiedIndex
+	if _, statErr := tmpRoot.Lstat("oci-layout"); statErr == nil {
+		vIdx, err = readVerifiedLayoutRoot(ctx, tmpRoot, true)
+	} else if errors.Is(statErr, fs.ErrNotExist) {
+		vIdx, err = readVerifiedDockerSaveRoot(ctx, tmpRoot)
+	} else {
+		err = statErr
+	}
+	if err != nil {
+		return nil, fmt.Errorf("load %s: %w", displayPath, err)
+	}
+	return vIdx, nil
 }
 
 // ReadIndex pins digest for the call's span (failing with ErrGone if

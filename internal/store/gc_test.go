@@ -1882,3 +1882,505 @@ func TestCollectCondemnForeignRowAndExportGCTempOwnership(t *testing.T) {
 	// Probing the retired sweep op must not recreate locks/op-<liveSweep.ID>.
 	requireRetired(t, s.opLockPath(liveSweep.ID))
 }
+
+const errInjectedRemoveFailure Error = "injected temp removal failure"
+
+func writeTestOCILayoutArchive(t *testing.T, dstPath string) v1.Hash {
+	t.Helper()
+	reg := newTestRegistry()
+	ref := testHost + "/gc/loadarchive:v1"
+	push(t, reg, ref, imageWithPlatform(t, hostPlatform(), newRawLayer(t, tarBytes(t, tfile("bin/app", "archive-payload")))))
+	srcStore, _ := newTestStore(t, PullIfNotPresent, reg)
+	img, err := srcStore.Image(context.Background(), ref, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Create(dstPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := srcStore.Archive(context.Background(), img, f, OCILayout)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func TestLoadAndExportOpTempTeardownAndScopedStaging(t *testing.T) {
+	ctx := context.Background()
+	archivePath := filepath.Join(scratchDir(t), "image-oci.tar")
+	wantChild := writeTestOCILayoutArchive(t, archivePath)
+
+	// 1. Scoped archive staging: tmpRoot, .load-<uuid>, and the load ops
+	// row are closed and retired BEFORE LoadIndex acquires the ingest lease.
+	stagedDir := scratchDir(t)
+	stagedStore, err := NewStore(Config{Path: stagedDir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { stagedStore.Close() })
+
+	heldLease, err := stagedStore.AcquireIngestLease(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = stagedStore.ReleaseIngestLease(ctx, heldLease) }()
+
+	origRemoveOpTemp := removeOpTemp
+	defer func() { removeOpTemp = origRemoveOpTemp }()
+
+	removedWhileLeaseHeld := make(chan struct{})
+	removeOpTemp = func(p string) error {
+		err := origRemoveOpTemp(p)
+		if strings.HasPrefix(filepath.Base(p), ".load-") {
+			close(removedWhileLeaseHeld)
+		}
+		return err
+	}
+
+	type loadResult struct {
+		top   v1.Hash
+		plats []v1.Platform
+		err   error
+	}
+	loadDone := make(chan loadResult, 1)
+	go func() {
+		top, plats, lerr := stagedStore.Load(ctx, archivePath)
+		loadDone <- loadResult{top: top, plats: plats, err: lerr}
+	}()
+
+	select {
+	case <-removedWhileLeaseHeld:
+	case res := <-loadDone:
+		t.Fatalf("Load returned while ingest lease was held: %+v", res)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Load did not tear down archive staging before waiting on ingest lease")
+	}
+	ociEntries, err := os.ReadDir(stagedStore.ociDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range ociEntries {
+		if strings.HasPrefix(e.Name(), ".load-") {
+			t.Fatalf("staging directory %s still present while waiting on ingest lease", e.Name())
+		}
+	}
+	removeOpTemp = origRemoveOpTemp
+	if err := stagedStore.ReleaseIngestLease(ctx, heldLease); err != nil {
+		t.Fatal(err)
+	}
+	heldLease = nil
+	res := <-loadDone
+	if res.err != nil {
+		t.Fatalf("Load failed after lease release: %v", res.err)
+	}
+	if len(opsRows(t, stagedDir)) != 0 {
+		t.Fatalf("ops rows leaked after Load: %+v", opsRows(t, stagedDir))
+	}
+
+	// 2. Fallible-first teardown on Store.Load: when removeOpTemp fails,
+	// Load succeeds, .load-<uuid> remains on disk, and the ksOps row
+	// (recording Temps=[tmpDir]) and lock file survive with the lock
+	// released so reclaimDeadOps / DebrisSweep reclaims all three once
+	// removal works again.
+	deferDir := scratchDir(t)
+	deferStore, err := NewStore(Config{Path: deferDir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { deferStore.Close() })
+
+	removeOpTemp = func(string) error { return errInjectedRemoveFailure }
+	topDigest, plats, err := deferStore.Load(ctx, archivePath)
+	if err != nil {
+		t.Fatalf("Load failed when post-verify temp removal failed: %v", err)
+	}
+	if len(plats) != 1 {
+		t.Fatalf("Load platforms = %+v, want 1 platform", plats)
+	}
+	loadedImg, err := deferStore.Image(ctx, "ocifs.local/loaded@"+topDigest.String(), nil)
+	if err != nil {
+		t.Fatalf("loaded image not servable offline: %v", err)
+	}
+	if loadedImg.Hash() != wantChild {
+		t.Fatalf("loaded child digest = %s, want %s", loadedImg.Hash(), wantChild)
+	}
+
+	var loadTmpDir string
+	ociEntries, err = os.ReadDir(deferStore.ociDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range ociEntries {
+		if strings.HasPrefix(e.Name(), ".load-") {
+			loadTmpDir = filepath.Join(deferStore.ociDir, e.Name())
+		}
+	}
+	if loadTmpDir == "" {
+		t.Fatal("expected surviving .load-<uuid> directory when removeOpTemp failed")
+	}
+
+	rows := opsRows(t, deferDir)
+	if len(rows) != 1 {
+		t.Fatalf("ops rows after failed temp removal = %+v, want 1 surviving load row", rows)
+	}
+	var loadOpID string
+	var loadOpRec OpRecord
+	for id, rec := range rows {
+		loadOpID = id
+		loadOpRec = rec
+	}
+	if loadOpRec.Kind != opKindLoad {
+		t.Fatalf("surviving op kind = %q, want %q", loadOpRec.Kind, opKindLoad)
+	}
+	if !slices.Equal(loadOpRec.Temps, []string{loadTmpDir}) {
+		t.Fatalf("surviving op Temps = %v, want [%s]", loadOpRec.Temps, loadTmpDir)
+	}
+	if _, err := os.Stat(deferStore.opLockPath(loadOpID)); err != nil {
+		t.Fatalf("surviving op lock file missing: %v", err)
+	}
+	if deferStore.opClaimHeld(loadOpID) {
+		t.Fatalf("op claim %s still held after deferred teardown", loadOpID)
+	}
+
+	// While removeOpTemp continues to fail, DebrisSweep also defers without
+	// losing the row or lock file.
+	if _, err := deferStore.DebrisSweep(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := opsRows(t, deferDir)[loadOpID]; !ok {
+		t.Fatal("DebrisSweep dropped load ops row while removeOpTemp still failed")
+	}
+	if _, err := os.Stat(loadTmpDir); err != nil {
+		t.Fatalf("loadTmpDir missing while removeOpTemp still failed: %v", err)
+	}
+
+	// Restore removeOpTemp: reclaimDeadOps deletes tmpDir solely via the
+	// recorded ksOps row's Temps slice, deletes the ksOps row, and retires
+	// the lock file.
+	removeOpTemp = origRemoveOpTemp
+	var reclaimRes GCResult
+	if err := deferStore.reclaimDeadOps(ctx, &reclaimRes); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(reclaimRes.CollectedPaths, loadTmpDir) {
+		t.Fatalf("reclaimDeadOps CollectedPaths = %v, want %s", reclaimRes.CollectedPaths, loadTmpDir)
+	}
+	if _, err := os.Stat(loadTmpDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("loadTmpDir survived reclaimDeadOps: %v", err)
+	}
+	if len(opsRows(t, deferDir)) != 0 {
+		t.Fatalf("ops rows survived reclaimDeadOps: %+v", opsRows(t, deferDir))
+	}
+	requireRetired(t, deferStore.opLockPath(loadOpID))
+
+	// 3. ExportVerified with a dirtied cached export preserves its ksOps
+	// row and lock file when removing the condemned sibling fails, and
+	// reclaimDeadOps cleans it up on retry.
+	cachedFinal, err := deferStore.ExportVerified(ctx, loadedImg)
+	if err != nil {
+		t.Fatalf("initial ExportVerified failed: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(cachedFinal, "tampered"), []byte("dirty"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	removeOpTemp = func(p string) error {
+		if strings.HasPrefix(filepath.Base(p), ".export-condemned-") {
+			return errInjectedRemoveFailure
+		}
+		return origRemoveOpTemp(p)
+	}
+	healedFinal, err := deferStore.ExportVerified(ctx, loadedImg)
+	if err != nil || healedFinal != cachedFinal {
+		t.Fatalf("healed ExportVerified = (%q, %v), want %q", healedFinal, err, cachedFinal)
+	}
+	var condemnedPath string
+	evRows := opsRows(t, deferDir)
+	if len(evRows) != 1 {
+		t.Fatalf("ops rows after failed condemned removal = %+v, want 1 row", evRows)
+	}
+	var evOpID string
+	for id, rec := range evRows {
+		evOpID = id
+		if len(rec.Temps) != 2 {
+			t.Fatalf("ExportVerified Temps = %v, want [tmp condemned]", rec.Temps)
+		}
+		condemnedPath = rec.Temps[1]
+	}
+	if _, err := os.Stat(condemnedPath); err != nil {
+		t.Fatalf("condemned directory missing before retry: %v", err)
+	}
+	if deferStore.opClaimHeld(evOpID) {
+		t.Fatalf("ExportVerified op claim %s still held after deferred teardown", evOpID)
+	}
+	removeOpTemp = origRemoveOpTemp
+	var evReclaimRes GCResult
+	if err := deferStore.reclaimDeadOps(ctx, &evReclaimRes); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(evReclaimRes.CollectedPaths, condemnedPath) {
+		t.Fatalf("reclaimDeadOps CollectedPaths = %v, want %s", evReclaimRes.CollectedPaths, condemnedPath)
+	}
+	if _, err := os.Stat(condemnedPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("condemnedPath survived reclaimDeadOps: %v", err)
+	}
+	requireRetired(t, deferStore.opLockPath(evOpID))
+
+	// 4. Caller-target ExportTo also preserves its ksOps row and lock file
+	// when removeOpTemp fails on a failed export's external temporary so
+	// DebrisSweep reclaims the out-of-store directory later.
+	view, err := loadedImg.Unify()
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, ok := view.Lookup("bin/app")
+	if !ok {
+		t.Fatal("missing bin/app in loaded view")
+	}
+	if err := os.Remove(deferStore.BlobPath(entry.Digest)); err != nil {
+		t.Fatal(err)
+	}
+	callerParent := scratchDir(t)
+	callerTarget := filepath.Join(callerParent, "rootfs")
+
+	removeOpTemp = func(string) error { return errInjectedRemoveFailure }
+	if err := deferStore.ExportTo(ctx, view, callerTarget, loadedImg.Hash()); err == nil {
+		t.Fatal("expected ExportTo with missing CAS blob to fail")
+	}
+	var callerTmp string
+	parentEntries, err := os.ReadDir(callerParent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range parentEntries {
+		if strings.HasPrefix(e.Name(), ".export-") {
+			callerTmp = filepath.Join(callerParent, e.Name())
+		}
+	}
+	if callerTmp == "" {
+		t.Fatal("expected surviving caller-side .export-<uuid> temporary")
+	}
+	expRows := opsRows(t, deferDir)
+	if len(expRows) != 1 {
+		t.Fatalf("ops rows after failed ExportTo temp removal = %+v, want 1 row", expRows)
+	}
+	var expOpID string
+	for id, rec := range expRows {
+		expOpID = id
+		if !slices.Equal(rec.Temps, []string{callerTmp}) {
+			t.Fatalf("ExportTo surviving Temps = %v, want [%s]", rec.Temps, callerTmp)
+		}
+	}
+	if deferStore.opClaimHeld(expOpID) {
+		t.Fatalf("export op claim %s still held after deferred teardown", expOpID)
+	}
+
+	removeOpTemp = origRemoveOpTemp
+	sweepRes, err := deferStore.DebrisSweep(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(sweepRes.CollectedPaths, callerTmp) {
+		t.Fatalf("DebrisSweep CollectedPaths = %v, want %s", sweepRes.CollectedPaths, callerTmp)
+	}
+	if _, err := os.Stat(callerTmp); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("callerTmp survived DebrisSweep: %v", err)
+	}
+	if len(opsRows(t, deferDir)) != 0 {
+		t.Fatalf("ops rows survived DebrisSweep: %+v", opsRows(t, deferDir))
+	}
+	requireRetired(t, deferStore.opLockPath(expOpID))
+}
+
+func TestLoadOpTempAndForeignOpSweepProtection(t *testing.T) {
+	ctx := context.Background()
+	dir := scratchDir(t)
+	s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+
+	// Paired negative control: atomicfile write temporaries in oci/
+	// (.tmp-*) must never be touched by unownedOpTempPaths in DebrisSweep
+	// or Collect.
+	atomicTmp := filepath.Join(s.ociDir, ".tmp-keep")
+	if err := os.WriteFile(atomicTmp, []byte(`{"schemaVersion":2}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Live opKindLoad row protects oci/.load-<uuid> from concurrent
+	// DebrisSweep and Collect.
+	liveLoadTmp := filepath.Join(s.ociDir, ".load-live-op")
+	if err := os.MkdirAll(liveLoadTmp, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	liveClaim, err := s.BeginOp(ctx, opKindLoad, nil, []string{liveLoadTmp})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DebrisSweep(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(liveLoadTmp); err != nil {
+		t.Fatalf("DebrisSweep removed live load op temporary: %v", err)
+	}
+	if _, err := s.Collect(ctx, CollectOpts{Grace: -1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(liveLoadTmp); err != nil {
+		t.Fatalf("Collect removed live load op temporary: %v", err)
+	}
+	if _, err := os.Stat(atomicTmp); err != nil {
+		t.Fatalf("oci/.tmp-keep removed during live load sweep: %v", err)
+	}
+
+	// Retiring the op directly via EndOp leaves liveLoadTmp unowned on
+	// disk: DebrisSweep and Collect must both sweep unowned oci/.load-*.
+	if err := s.EndOp(ctx, liveClaim); err != nil {
+		t.Fatal(err)
+	}
+	dRes, err := s.DebrisSweep(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(dRes.CollectedPaths, liveLoadTmp) {
+		t.Fatalf("DebrisSweep CollectedPaths = %v, missing unowned %s", dRes.CollectedPaths, liveLoadTmp)
+	}
+	if _, err := os.Stat(liveLoadTmp); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unowned oci/.load-* survived DebrisSweep: %v", err)
+	}
+
+	unownedCollectLoad := filepath.Join(s.ociDir, ".load-unowned-collect")
+	if err := os.MkdirAll(unownedCollectLoad, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cRes, err := s.Collect(ctx, CollectOpts{Grace: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(cRes.CollectedPaths, unownedCollectLoad) {
+		t.Fatalf("Collect CollectedPaths = %v, missing unowned %s", cRes.CollectedPaths, unownedCollectLoad)
+	}
+	if _, err := os.Stat(unownedCollectLoad); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unowned oci/.load-* survived Collect: %v", err)
+	}
+	if _, err := os.Stat(atomicTmp); err != nil {
+		t.Fatalf("oci/.tmp-keep removed by unowned load sweep: %v", err)
+	}
+
+	// 2. A LIVE foreign-version ops row conservatively protects both
+	// exports/<algo>/.export-* and oci/.load-* from DebrisSweep (and halts
+	// Collect), whereas once that foreign ops row dies its row and lock
+	// file defer while in-store .export-* and .load-* temporaries fall to
+	// the orphan sweep in both DebrisSweep and Collect.
+	const foreignID = "foreign-live-then-dead"
+	foreignRaw := encodeOpRecord(OpRecord{Kind: opKindLoad, Owner: deadIdentity()})
+	foreignRaw[0] = opRecVersion + 1
+	if err := writeRawOpRow(t, dir, foreignID, foreignRaw); err != nil {
+		t.Fatal(err)
+	}
+	foreignHolder, err := oslock.TryAcquire(s.opLockPath(foreignID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if foreignHolder != nil {
+			foreignHolder.Close()
+		}
+	}()
+
+	foreignExportTmp := filepath.Join(dir, "exports", "sha256", ".export-foreign")
+	foreignLoadTmp := filepath.Join(s.ociDir, ".load-foreign")
+	for _, p := range []string{foreignExportTmp, foreignLoadTmp} {
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if _, err := s.DebrisSweep(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{foreignExportTmp, foreignLoadTmp, atomicTmp} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("DebrisSweep removed %s while foreign ops row was live: %v", p, err)
+		}
+	}
+	cLiveRes, err := s.Collect(ctx, CollectOpts{Grace: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(cLiveRes.ForeignVersionRows, foreignID) {
+		t.Fatalf("Collect ForeignVersionRows = %v, want %s", cLiveRes.ForeignVersionRows, foreignID)
+	}
+	for _, p := range []string{foreignExportTmp, foreignLoadTmp, atomicTmp} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("Collect removed %s while foreign ops row was live: %v", p, err)
+		}
+	}
+
+	// Foreign op dies: lock released, row and lock file persist (deferred),
+	// while in-store .export-* and .load-* temporaries are swept by both
+	// DebrisSweep and Collect, leaving oci/.tmp-keep intact.
+	if err := foreignHolder.Close(); err != nil {
+		t.Fatal(err)
+	}
+	foreignHolder = nil
+
+	dDeadRes, err := s.DebrisSweep(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{foreignExportTmp, foreignLoadTmp} {
+		if !slices.Contains(dDeadRes.CollectedPaths, p) {
+			t.Fatalf("DebrisSweep CollectedPaths = %v, missing %s after foreign op died", dDeadRes.CollectedPaths, p)
+		}
+		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s survived DebrisSweep after foreign op died: %v", p, err)
+		}
+	}
+	if _, ok := opsRowsRaw(t, dir)[foreignID]; !ok {
+		t.Fatal("dead foreign ops row reclaimed instead of deferred")
+	}
+	if _, err := os.Stat(s.opLockPath(foreignID)); err != nil {
+		t.Fatalf("dead foreign ops lock file removed: %v", err)
+	}
+	if _, err := os.Stat(atomicTmp); err != nil {
+		t.Fatalf("oci/.tmp-keep removed by DebrisSweep: %v", err)
+	}
+
+	deadForeignExport2 := filepath.Join(dir, "exports", "sha256", ".export-foreign-collect")
+	deadForeignLoad2 := filepath.Join(s.ociDir, ".load-foreign-collect")
+	for _, p := range []string{deadForeignExport2, deadForeignLoad2} {
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cDeadRes, err := s.Collect(ctx, CollectOpts{Grace: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cDeadRes.ForeignVersionRows) != 0 {
+		t.Fatalf("dead foreign ops row halted Collect: %v", cDeadRes.ForeignVersionRows)
+	}
+	for _, p := range []string{deadForeignExport2, deadForeignLoad2} {
+		if !slices.Contains(cDeadRes.CollectedPaths, p) {
+			t.Fatalf("Collect CollectedPaths = %v, missing %s after foreign op died", cDeadRes.CollectedPaths, p)
+		}
+		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s survived Collect after foreign op died: %v", p, err)
+		}
+	}
+	if _, ok := opsRowsRaw(t, dir)[foreignID]; !ok {
+		t.Fatal("dead foreign ops row removed during Collect")
+	}
+	if _, err := os.Stat(s.opLockPath(foreignID)); err != nil {
+		t.Fatalf("dead foreign ops lock file removed during Collect: %v", err)
+	}
+	if _, err := os.Stat(atomicTmp); err != nil {
+		t.Fatalf("oci/.tmp-keep removed during Collect: %v", err)
+	}
+}

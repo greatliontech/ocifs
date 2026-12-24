@@ -1310,3 +1310,73 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "786ddcdf7c6d12f690fd55d873957512fe942d97fac4c1ce682ba417e485b15c"
 }
+
+bindings {
+  requirement_id: "REQ-store-bookkeeping"
+  content_hash: "489b1210b0f68caa862ea16f0d6a7ff81047be6642a54f9e500c96a411d1b937"
+  source_hash: "4446fb69b58b5c641849233390e99deb0df252b05709ae08b6b3266be0f48130"
+  backend: "go"
+  symbol: "github.com/greatliontech/ocifs/internal/store.Store.EndOpWithTemps"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "963daeb62a7183d57788a3189753aaea1b7fdaed8ab96e05173f44933afa94ef"
+}
+
+bindings {
+  requirement_id: "REQ-store-bookkeeping"
+  content_hash: "489b1210b0f68caa862ea16f0d6a7ff81047be6642a54f9e500c96a411d1b937"
+  source_hash: "4446fb69b58b5c641849233390e99deb0df252b05709ae08b6b3266be0f48130"
+  backend: "go"
+  symbol: "github.com/greatliontech/ocifs/internal/store.TestLoadOpTempAndForeignOpSweepProtection"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "6c79590ec12c3188a5aad58c39a4750b7cbc99e36317874f3ff4d0182638f47b"
+}
+
+bindings {
+  requirement_id: "REQ-store-gc-roots"
+  content_hash: "681dd26dda6e4109e5cd5f2cff2c16d08043622e429d7e6188a817365ef81af0"
+  source_hash: "8c758665972bc1d382ce02065204e5cf387b99612ffd93e4ec8e59e2580b46a8"
+  backend: "go"
+  symbol: "github.com/greatliontech/ocifs/internal/store.Store.unownedOpTempPaths"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "a8f87a850dfc278d55160fe2eb939c0f2e96faf8a253f4cbad78ac46fe2e36ef"
+}
+
+bindings {
+  requirement_id: "REQ-store-gc-roots"
+  content_hash: "681dd26dda6e4109e5cd5f2cff2c16d08043622e429d7e6188a817365ef81af0"
+  source_hash: "8c758665972bc1d382ce02065204e5cf387b99612ffd93e4ec8e59e2580b46a8"
+  backend: "go"
+  symbol: "github.com/greatliontech/ocifs/internal/store.TestLoadOpTempAndForeignOpSweepProtection"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "6c79590ec12c3188a5aad58c39a4750b7cbc99e36317874f3ff4d0182638f47b"
+}
+
+bindings {
+  requirement_id: "REQ-store-gc-collect"
+  content_hash: "acfa3380c33613fde8c0a783ed08e8fd47ce8625508d717203b0c7378871ed5f"
+  source_hash: "1eef85e1e5270a468182006c7427f6f4a9ee469266eda8b15fc08db836b07a6e"
+  backend: "go"
+  symbol: "github.com/greatliontech/ocifs/internal/store.Store.unownedOpTempPaths"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "a8f87a850dfc278d55160fe2eb939c0f2e96faf8a253f4cbad78ac46fe2e36ef"
+}
+
+bindings {
+  requirement_id: "REQ-store-gc-collect"
+  content_hash: "acfa3380c33613fde8c0a783ed08e8fd47ce8625508d717203b0c7378871ed5f"
+  source_hash: "1eef85e1e5270a468182006c7427f6f4a9ee469266eda8b15fc08db836b07a6e"
+  backend: "go"
+  symbol: "github.com/greatliontech/ocifs/internal/store.TestLoadAndExportOpTempTeardownAndScopedStaging"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "2e675830bdd1ff03a27fbc7bc1bc0f602e82d77a46c288317e9f25c1554ad3e6"
+}
+
+bindings {
+  requirement_id: "REQ-store-gc-collect"
+  content_hash: "acfa3380c33613fde8c0a783ed08e8fd47ce8625508d717203b0c7378871ed5f"
+  source_hash: "1eef85e1e5270a468182006c7427f6f4a9ee469266eda8b15fc08db836b07a6e"
+  backend: "go"
+  symbol: "github.com/greatliontech/ocifs/internal/store.TestLoadOpTempAndForeignOpSweepProtection"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "6c79590ec12c3188a5aad58c39a4750b7cbc99e36317874f3ff4d0182638f47b"
+}

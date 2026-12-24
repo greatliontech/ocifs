@@ -86,7 +86,7 @@ A store initialized at `<workdir>` uses a tiered directory layout verified on ev
     ├── ingest                     # Single-writer ingest and GC lease
     ├── mount-<mount-id>           # Live mount liveness claim
     ├── upper-<upper-name>         # Exclusive writable-mount arbitration claim
-    ├── op-<op-id>                 # In-flight export, archive, sweep, or Hold claim
+    ├── op-<op-id>                 # In-flight export, archive, index, load, sweep, or Hold claim
     └── export-<algo>-<hex>        # Per-digest ExportVerified heal serialization lock
 ```
 
@@ -98,7 +98,7 @@ A store initialized at `<workdir>` uses a tiered directory layout verified on ev
 - `layeridx`: unpacked tar header indexes keyed by `<algo>\x00<hex>`. Regenerable caches that self-heal from retained OCI blobs when missing, truncated, or written by a foreign format version.
 - `mounts`: live mount records (diagnostic owner identity, served image digest, upper name, mountpoint, published flag, and `projection.Report`).
 - `uppers`: named upper base-image bindings (plain digest string, enforcing single-base lineage).
-- `ops`: extra-transactional operations (`export`, `archive`, `sweep`, `hold`) pinning digests and tracking temporary paths for crash cleanup.
+- `ops`: extra-transactional operations (`export`, `archive`, `index`, `load`, `sweep`, `hold`) pinning digests and tracking temporary paths for crash cleanup.
 - `localimages`: locally committed or loaded images and indexes (`createdUnix` timestamp, acquirable offline via `LocalRef(digest)`).
 - `gc`: grace-period first-seen timestamps and active sweep condemnation markers.
 

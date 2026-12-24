@@ -13,8 +13,9 @@ import (
 )
 
 // The ops keyspace (docs/specs/store.md REQ-store-bookkeeping)
-// holds one row per in-flight extra-transactional operation: export
-// materializations, commits, sweeps. A row's claim lock (held-lock
+// holds one row per in-flight extra-transactional operation: exports,
+// archives, index exports, archive loads, sweeps, and consumer holds.
+// A row's claim lock (held-lock
 // liveness) is its life: while held, its pinned digests are
 // collection roots and its recorded temporaries are sweep-exempt.
 // Unheld, the row is debris. The ingest lease is not a row at all —
@@ -29,6 +30,7 @@ const (
 	// row pins its source.
 	opKindArchive = "archive"
 	opKindIndex   = "index"
+	opKindLoad    = "load"
 	opKindSweep   = "sweep"
 	opKindHold    = "hold"
 )
@@ -264,6 +266,33 @@ func (s *Store) EndOp(ctx context.Context, claim *OpClaim) error {
 		return err
 	}
 	return retired(claim.lock.Retire())
+}
+
+// EndOpWithTemps removes an operation's temporary paths before
+// deleting its ops row and retiring its claim, in that order
+// (fallible filesystem cleanup first, matching reclaimDeadOps). If
+// removing any temporary fails, the claim lock is released without
+// deleting the row or unlinking the lock file so a later sweep
+// retries reclamation.
+func (s *Store) EndOpWithTemps(ctx context.Context, c *OpClaim, temps ...string) error {
+	if c == nil {
+		return nil
+	}
+	acted := true
+	var firstErr error
+	for _, tmp := range temps {
+		if err := removeOpTemp(tmp); err != nil && !errors.Is(err, os.ErrNotExist) {
+			acted = false
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	if !acted {
+		c.lock.Close()
+		return firstErr
+	}
+	return s.EndOp(ctx, c)
 }
 
 // retired reads a retirement's error: an unlink refused (on windows,

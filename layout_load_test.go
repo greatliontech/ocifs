@@ -1671,3 +1671,87 @@ func TestWriteLayoutAndLoadIndexRejectNegativeDescriptorSizes(t *testing.T) {
 		t.Fatal("WriteLayout opened layer stream despite negative descriptor size")
 	}
 }
+
+func TestLoadArchiveStagesInWorkDirWithoutAmbientTempDir(t *testing.T) {
+	ctx := context.Background()
+	scratch := scratchtest.In(t, filepath.Join(".scratch", "ocifs-load-workdir-staging"))
+
+	tree := filepath.Join(scratch, "tree")
+	writeTree(t, tree, map[string]string{"bin/app": "workdir-staged-payload"}, 0o644, time.Unix(0, 0))
+	built, err := BuildIndex(ctx, BuildSpec{
+		Platforms: map[string]PlatformSpec{
+			"linux/amd64": {Layers: []LayerSource{{Dir: tree}}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	layoutDir := filepath.Join(scratch, "src-layout")
+	if err := built.WriteLayout(layoutDir); err != nil {
+		t.Fatal(err)
+	}
+	tarGzPath := filepath.Join(scratch, "layout.tar.gz")
+	writeTarGzFromDir(t, layoutDir, tarGzPath)
+	corruptPath := filepath.Join(scratch, "corrupt.tar.gz")
+	if err := os.WriteFile(corruptPath, []byte{0x1f, 0x8b, 0x08, 0x00, 0xff}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Poison ambient TMPDIR/TMP/TEMP to a non-existent path so any ambient os.MkdirTemp("", ...) fails immediately.
+	missingTmp := filepath.Join(scratch, "nonexistent-ambient-tmp", "sub")
+	t.Setenv("TMPDIR", missingTmp)
+	t.Setenv("TMP", missingTmp)
+	t.Setenv("TEMP", missingTmp)
+
+	storeDir := filepath.Join(scratch, "store")
+	ofs, err := New(
+		WithWorkDir(storeDir),
+		WithPullPolicy(PullNever),
+		WithDefaultPlatform(v1.Platform{OS: "linux", Architecture: "amd64"}),
+		WithTransport(failOnDialTransport{t: t}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ofs.Close()
+
+	// Failed archive load must clean up its .load-* staging directory and op lock file.
+	if _, _, err := ofs.Load(ctx, corruptPath); err == nil {
+		t.Fatal("expected corrupt archive Load to fail")
+	}
+	assertNoLoadStagingResidue := func(phase string) {
+		t.Helper()
+		entries, err := os.ReadDir(filepath.Join(storeDir, "oci"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".load-") {
+				t.Fatalf("%s Load leaked staging directory %s in store/oci", phase, e.Name())
+			}
+		}
+		lockEntries, err := os.ReadDir(filepath.Join(storeDir, "locks"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range lockEntries {
+			if strings.HasPrefix(e.Name(), "op-load-") {
+				t.Fatalf("%s Load leaked op lock file %s in store/locks", phase, e.Name())
+			}
+		}
+	}
+	assertNoLoadStagingResidue("failed")
+
+	// Valid archive load succeeds purely within storeDir without consulting ambient TMPDIR/TMP/TEMP.
+	gotDigest, gotPlats, err := ofs.Load(ctx, tarGzPath)
+	if err != nil {
+		t.Fatalf("Load with poisoned ambient TMPDIR failed: %v", err)
+	}
+	if gotDigest != built.Digest() || len(gotPlats) != 1 {
+		t.Fatalf("Load = (%s, %v), want (%s, 1 platform)", gotDigest, gotPlats, built.Digest())
+	}
+	assertNoLoadStagingResidue("successful")
+	if _, err := ofs.Pull(ctx, LocalRef(gotDigest)); err != nil {
+		t.Fatalf("offline Pull(LocalRef) after archive Load failed: %v", err)
+	}
+}

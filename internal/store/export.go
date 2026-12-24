@@ -208,11 +208,7 @@ func (s *Store) ExportVerified(ctx context.Context, img *Image) (string, error) 
 	if err != nil {
 		return "", err
 	}
-	defer func() { _ = s.EndOp(context.WithoutCancel(ctx), opClaim) }()
-	defer func() {
-		_ = forceRemoveTree(tmp)
-		_ = forceRemoveTree(condemned)
-	}()
+	defer func() { _ = s.EndOpWithTemps(context.WithoutCancel(ctx), opClaim, tmp, condemned) }()
 
 	if err := os.Mkdir(tmp, 0o755); err != nil {
 		return "", err
@@ -331,14 +327,13 @@ func (s *Store) materializeAt(ctx context.Context, view *layer.View, final strin
 	if err != nil {
 		return err
 	}
-	defer func() { _ = s.EndOp(context.WithoutCancel(ctx), opClaim) }()
+	defer func() { _ = s.EndOpWithTemps(context.WithoutCancel(ctx), opClaim, tmp) }()
 	if err := os.MkdirAll(parent, 0o755); err != nil {
 		return err
 	}
 	if err := os.Mkdir(tmp, 0o755); err != nil {
 		return err
 	}
-	defer func() { _ = forceRemoveTree(tmp) }()
 	root, err := os.OpenRoot(tmp)
 	if err != nil {
 		return err
