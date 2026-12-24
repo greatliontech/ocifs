@@ -606,7 +606,8 @@ func TestConstructionClonesSettingsAndIgnoresNilOptions(t *testing.T) {
 	}
 
 	// Defensive validation: empty/whitespace workDir refused, nil Hold.Release
-	// is a no-op, and zero-value OCIFS refuses BuildIndex/Publish/DiscoverCarriers.
+	// is a no-op, and zero-value OCIFS refuses BuildIndex, Registry, Load,
+	// LoadIndex, Index, and DiscoverCarriers.
 	for _, badDir := range []string{"", "   "} {
 		if _, err := New(WithWorkDir(badDir)); err == nil || !strings.Contains(err.Error(), "empty work directory") {
 			t.Fatalf("New(WithWorkDir(%q)) = %v, want empty work directory error", badDir, err)
@@ -617,11 +618,20 @@ func TestConstructionClonesSettingsAndIgnoresNilOptions(t *testing.T) {
 		t.Fatalf("(*Hold)(nil).Release = %v, want nil", err)
 	}
 	var zeroOCIFS OCIFS
-	if _, err := zeroOCIFS.BuildIndex(context.Background(), BuildRequest{}); err == nil {
+	if _, err := zeroOCIFS.BuildIndex(context.Background(), BuildSpec{}); err == nil {
 		t.Fatal("zeroOCIFS.BuildIndex succeeded")
 	}
-	if _, err := zeroOCIFS.Publish(context.Background(), PublishRequest{}); err == nil {
-		t.Fatal("zeroOCIFS.Publish succeeded")
+	if zeroOCIFS.Registry() != nil {
+		t.Fatal("zeroOCIFS.Registry returned non-nil")
+	}
+	if _, _, err := zeroOCIFS.Load(context.Background(), "layout"); err == nil {
+		t.Fatal("zeroOCIFS.Load succeeded")
+	}
+	if _, err := zeroOCIFS.LoadIndex(context.Background(), nil); err == nil {
+		t.Fatal("zeroOCIFS.LoadIndex succeeded")
+	}
+	if _, err := zeroOCIFS.Index(context.Background(), v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("a", 64)}); err == nil {
+		t.Fatal("zeroOCIFS.Index succeeded")
 	}
 	for _, err := range zeroOCIFS.DiscoverCarriers(context.Background(), "example.com/a/b", v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("a", 64)}) {
 		if err == nil {

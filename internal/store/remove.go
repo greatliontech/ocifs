@@ -1,9 +1,11 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 
@@ -100,8 +102,33 @@ func (s *Store) liveMounts(tx *pando.Tx) (liveMounts, error) {
 	return live, nil
 }
 
-// RemoveImage deletes a committed image's root row. A digest a
-// live mount serves is refused, as is one a live mount row this
+// localImageChildren returns h together with any child manifest digests
+// named by h when h is a retained OCI Image Index.
+func (s *Store) localImageChildren(h v1.Hash) []v1.Hash {
+	out := []v1.Hash{h}
+	raw, err := os.ReadFile(s.ociBlobPath(h))
+	if err != nil {
+		return out
+	}
+	kind, _, err := manifestKind(raw)
+	if err != nil || kind != kindIndex {
+		return out
+	}
+	im, err := v1.ParseIndexManifest(bytes.NewReader(raw))
+	if err != nil {
+		return out
+	}
+	for _, d := range im.Manifests {
+		if d.Digest != (v1.Hash{}) && !slices.Contains(out, d.Digest) {
+			out = append(out, d.Digest)
+		}
+	}
+	return out
+}
+
+// RemoveImage deletes a committed or locally loaded image's root row. A
+// digest a live mount serves (directly or through a platform-selected
+// child of a local index) is refused, as is one a live mount row this
 // version cannot read may serve.
 func (s *Store) RemoveImage(ctx context.Context, manifest v1.Hash) error {
 	err := s.bk.db.Update(ctx, func(tx *pando.Tx) error {
@@ -109,8 +136,11 @@ func (s *Store) RemoveImage(ctx context.Context, manifest v1.Hash) error {
 		if err != nil {
 			return err
 		}
-		if ids := live.served[manifest]; len(ids) > 0 {
-			return fmt.Errorf("image %s is served by live mount %q", manifest, ids[0])
+		related := s.localImageChildren(manifest)
+		for _, candidate := range related {
+			if ids := live.served[candidate]; len(ids) > 0 {
+				return fmt.Errorf("image %s is served by live mount %q", manifest, ids[0])
+			}
 		}
 		if len(live.foreign) > 0 {
 			return fmt.Errorf("image %s removal refused: live mount row %q is unreadable to this version", manifest, live.foreign[0])
@@ -122,17 +152,23 @@ func (s *Store) RemoveImage(ctx context.Context, manifest v1.Hash) error {
 		if _, err := ks.Delete(layerKey(manifest)); err != nil {
 			return err
 		}
-		// Acquisition of a committed image records a local-namespace
-		// refs row (REQ-store-gc-roots digest-form rooting). Removal
-		// severs those resolution rows too, or the image would stay
-		// rooted by its own past mounts (api.md REQ-api-remove).
+		// Acquisition of a committed or locally loaded image records a
+		// local-namespace refs row (REQ-store-gc-roots digest-form
+		// rooting). Removal severs those resolution rows too, or the
+		// image would stay rooted by its own past mounts
+		// (api.md REQ-api-remove).
 		refs, err := tx.Tree(ksRefs)
 		if err != nil {
 			return err
 		}
+		relatedStrs := make(map[string]bool, len(related))
+		for _, candidate := range related {
+			relatedStrs[candidate.String()] = true
+		}
 		var stale [][]byte
 		if err := walkTree(refs, func(k, v []byte) error {
-			if strings.HasPrefix(string(k), LocalRegistry+"\x00") && string(v) == manifest.String() {
+			reg, _, ok := strings.Cut(string(k), "\x00")
+			if ok && IsLocalRegistry(reg) && relatedStrs[string(v)] {
 				stale = append(stale, append([]byte(nil), k...))
 			}
 			return nil
@@ -234,7 +270,6 @@ func (s *Store) RemoveAll(ctx context.Context) ([]v1.Hash, error) {
 		if err != nil {
 			return err
 		}
-		served := func(h v1.Hash) bool { return len(live.foreign) > 0 || len(live.served[h]) > 0 }
 		refs, err := tx.Tree(ksRefs)
 		if err != nil {
 			return err
@@ -248,8 +283,27 @@ func (s *Store) RemoveAll(ctx context.Context) ([]v1.Hash, error) {
 		}
 		var keys [][]byte
 		if err := walkTree(images, func(k, _ []byte) error {
-			if h, ok := digestFromKey(k); ok && served(h) {
+			h, ok := digestFromKey(k)
+			if !ok {
+				keys = append(keys, append([]byte(nil), k...))
+				return nil
+			}
+			if len(live.foreign) > 0 || len(live.served[h]) > 0 {
 				kept = append(kept, h)
+				return nil
+			}
+			var servedChildren []v1.Hash
+			for _, c := range s.localImageChildren(h) {
+				if c != h && len(live.served[c]) > 0 {
+					servedChildren = append(servedChildren, c)
+				}
+			}
+			if len(servedChildren) > 0 {
+				for _, c := range servedChildren {
+					if !slices.Contains(kept, c) {
+						kept = append(kept, c)
+					}
+				}
 				return nil
 			}
 			keys = append(keys, append([]byte(nil), k...))

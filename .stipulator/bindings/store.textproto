@@ -1280,3 +1280,33 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "250ee7b4ee54b56230848717c9d99bdb6092bddb17293070ab037c52487e8088"
 }
+
+bindings {
+  requirement_id: "REQ-store-local-images"
+  content_hash: "85d96f646c5245e46770ca8e4648ebfe3b440986e1e7a8febbc9d273872dd90b"
+  source_hash: "6bc4fedd342667ef508e942421144fd4cc99f1dabb7f122bc7b36e7d0b14d7d1"
+  backend: "go"
+  symbol: "github.com/greatliontech/ocifs/internal/store.IsLocalRegistry"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "8e04ed39e9a7113d66d2bd4522b62a03ecff26bff4cc260826fbc7ea1a3dde5e"
+}
+
+bindings {
+  requirement_id: "REQ-store-local-images"
+  content_hash: "85d96f646c5245e46770ca8e4648ebfe3b440986e1e7a8febbc9d273872dd90b"
+  source_hash: "6bc4fedd342667ef508e942421144fd4cc99f1dabb7f122bc7b36e7d0b14d7d1"
+  backend: "go"
+  symbol: "github.com/greatliontech/ocifs.TestLocalNamespaceCasePortAndTrailingDotIsolation"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "26c517681b8135228df9fab149c4d7b683a889f1fbd3bbd5c783cce794ecbbad"
+}
+
+bindings {
+  requirement_id: "REQ-store-local-images"
+  content_hash: "85d96f646c5245e46770ca8e4648ebfe3b440986e1e7a8febbc9d273872dd90b"
+  source_hash: "6bc4fedd342667ef508e942421144fd4cc99f1dabb7f122bc7b36e7d0b14d7d1"
+  backend: "go"
+  symbol: "github.com/greatliontech/ocifs.TestPropertyLocalRegistryVariantsNeverDial"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "786ddcdf7c6d12f690fd55d873957512fe942d97fac4c1ce682ba417e485b15c"
+}

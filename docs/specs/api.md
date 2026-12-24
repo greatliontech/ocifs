@@ -2,16 +2,17 @@
 
 The `ocifs` repository exposes two Go modules: the root `ocifs`
 module (`github.com/greatliontech/ocifs`), providing store
-initialization, credential resolution, image acquisition, resolution,
-signature-carrier discovery, deterministic image-index building and
-publishing, export, archive, commit, holds, removal, and garbage
-collection with zero filesystem-mount dependencies; and the nested
-`mount` module (`github.com/greatliontech/ocifs/mount`), providing
-live filesystem projection mounting, mount-report inspection, and the
-`ocifs` (`mount/cmd/ocifs`) and `ocifs-fskit`
-(`mount/cmd/ocifs-fskit`) CLIs. This spec pins the observable behavior
-of both surfaces; Go shapes (option names, signatures) live in the
-code and its doc comments.
+initialization, credential resolution, stateless registry operations,
+image acquisition, resolution, signature-carrier discovery,
+deterministic image-index building, OCI image-layout reading and
+writing, local archive and index ingest, export, archive, commit,
+holds, removal, and garbage collection with zero filesystem-mount
+dependencies, and the nested `mount` module
+(`github.com/greatliontech/ocifs/mount`), providing live filesystem
+projection mounting, mount-report inspection, and the `ocifs`
+(`mount/cmd/ocifs`) and `ocifs-fskit` (`mount/cmd/ocifs-fskit`) CLIs.
+This spec pins the observable behavior of both surfaces. Go shapes
+(option names, signatures) live in the code and its doc comments.
 
 ## Construction
 
@@ -267,7 +268,34 @@ the report's type is the library's own to name, so a consumer can
 spell what it holds the collection to. The CLI exposes the same
 verb.
 
-## Signature-carrier discovery and deterministic publishing
+## Registry, signature carriers, building, layout, and local ingest
+
+**REQ-api-registry** (behavior): The library MUST offer a stateless
+OCI registry client usable standalone without opening a store on disk
+and equally accessible from a constructed store, sharing the same
+prefix-scoped and optional ambient keychain and custom transport
+configuration (REQ-api-construction, REQ-api-keychain). The client
+provides top-level manifest or index digest resolution by explicit
+reference via `HEAD` (refusing implicit registries, implicit tags, and
+the store's reserved local namespace), tag listing for an explicit
+`<registry>/<repository>` path (honoring pagination and refusing tag
+or digest suffixes, implicit registries, and the store's reserved
+local namespace), lazy signature-carrier discovery (REQ-api-carriers,
+exposing no third-party registry client types in the public contract),
+and pushing of any verified image index to an explicit tag reference
+(REQ-api-publish).
+
+**REQ-api-registry-errors** (behavior): Every remote registry
+operation across both the store and the registry client MUST report
+registry HTTP and transport failures through a distinguishable
+registry error exposing any HTTP status code, the request method and
+redacted request URL (with URL userinfo passwords masked), and any
+standard OCI distribution diagnostic error codes while omitting raw
+upstream HTTP response bodies and request headers, matching a
+distinguishable not-found sentinel when the HTTP status is `404` or
+any diagnostic code is `MANIFEST_UNKNOWN`, `NAME_UNKNOWN`, or
+`BLOB_UNKNOWN`, and preserving underlying context cancellation,
+deadline, and network transport causes.
 
 **REQ-api-carriers** (behavior): The library MUST offer lazy,
 deterministic discovery of OCI signature carriers for a digest at its
@@ -284,25 +312,79 @@ ignored as non-evidence, while malformed or oversized carriers surface
 a distinguishable rejected-carrier error without halting iteration
 over subsequent valid carriers.
 
-**REQ-api-publish** (behavior): The library MUST offer
-container-engine-free assembly and publishing of deterministic
-multi-platform OCI image indexes from per-platform directory trees:
-entries are serialized in canonical sorted slash-path PAX tar order
-owned by `0:0` at Unix epoch `0` with `0755` on directories and
-declared executables (the entrypoint included) and `0644` on all other
-regular files, independent of host permission bits or timestamps,
-refusing symlinks, special files, and case-colliding paths inside
-platform trees. Each platform image builds either from scratch
-(`65534:65534`, working directory `/`) or over an explicit
-digest-pinned base image or index matching `<os>/<arch>` (propagating
-`OSVersion` and `Variant` while stripping inherited base manifest
-annotations, subject, artifact type, and config-descriptor extras as
-well as config labels, author, and legacy build-origin fields so base
-identity metadata never leaks onto derived artifacts), assembled in
-sorted `<os>/<arch>` order. Publishing to an explicit tag reference returns
-`Unchanged` without re-uploading when the tag already holds the built
-digest, and refuses with a distinguishable tag-taken error when the
-tag holds another digest unless `Force` is explicitly requested.
+**REQ-api-publish** (behavior): Pushing any verified image index to an
+explicit tag reference through the registry client (REQ-api-registry)
+MUST refuse implicit registries, implicit tags, digest references, and
+the store's reserved local namespace, returning an unchanged outcome
+without re-uploading when the remote tag already resolves to the
+index's digest, and refusing with a distinguishable tag-taken error
+when the tag holds another digest unless force is explicitly
+requested.
+
+**REQ-api-build** (behavior): The library MUST offer
+container-engine-free deterministic assembly of multi-platform OCI
+image indexes across `<os>/<arch>[/<variant>]` targets in canonical
+sorted platform order from zero or more ordered directory layers per
+platform over either scratch or an explicit base (a digest-pinned
+remote image or index, or a local verified index, propagating
+`OSVersion` and `Variant`). Configuration supports optional entrypoint
+and command arguments (inheriting both from the base unless overridden
+or cleared, and resetting any base-inherited command arguments whenever
+the build overrides or clears the entrypoint unless command arguments
+are also explicitly set), environment variables (`KEY=VALUE` entries
+free of NUL and newline bytes, merging over inherited base environment
+by key unless base environment is cleared), user (defaulting to
+`65534:65534` on scratch and inherited from the base unless
+overridden), working directory (defaulting to `/` on scratch and
+inherited from the base unless overridden), exposed ports, volumes,
+stop signal, caller-declared configuration labels, and caller-declared
+index and per-platform manifest annotations, while unconditionally
+stripping inherited base history, creation timestamp, author, legacy
+build-origin fields, configuration labels, and manifest annotations,
+subject, artifact type, and configuration-descriptor extras. Each
+directory layer is packaged exclusively through a confined root handle
+into canonical sorted slash-path PAX tar entries at Unix epoch `0`,
+owned by `0:0` by default (with optional per-layer default numeric
+ownership and per-path permission and numeric ownership overrides),
+marking directories and declared executables `0755` (automatically
+marking an absolute entrypoint path `0755` when present as a regular
+file in an added layer, with optional strict checks requiring declared
+executables or the entrypoint to exist in added layers) and other
+regular files `0644`, recording in-rootfs symbolic links without
+dereferencing host targets while rejecting link targets that escape
+container `/` (with an option to forbid symbolic links altogether),
+rejecting case-colliding paths by default (with an explicit opt-out),
+refusing host special files and concurrent file size changes, and
+compressing layers deterministically using gzip with zeroed header
+metadata by default, zstd, or uncompressed tar.
+
+**REQ-api-layout** (behavior): The library MUST support offline OCI
+image-layout directories: atomically staging and writing any verified
+image index to a new directory with `0755` directories and `0644`
+files while refusing pre-existing target paths and removing staging
+directories on failure, and reading and cryptographically verifying an
+existing layout directory offline while refusing symbolic links
+anywhere in the layout tree, unwrapping a single-entry top-level
+wrapper index when present, and verifying index, child manifest,
+configuration, platform consistency and uniqueness, and layer blob
+SHA-256 digests.
+
+**REQ-api-load** (behavior): The store MUST offer symmetric local
+image-index ingestion and export: ingesting a verified image index or
+an on-disk OCI image-layout directory, OCI image-layout tar,
+gzipped-tar, or zstd-compressed tar archive, or `docker save` archive
+into the store's local-image namespace under the ingest lease while
+verifying all blob digests, filling missing index descriptor platforms
+from child configurations, skipping `unknown/unknown` attestation
+descriptors, and returning the ingested top-level digest and available
+platforms for immediate offline acquisition under the store's local
+namespace (`store.md` REQ-store-local-images), and exporting any
+store-resident image or index by digest — or from an acquired image
+handle, pinned for the call's span and failing as gone (`store.md`
+REQ-store-gc-collect) if collected beforehand — back as a verified
+image index (wrapping a single manifest in a single-entry OCI image
+index carrying its configuration platform) usable for layout writing,
+registry pushing, or local base inheritance.
 
 ## CLI
 

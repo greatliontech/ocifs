@@ -467,6 +467,10 @@ func (s *Store) newRequest(imageRef string, platform *v1.Platform) (request, err
 	if err != nil {
 		return request{}, err
 	}
+	reg := ref.Context().RegistryStr()
+	if IsLocalRegistry(reg) && !strings.EqualFold(reg, LocalRegistry) {
+		return request{}, fmt.Errorf("reference %s: reserved %s namespace does not accept a port or trailing dot", ref, LocalRegistry)
+	}
 	req := request{ref: ref, platform: s.defaultPlatform, explicit: platform != nil, policy: s.pullPolicy}
 	if platform != nil {
 		req.platform = *platform
@@ -487,7 +491,7 @@ func (s *Store) newRequest(imageRef string, platform *v1.Platform) (request, err
 // failing as under Never whatever the surrounding DNS makes of the
 // name (REQ-store-local-images).
 func (s *Store) newFetcher(req request) *fetcher {
-	return &fetcher{store: s, repo: req.ref.Context(), policy: req.policy, allowed: req.policy != PullNever && !isLocalRef(req.ref.Context().RegistryStr())}
+	return &fetcher{store: s, repo: req.ref.Context(), policy: req.policy, allowed: req.policy != PullNever && !IsLocalRegistry(req.ref.Context().RegistryStr())}
 }
 
 // Image materializes imageRef for the requested platform (nil: the
@@ -631,7 +635,7 @@ func (s *Store) resolveTop(ctx context.Context, req request, lg *leaseGuard) (v1
 	// The local namespace is digest-addressed and never dialed: a
 	// tag under it resolves to nothing, under every policy
 	// (REQ-store-local-images overrides the pull policy wholesale).
-	if isLocalRef(req.ref.Context().RegistryStr()) {
+	if IsLocalRegistry(req.ref.Context().RegistryStr()) {
 		return emptyHash, false, false, fmt.Errorf("reference %s: the %s namespace is digest-addressed", req.ref, LocalRegistry)
 	}
 
@@ -649,7 +653,7 @@ func (s *Store) resolveTop(ctx context.Context, req request, lg *leaseGuard) (v1
 		if found {
 			desc, err := remote.Head(req.ref, s.remoteOpts(ctx)...)
 			if err != nil {
-				return emptyHash, false, false, err
+				return emptyHash, false, false, WrapRegistryError(err)
 			}
 			// Top-level to top-level: a HEAD on a multi-platform
 			// reference returns the index digest, and the ref cache
@@ -662,7 +666,7 @@ func (s *Store) resolveTop(ctx context.Context, req request, lg *leaseGuard) (v1
 
 	desc, err := remote.Get(req.ref, s.remoteOpts(ctx)...)
 	if err != nil {
-		return emptyHash, false, false, err
+		return emptyHash, false, false, WrapRegistryError(err)
 	}
 	// Retention is this request's first content-tier write: the
 	// lease span starts here (REQ-store-single-writer).
@@ -683,12 +687,6 @@ func (s *Store) remoteOpts(ctx context.Context) []remote.Option {
 		opts = append(opts, remote.WithTransport(s.transport))
 	}
 	return opts
-}
-
-// RemoteOpts returns go-containerregistry remote options configured
-// with ctx, the store's keychain, and any custom transport.
-func (s *Store) RemoteOpts(ctx context.Context) []remote.Option {
-	return s.remoteOpts(ctx)
 }
 
 // Transport returns the custom registry RoundTripper configured on the
@@ -724,7 +722,7 @@ func checkPolicy(p PullPolicy) error {
 func (f *fetcher) manifest(ctx context.Context, h v1.Hash) ([]byte, error) {
 	desc, err := remote.Get(f.repo.Digest(h.String()), f.store.remoteOpts(ctx)...)
 	if err != nil {
-		return nil, err
+		return nil, WrapRegistryError(err)
 	}
 	return desc.Manifest, nil
 }
@@ -732,9 +730,13 @@ func (f *fetcher) manifest(ctx context.Context, h v1.Hash) ([]byte, error) {
 func (f *fetcher) blob(ctx context.Context, h v1.Hash) (io.ReadCloser, error) {
 	l, err := remote.Layer(f.repo.Digest(h.String()), f.store.remoteOpts(ctx)...)
 	if err != nil {
-		return nil, err
+		return nil, WrapRegistryError(err)
 	}
-	return l.Compressed()
+	rc, err := l.Compressed()
+	if err != nil {
+		return nil, WrapRegistryError(err)
+	}
+	return WrapRegistryReadCloser(rc), nil
 }
 
 // assemble materializes the top-level artifact for req's platform
@@ -921,7 +923,7 @@ func (s *Store) ensureManifest(ctx context.Context, f *fetcher, h v1.Hash) ([]by
 		return nil, errIncomplete
 	}
 	if !f.allowed {
-		if isLocalRef(f.repo.RegistryStr()) {
+		if IsLocalRegistry(f.repo.RegistryStr()) {
 			return nil, fmt.Errorf("artifact %s is not retained in oci/ and %s images are store-resident, never fetched: the local commit is damaged", h, LocalRegistry)
 		}
 		return nil, fmt.Errorf("artifact %s is not retained in oci/ and pull policy %s forbids fetching it", h, f.policy)
@@ -976,7 +978,7 @@ func (s *Store) fetchMissingBlob(ctx context.Context, f *fetcher, h v1.Hash) err
 		return errIncomplete
 	}
 	if !f.allowed {
-		if isLocalRef(f.repo.RegistryStr()) {
+		if IsLocalRegistry(f.repo.RegistryStr()) {
 			return fmt.Errorf("blob %s is missing from oci/ and %s images are store-resident, never fetched: the local commit is damaged", h, LocalRegistry)
 		}
 		return fmt.Errorf("blob %s is missing from oci/ and pull policy %s forbids fetching it", h, f.policy)
@@ -1021,6 +1023,20 @@ func manifestKind(raw []byte) (artifactKind, types.MediaType, error) {
 	default:
 		return 0, "", errors.New("unrecognized manifest: neither an index nor an image manifest")
 	}
+}
+
+// IsImageManifestBytes verifies that raw JSON encodes a single OCI or
+// Docker v2 schema 2 image manifest rather than an image index or
+// unsupported schema.
+func IsImageManifestBytes(raw []byte) error {
+	kind, _, err := manifestKind(raw)
+	if err != nil {
+		return err
+	}
+	if kind != kindManifest {
+		return errors.New("artifact is an image index, not an image manifest")
+	}
+	return nil
 }
 
 // writeOCIBlob publishes one oci/blobs entry atomically, skipping

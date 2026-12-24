@@ -3,6 +3,7 @@ package ocifs
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -372,6 +373,82 @@ func (o *OCIFS) Resolve(ctx context.Context, imageRef string, opts ...ResolveOpt
 // the store sends for a registry, the consumer sends.
 func (o *OCIFS) Keychain() authn.Keychain { return o.authn }
 
+// Registry returns a stateless OCI registry client sharing this
+// store's configured keychain and custom transport (api.md
+// REQ-api-registry).
+func (o *OCIFS) Registry() *Registry {
+	if o == nil || o.store == nil {
+		return nil
+	}
+	return &Registry{
+		authn:     o.authn,
+		transport: o.store.Transport(),
+	}
+}
+
+// LoadIndex ingests a verified image index into the store's local
+// image namespace under the ingest lease and returns its top-level
+// digest, immediately acquirable offline via LocalRef (api.md
+// REQ-api-load).
+func (o *OCIFS) LoadIndex(ctx context.Context, idx *Index) (v1.Hash, error) {
+	if o == nil || o.store == nil {
+		return v1.Hash{}, errors.New("ocifs: nil OCIFS store")
+	}
+	if idx == nil || idx.idx == nil {
+		return v1.Hash{}, errors.New("ocifs: nil Index")
+	}
+	for _, p := range idx.platforms {
+		if !store.ValidPlatformToken(p.OS) || !store.ValidPlatformToken(p.Architecture) || (p.Variant != "" && !store.ValidPlatformToken(p.Variant)) {
+			return v1.Hash{}, fmt.Errorf("ocifs: index carries invalid platform %q/%q/%q", p.OS, p.Architecture, p.Variant)
+		}
+		if want := store.FormatPlatform(p.OS, p.Architecture, p.Variant); p.Platform != "" && p.Platform != want {
+			return v1.Hash{}, fmt.Errorf("ocifs: index platform %q mismatches %q", p.Platform, want)
+		}
+	}
+	return o.store.LoadIndex(ctx, idx.ImageIndex())
+}
+
+// Load ingests an on-disk OCI Image Layout directory, an OCI Image
+// Layout tar, tar.gz, or tar.zst archive, or a docker save archive into
+// the store's local image namespace under the ingest lease, verifying
+// all digests, normalizing missing descriptor platforms from child
+// configurations while skipping unknown/unknown attestation
+// descriptors, and returning the local digest and available platforms
+// for offline acquisition via LocalRef (api.md REQ-api-load).
+func (o *OCIFS) Load(ctx context.Context, path string) (v1.Hash, []v1.Platform, error) {
+	if o == nil || o.store == nil {
+		return v1.Hash{}, nil, errors.New("ocifs: nil OCIFS store")
+	}
+	return o.store.Load(ctx, path)
+}
+
+// Index pins digest for the call's span (failing with ErrGone if
+// collected) and exports the store-resident image or index back as a
+// verified in-memory *Index, wrapping a single manifest in a
+// single-entry OCI Image Index carrying its configuration platform
+// (api.md REQ-api-load).
+func (o *OCIFS) Index(ctx context.Context, digest v1.Hash) (*Index, error) {
+	if o == nil || o.store == nil {
+		return nil, errors.New("ocifs: nil OCIFS store")
+	}
+	vIdx, err := o.store.ReadIndex(ctx, digest)
+	if err != nil {
+		return nil, err
+	}
+	return indexFromVerified(vIdx), nil
+}
+
+// Index pins this image's manifest for the call's span (failing with
+// ErrGone if collected since acquisition) and exports it as a verified
+// single-platform *Index usable with Registry.Push, Index.WriteLayout,
+// or BaseSource (api.md REQ-api-load).
+func (i *Image) Index(ctx context.Context) (*Index, error) {
+	if i == nil || i.ofs == nil || i.ofs.store == nil || i.img == nil {
+		return nil, errors.New("ocifs: nil Image")
+	}
+	return i.ofs.Index(ctx, i.Digest())
+}
+
 // Close releases the store's coordination resources — the
 // bookkeeping database's reader slots and writer coordination
 // (docs/specs/store.md REQ-store-bookkeeping). Live mounts are
@@ -472,13 +549,23 @@ type Hold struct {
 // Error is an immutable sentinel error returned by package ocifs.
 type Error = store.Error
 
-// ErrGone refuses a hold over an image a collection took before it,
-// and ErrCondemned one over an image a live sweep has condemned: the
-// consumer re-acquires and holds again (api.md REQ-api-hold).
+// ErrGone refuses a hold or index export over an image a collection
+// took before it, and ErrCondemned refuses a hold over an image a live
+// sweep has condemned: the consumer re-acquires and tries again
+// (api.md REQ-api-hold, REQ-api-load). ErrRegistry classifies remote
+// registry HTTP and transport failures, and ErrNotFound matches HTTP
+// 404 or unknown-artifact OCI diagnostic codes (api.md
+// REQ-api-registry-errors).
 const (
 	ErrGone      Error = store.ErrGone
 	ErrCondemned Error = store.ErrCondemned
+	ErrRegistry  Error = store.ErrRegistry
+	ErrNotFound  Error = store.ErrNotFound
 )
+
+// RegistryError reports a sanitized remote OCI registry HTTP or
+// transport failure (api.md REQ-api-registry-errors).
+type RegistryError = store.RegistryError
 
 // Hold takes a hold over the image (api.md REQ-api-hold): an
 // in-flight operation pinning its manifest, a collection root while

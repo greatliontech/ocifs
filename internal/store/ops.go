@@ -28,6 +28,7 @@ const (
 	// opKindArchive pins an image for an archive's span, as an export
 	// row pins its source.
 	opKindArchive = "archive"
+	opKindIndex   = "index"
 	opKindSweep   = "sweep"
 	opKindHold    = "hold"
 )

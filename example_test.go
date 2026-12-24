@@ -249,17 +249,20 @@ func ExampleBuildIndex() {
 		}
 	}
 
-	built, err := ocifs.BuildIndex(context.Background(), ocifs.BuildRequest{
-		Entrypoint: []string{"/bin/app"},
-		Platforms: map[string]ocifs.PlatformTree{
-			"linux/amd64": {Dir: filepath.Join(tmp, "amd64")},
-			"linux/arm64": {Dir: filepath.Join(tmp, "arm64")},
+	built, err := ocifs.BuildIndex(context.Background(), ocifs.BuildSpec{
+		Config: ocifs.ImageConfig{
+			Entrypoint:                []string{"/bin/app"},
+			RequireEntrypointInLayers: true,
+		},
+		Platforms: map[string]ocifs.PlatformSpec{
+			"linux/amd64": {Layers: []ocifs.LayerSource{{Dir: filepath.Join(tmp, "amd64")}}},
+			"linux/arm64": {Layers: []ocifs.LayerSource{{Dir: filepath.Join(tmp, "arm64")}}},
 		},
 	})
 	if err != nil {
 		panic(err)
 	}
-	for _, img := range built.Images {
+	for _, img := range built.Platforms() {
 		fmt.Printf("%s valid=%v\n", img.Platform, img.Digest.Algorithm == "sha256")
 	}
 	// Output:

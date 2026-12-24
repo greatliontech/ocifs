@@ -214,10 +214,56 @@ func TestLocalNamespaceNeverDials(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	for _, tc := range []struct {
+		reg  string
+		want bool
+	}{
+		{reg: "ocifs.local", want: true},
+		{reg: "OCIFS.LOCAL", want: true},
+		{reg: "OcIfS.LoCaL", want: true},
+		{reg: "ocifs.local.", want: true},
+		{reg: "OCIFS.LOCAL..", want: true},
+		{reg: "ocifs.local:5000", want: true},
+		{reg: "OCIFS.LOCAL.:5000", want: true},
+		{reg: "[ocifs.local]:5000", want: true},
+		{reg: " ocifs.local ", want: true},
+		{reg: "", want: false},
+		{reg: "ghcr.io", want: false},
+		{reg: "ocifs.local.example.com", want: false},
+		{reg: "sub.ocifs.local", want: false},
+		{reg: "myocifs.local", want: false},
+	} {
+		if got := IsLocalRegistry(tc.reg); got != tc.want {
+			t.Fatalf("IsLocalRegistry(%q) = %v, want %v", tc.reg, got, tc.want)
+		}
+	}
+
+	// Mixed-case OCIFS.LOCAL digest acquisition and resolution succeed offline under PullAlways.
+	upperLocalRef := "OCIFS.LOCAL/commits@" + digest.String()
+	cutOK := newStoreAt(t, dir, PullAlways, linuxAMD64, cutTransport(t))
+	if gotTop, err := cutOK.Resolve(context.Background(), upperLocalRef); err != nil || gotTop != digest {
+		t.Fatalf("Resolve(%q) = %s (%v), want %s", upperLocalRef, gotTop, err, digest)
+	}
+	if gotImg, err := cutOK.Image(context.Background(), upperLocalRef, nil); err != nil || gotImg.Hash() != digest {
+		t.Fatalf("Image(%q) = %v (%v), want %s", upperLocalRef, gotImg, err, digest)
+	}
+
 	for _, policy := range []PullPolicy{PullIfNotPresent, PullAlways, PullNever} {
 		cut := newStoreAt(t, dir, policy, linuxAMD64, cutTransport(t))
-		if _, err := cut.Image(context.Background(), LocalRegistry+"/commits:latest", nil); err == nil {
-			t.Fatalf("local tag resolved under %v", policy)
+		for _, badRef := range []string{
+			LocalRegistry + "/commits:latest",
+			"OCIFS.LOCAL/commits:v1",
+			"ocifs.local:5000/commits@" + digest.String(),
+			"OCIFS.LOCAL:5000/commits:v1",
+			"ocifs.local./commits@" + digest.String(),
+			"OCIFS.LOCAL./commits:v1",
+		} {
+			if _, err := cut.Image(context.Background(), badRef, nil); err == nil {
+				t.Fatalf("local ref %q resolved via Image under %v", badRef, policy)
+			}
+			if _, err := cut.Resolve(context.Background(), badRef); err == nil {
+				t.Fatalf("local ref %q resolved via Resolve under %v", badRef, policy)
+			}
 		}
 	}
 

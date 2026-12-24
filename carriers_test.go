@@ -410,7 +410,11 @@ func (rt rewriteHostTransport) RoundTrip(req *http.Request) (*http.Response, err
 	if base == nil {
 		base = http.DefaultTransport
 	}
-	return base.RoundTrip(cloned)
+	resp, err := base.RoundTrip(cloned)
+	if resp != nil {
+		resp.Request = req
+	}
+	return resp, err
 }
 
 func TestDiscoverCarriersRejectsMalformedInputsWithoutPanicOrPoisoning(t *testing.T) {
@@ -432,16 +436,13 @@ func TestDiscoverCarriersRejectsMalformedInputsWithoutPanicOrPoisoning(t *testin
 
 	// 2. Invalid or unsupported caller digests (short sha256 or sha512) must return
 	//    errors cleanly without panicking or dialing.
-	repoValid, err := name.NewRepository("ghcr.io/org/plugin")
-	if err != nil {
-		t.Fatal(err)
-	}
+	noDialReg := NewRegistry(WithTransport(failOnDialTransport{t: t}))
 	for _, badSubj := range []v1.Hash{
 		{Algorithm: "sha256", Hex: "abcd"},
 		{Algorithm: "sha512", Hex: strings.Repeat("e", 128)},
 	} {
 		var badDigestErr error
-		for _, cerr := range DiscoverCarriers(context.Background(), repoValid, badSubj, remote.WithTransport(failOnDialTransport{t: t})) {
+		for _, cerr := range noDialReg.DiscoverCarriers(context.Background(), "ghcr.io/org/plugin", badSubj) {
 			badDigestErr = cerr
 		}
 		if badDigestErr == nil {
@@ -581,35 +582,261 @@ func TestDiscoverCarriersRejectsMalformedInputsWithoutPanicOrPoisoning(t *testin
 	_ = declaredHugeHash
 	_ = missingBlobHash
 
-	// Query through a non-loopback name.Insecure repository ("http" scheme) so we
-	// also verify DiscoverCarriers preserves name.Insecure across referrers,
-	// manifest fetches, and .sig fallback tag checks.
-	insecureRepo, err := name.NewRepository("registry.example.invalid:5000/team/resilient", name.Insecure)
+	// Query through both a non-loopback https repository and a loopback http
+	// repository via standalone NewRegistry so both scheme branches of
+	// repoNameOpts are exercised across referrers, manifest fetches, and .sig
+	// fallback tag checks.
+	for _, tc := range []struct {
+		repo       string
+		wantScheme string
+	}{
+		{repo: "ghcr.io/team/resilient", wantScheme: "https"},
+		{repo: "127.0.0.1:5000/team/resilient", wantScheme: "http"},
+	} {
+		standaloneReg := NewRegistry(WithTransport(rewriteHostTransport{
+			t:          t,
+			wantScheme: tc.wantScheme,
+			targetHost: u.Host,
+		}))
+		var valid []Carrier
+		var rejected int
+		for c, cerr := range standaloneReg.DiscoverCarriers(context.Background(), tc.repo, subjectDigest) {
+			if cerr != nil {
+				if errors.Is(cerr, ErrRejectedCarrier) {
+					rejected++
+					continue
+				}
+				t.Fatalf("%s: unexpected non-rejected error: %v", tc.repo, cerr)
+			}
+			valid = append(valid, c)
+		}
+		if rejected != 5 {
+			t.Fatalf("%s: rejected carriers = %d, want 5 (bad digest + index mediaType + declared huge + missing 404 blob + corrupt JSON)", tc.repo, rejected)
+		}
+		if len(valid) != 1 || string(valid[0].BundleJSON) != `{"bundle":"survives-extra-descriptor-annotation"}` {
+			t.Fatalf("%s: surviving valid carriers = %+v, want 1 surviving bundle", tc.repo, valid)
+		}
+	}
+}
+
+func TestDiscoverCarriersMismatchedReferrerContentSizeAndDigestContinuesToSigTag(t *testing.T) {
+	var sigHits atomic.Int64
+	reg := newTestReferrersRegistry(true, &sigHits).(*testReferrersRegistry)
+
+	wrongManDigest := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("1", 64)}
+	shortBlobDigest := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("2", 64)}
+	chunkedShortBlobDigest := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("3", 64)}
+	badChecksumBlobDigest := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("4", 64)}
+
+	var injectServer500 atomic.Bool
+	var injectHugeErrorStatus atomic.Int32
+	server500BlobDigest := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("5", 64)}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/manifests/"+wrongManDigest.String()):
+			if code := int(injectHugeErrorStatus.Load()); code != 0 {
+				w.WriteHeader(code)
+				_, _ = w.Write([]byte("secret-huge-error-prefix-"))
+				_, _ = w.Write(bytes.Repeat([]byte("H"), 70<<10))
+				return
+			}
+			// Valid JSON manifest whose SHA-256 does NOT match wrongManDigest.
+			body := []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json"}`)
+			w.Header().Set("Content-Type", string(types.OCIManifestSchema1))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(body)
+			return
+		case strings.HasSuffix(r.URL.Path, "/blobs/"+shortBlobDigest.String()):
+			// Explicit Content-Length (5) mismatches declared manifest descriptor Size (64).
+			body := []byte("short")
+			w.Header().Set("Content-Length", fmt.Sprint(len(body)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(body)
+			return
+		case strings.HasSuffix(r.URL.Path, "/blobs/"+chunkedShortBlobDigest.String()):
+			// Chunked response (no Content-Length header) serving fewer bytes (7) than declared Size (64).
+			w.Header().Set("Transfer-Encoding", "chunked")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("chunked"))
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			return
+		case strings.HasSuffix(r.URL.Path, "/blobs/"+badChecksumBlobDigest.String()):
+			// Exact declared byte length (32) with corrupted payload mismatching declared SHA-256 digest.
+			body := bytes.Repeat([]byte("X"), 32)
+			w.Header().Set("Content-Length", fmt.Sprint(len(body)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(body)
+			return
+		case strings.HasSuffix(r.URL.Path, "/blobs/"+server500BlobDigest.String()):
+			if injectServer500.Load() {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte("secret-500-carrier-blob-failure"))
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		reg.ServeHTTP(w, r)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repoStr := u.Host + "/team/corrupt-carriers"
+	repo, err := name.NewRepository(repoStr)
 	if err != nil {
 		t.Fatal(err)
 	}
 
+	subjectImg := testPlatformImage(t, v1.Platform{OS: "linux", Architecture: "amd64"}, "bin/app", "subject")
+	subjectDigest, err := subjectImg.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.Write(repo.Tag("v1.0.0"), subjectImg); err != nil {
+		t.Fatal(err)
+	}
+	subjectRaw, _ := subjectImg.RawManifest()
+	subjectDesc := v1.Descriptor{MediaType: types.OCIManifestSchema1, Size: int64(len(subjectRaw)), Digest: subjectDigest}
+
+	// Push 3 bundle referrers referencing the size-mismatched, chunked-size-mismatched,
+	// and SHA-256-mismatched layer blobs, plus 1 referrer for optional 500 control.
+	for _, blobDig := range []struct {
+		digest v1.Hash
+		size   int64
+	}{
+		{digest: shortBlobDigest, size: 64},
+		{digest: chunkedShortBlobDigest, size: 64},
+		{digest: badChecksumBlobDigest, size: 32},
+		{digest: server500BlobDigest, size: 32},
+	} {
+		_ = putRawReferrer(
+			t, repo, subjectDesc,
+			sigstoreBundleMediaType, "application/vnd.oci.empty.v1+json",
+			map[string]string{sigstorePredicateKey: cosignSignPredicate},
+			[]v1.Descriptor{{
+				MediaType: types.MediaType(sigstoreBundleMediaType),
+				Size:      blobDig.size,
+				Digest:    blobDig.digest,
+			}},
+			nil, "",
+		)
+	}
+
+	// Inject the manifest-digest-mismatch referrer descriptor into the referrer index.
+	subjectKey := "team/corrupt-carriers@" + subjectDigest.String()
+	reg.mu.Lock()
+	reg.by[subjectKey] = append(reg.by[subjectKey], v1.Descriptor{
+		MediaType:    types.OCIManifestSchema1,
+		Size:         82,
+		Digest:       wrongManDigest,
+		ArtifactType: sigstoreBundleMediaType,
+		Annotations:  map[string]string{sigstorePredicateKey: cosignSignPredicate},
+	})
+	reg.mu.Unlock()
+
+	// Push a valid legacy .sig fallback carrier after all referrers.
+	sigPayload := static.NewLayer([]byte(`{"critical":"surviving-sig-tag"}`), types.MediaType(simpleSigningMediaType))
+	sph, _ := sigPayload.Digest()
+	sps, _ := sigPayload.Size()
+	sigTagName := subjectDigest.Algorithm + "-" + subjectDigest.Hex + signatureTagSuffix
+	_ = putRawReferrer(
+		t, repo, v1.Descriptor{},
+		"", "application/vnd.oci.image.config.v1+json", nil,
+		[]v1.Descriptor{{
+			MediaType: types.MediaType(simpleSigningMediaType),
+			Size:      sps,
+			Digest:    sph,
+			Annotations: map[string]string{
+				annotationSignature: "valid-sig-after-corrupt-referrers",
+			},
+		}},
+		[]v1.Layer{sigPayload}, sigTagName,
+	)
+
+	client := NewRegistry(WithGetenv(func(string) string { return "" }))
 	var valid []Carrier
 	var rejected int
-	for c, cerr := range DiscoverCarriers(
-		context.Background(),
-		insecureRepo,
-		subjectDigest,
-		remote.WithTransport(rewriteHostTransport{t: t, wantScheme: "http", targetHost: u.Host}),
-	) {
+	for c, cerr := range client.DiscoverCarriers(context.Background(), repoStr, subjectDigest) {
 		if cerr != nil {
-			if errors.Is(cerr, ErrRejectedCarrier) {
-				rejected++
-				continue
+			if !errors.Is(cerr, ErrRejectedCarrier) {
+				t.Fatalf("expected ErrRejectedCarrier on mismatched carrier, got: %v", cerr)
 			}
-			t.Fatalf("unexpected non-rejected error: %v", cerr)
+			if errors.Is(cerr, ErrRegistry) {
+				t.Fatalf("corrupt carrier falsely classified as ErrRegistry: %v", cerr)
+			}
+			rejected++
+			continue
 		}
 		valid = append(valid, c)
 	}
+	// 5 rejected referrers: wrongManDigest + shortBlobDigest + chunkedShortBlobDigest +
+	// badChecksumBlobDigest + server500BlobDigest (serving 404 when injectServer500==false).
 	if rejected != 5 {
-		t.Fatalf("rejected carriers = %d, want 5 (bad digest + index mediaType + declared huge + missing 404 blob + corrupt JSON)", rejected)
+		t.Fatalf("rejected carriers = %d, want 5", rejected)
 	}
-	if len(valid) != 1 || string(valid[0].BundleJSON) != `{"bundle":"survives-extra-descriptor-annotation"}` {
-		t.Fatalf("surviving valid carriers = %+v, want 1 surviving bundle", valid)
+	if len(valid) != 1 || valid[0].Kind != CarrierSimpleSigning || valid[0].SimpleSigning.Signature != "valid-sig-after-corrupt-referrers" {
+		t.Fatalf("valid carriers = %+v, want surviving .sig carrier", valid)
+	}
+
+	// Paired negative control: a genuine HTTP 500 registry failure on a carrier blob
+	// MUST surface as ErrRegistry (not ErrRejectedCarrier) and halt iteration before .sig.
+	injectServer500.Store(true)
+	sigHits.Store(0)
+	var sawTransport500 bool
+	for _, cerr := range client.DiscoverCarriers(context.Background(), repoStr, subjectDigest) {
+		if cerr == nil {
+			t.Fatal("expected iteration to halt before .sig carrier on HTTP 500")
+		}
+		if errors.Is(cerr, ErrRejectedCarrier) {
+			continue
+		}
+		if !errors.Is(cerr, ErrRegistry) {
+			t.Fatalf("HTTP 500 carrier blob error = %v, want ErrRegistry", cerr)
+		}
+		if strings.Contains(cerr.Error(), "secret-500-carrier-blob-failure") {
+			t.Fatalf("HTTP 500 carrier blob error leaked raw body: %q", cerr.Error())
+		}
+		sawTransport500 = true
+	}
+	if !sawTransport500 || sigHits.Load() != 0 {
+		t.Fatalf("HTTP 500 control: sawTransport500=%v sigHits=%d, want true/0", sawTransport500, sigHits.Load())
+	}
+	injectServer500.Store(false)
+
+	// Paired negative control for non-2xx responses exceeding go-containerregistry's
+	// 64 KiB error-body limit ("body exceeds 65536 byte limit"): HTTP 500 and HTTP 401
+	// carrier manifest responses with > 64 KiB bodies MUST surface as *RegistryError
+	// (ErrRegistry) and halt iteration rather than misclassifying as ErrRejectedCarrier.
+	for _, errStatus := range []int{http.StatusInternalServerError, http.StatusUnauthorized} {
+		injectHugeErrorStatus.Store(int32(errStatus))
+		sigHits.Store(0)
+		var sawHugeTransportErr bool
+		for _, cerr := range client.DiscoverCarriers(context.Background(), repoStr, subjectDigest) {
+			if cerr == nil {
+				t.Fatalf("HTTP %d >64KiB body: expected iteration to halt before .sig carrier", errStatus)
+			}
+			if errors.Is(cerr, ErrRejectedCarrier) {
+				t.Fatalf("HTTP %d >64KiB body misclassified as ErrRejectedCarrier: %v", errStatus, cerr)
+			}
+			var re *RegistryError
+			if !errors.As(cerr, &re) || !errors.Is(cerr, ErrRegistry) {
+				t.Fatalf("HTTP %d >64KiB body = %T (%v), want *RegistryError", errStatus, cerr, cerr)
+			}
+			if strings.Contains(cerr.Error(), "secret-huge-error-prefix-") {
+				t.Fatalf("HTTP %d >64KiB body leaked payload: %q", errStatus, cerr.Error())
+			}
+			sawHugeTransportErr = true
+		}
+		if !sawHugeTransportErr || sigHits.Load() != 0 {
+			t.Fatalf("HTTP %d >64KiB control: saw=%v sigHits=%d, want true/0", errStatus, sawHugeTransportErr, sigHits.Load())
+		}
 	}
 }

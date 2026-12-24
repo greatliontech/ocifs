@@ -2,21 +2,22 @@
 
 [![Go Reference](https://pkg.go.dev/badge/github.com/greatliontech/ocifs.svg)](https://pkg.go.dev/github.com/greatliontech/ocifs)
 
-Pure Go OCI image acquisition, verification seam, crash-safe local caching, verified filesystem export, daemon archiving, containerless multi-platform image publishing, and cross-platform live filesystem mounting.
+Pure Go OCI image acquisition, verification seam, stateless registry client, crash-safe local caching, verified filesystem export, daemon archiving, containerless deterministic multi-platform image building, OCI layout reading/writing, symmetric local ingest, and cross-platform live filesystem mounting.
 
-`ocifs` is split into two Go modules so consumers of the OCI store, verifier seam, export, archive, and publish APIs carry zero filesystem-mount or CLI dependencies:
+`ocifs` is split into two Go modules so consumers of the OCI store, registry client, builder, layout, verifier seam, export, and archive APIs carry zero filesystem-mount or CLI dependencies:
 
 | Module | Purpose | Platform support |
 | :--- | :--- | :--- |
-| `github.com/greatliontech/ocifs` | OCI store, pull/resolve, verification seam, lazy signature carrier discovery, verified export, daemon archive, deterministic build/publish, ambient keychain, GC, holds, and upper commit | `linux`, `darwin`, `freebsd`, `windows` (pure Go) |
+| `github.com/greatliontech/ocifs` | OCI store, stateless `Registry` client, pull/resolve, verification seam, lazy signature carrier discovery, verified export, daemon archive, deterministic `BuildIndex`, `ReadLayout` / `WriteLayout`, `Load` / `LoadIndex` / `Index`, ambient keychain, GC, holds, and upper commit | `linux`, `darwin`, `freebsd`, `windows` (pure Go) |
 | `github.com/greatliontech/ocifs/mount` | Live read-only and writable filesystem projections (`FUSE`, `FSKit`, `ProjFS`) and the `ocifs` CLI (`mount/cmd/ocifs`) | Linux (`FUSE` read-only & writable), macOS (`FSKit` read-only appex), Windows (`amd64`, `ProjFS` read-only) |
 
 ## Features
 
 - **Crash-safe local OCI store:** Content-addressed blobs and OCI layout files paired with transactional [`pando`](https://github.com/greatliontech/pando) bookkeeping and [`oslock`](https://github.com/greatliontech/oslock) held-lock liveness. Interrupted writes, exports, or dead mounts recover automatically on store open or collection.
-- **Consumer-owned verification seam:** [`WithVerifier`](https://pkg.go.dev/github.com/greatliontech/ocifs#WithVerifier) runs before any layer or export is materialized for a request (including cached references). [`DiscoverCarriers`](https://pkg.go.dev/github.com/greatliontech/ocifs#DiscoverCarriers) yields Sigstore bundle referrers, cosign referrers, and legacy `.sig` tags lazily in deterministic order without pulling signature tooling into `ocifs`.
+- **Stateless registry client and sanitized diagnostics:** `NewRegistry` and `OCIFS.Registry` provide `Resolve` (`HEAD`), paginated `ListTags`, `DiscoverCarriers`, and `Push` (with `PushWithForce` / `ErrTagTaken` protection) without requiring a store on disk. Remote failures report structured `*RegistryError` values (`ErrRegistry`, `ErrNotFound`) stripping raw HTTP bodies, headers, and URL passwords.
+- **Consumer-owned verification seam:** [`WithVerifier`](https://pkg.go.dev/github.com/greatliontech/ocifs#WithVerifier) runs before any layer or export is materialized for a request (including cached references). [`Registry.DiscoverCarriers`](https://pkg.go.dev/github.com/greatliontech/ocifs#Registry.DiscoverCarriers) yields Sigstore bundle referrers, cosign referrers, and legacy `.sig` tags lazily in deterministic order without pulling signature tooling into `ocifs`.
 - **Confined, verified filesystem export:** Materializes unified OCI layer views through `*os.Root` so no path or symlink can escape the target directory. Files are copied out of the CAS rather than hardlinked, preserving CAS immutability. Verified exports check every entry and SHA-256 content digest, atomically healing tampered cache directories or failing closed with `ErrIntegrity` on corrupt CAS blobs.
-- **Daemon archiving and containerless publishing:** `Image.Archive` streams images in `DockerArchive` or `OCILayout` format for direct loading into container daemons. `BuildIndex` and `Publish` assemble reproducible multi-platform OCI indexes directly from directory trees without requiring a container engine.
+- **Daemonless deterministic building, OCI layouts, and symmetric local ingest:** `BuildIndex` assembles reproducible multi-platform `*Index` artifacts (`CompressionGzip`, `CompressionZstd`, `CompressionNone`, full `ImageConfig`, confined symlinks, and `EntryOverride` metadata) over scratch, remote digest-pinned bases, or local `*Index` bases. `Index.WriteLayout` and `ReadLayout` write and cryptographically verify OCI Image Layout directories offline, while `OCIFS.Load`, `OCIFS.LoadIndex`, `OCIFS.Index`, and `Image.Index` move images symmetrically between archives/layouts, the local store (`LocalRef`), and remote registries.
 - **Ambient Docker and Podman credentials:** `WithEnableDefaultKeychain`, `WithAuthSource`, `WithGetenv`, and standalone `NewKeychain` resolve `DOCKER_AUTH_CONFIG`, `DOCKER_CONFIG`, `REGISTRY_AUTH_FILE`, credential helpers with bounded output, and longest-segment-prefix matching.
 - **Live mounts and copy-up commit (`ocifs/mount`):** Serve images as kernel-mounted filesystems with an explicit `mount.Report` recording every platform omission or alteration. On Linux, writable mounts (`WithUpperDir`, `WithNamedUpper`) support copy-up, whiteouts, opaque directories, and unprivileged ownership, xattr, and special-bit preservation, committable back to local OCI images via `OCIFS.Commit`.
 
@@ -131,17 +132,41 @@ func main() {
 }
 ```
 
-### Build a deterministic multi-platform OCI index
+### Build, write, and push a deterministic multi-platform OCI index
 
 ```go
-built, err := ocifs.BuildIndex(ctx, ocifs.BuildRequest{
-	Entrypoint:  []string{"/bin/app"},
-	Executables: []string{"/bin/helper"},
-	Platforms: map[string]ocifs.PlatformTree{
-		"linux/amd64": {Dir: "./dist/linux-amd64"},
-		"linux/arm64": {Dir: "./dist/linux-arm64"},
+idx, err := ocifs.BuildIndex(ctx, ocifs.BuildSpec{
+	Config: ocifs.ImageConfig{
+		Entrypoint:                []string{"/bin/app"},
+		RequireEntrypointInLayers: true,
+		Env:                       []string{"APP_ENV=prod"},
+	},
+	Compression: ocifs.CompressionGzip,
+	Platforms: map[string]ocifs.PlatformSpec{
+		"linux/amd64": {
+			Layers: []ocifs.LayerSource{{
+				Dir:                "./dist/linux-amd64",
+				Executables:        []string{"/bin/helper"},
+				RequireExecutables: true,
+			}},
+		},
+		"linux/arm64": {
+			Layers: []ocifs.LayerSource{{
+				Dir:                "./dist/linux-arm64",
+				Executables:        []string{"/bin/helper"},
+				RequireExecutables: true,
+			}},
+		},
 	},
 })
+if err != nil {
+	log.Fatal(err)
+}
+if err := idx.WriteLayout("./dist/oci-layout"); err != nil {
+	log.Fatal(err)
+}
+reg := ocifs.NewRegistry(ocifs.WithEnableDefaultKeychain())
+pushed, err := reg.Push(ctx, "ghcr.io/example/tool:v1.0.0", idx)
 ```
 
 ### CLI usage
