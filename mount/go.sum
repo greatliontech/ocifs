@@ -19,8 +19,8 @@ github.com/greatliontech/fskit-go v0.0.0-20260620205607-69c8738759fc h1:P9RoDG/h
 github.com/greatliontech/fskit-go v0.0.0-20260620205607-69c8738759fc/go.mod h1:boXSp+IJT/d4SRQCJfd8zKmKVqNSv3w4PaANkI9K1zQ=
 github.com/greatliontech/hamt v0.1.3 h1:C5lW7agatDz3KMiE19/l9vzhO0qklhb1QTqULDhJmYU=
 github.com/greatliontech/hamt v0.1.3/go.mod h1:R7D8C0jzaYX7nFZQz6HfX4TLDjL1hvzBbIQw+WX9LvI=
-github.com/greatliontech/ocifs v0.16.0 h1:euEGUE672wyP23uoto2l9jHZUsEP6/TqJicHKrB9y7Q=
-github.com/greatliontech/ocifs v0.16.0/go.mod h1:3Re7q6QVtlW4GIcw3ncdh3OeAZdmwq6IHPWNshdvk/M=
+github.com/greatliontech/ocifs v0.17.0 h1:kp2Rijtx8ynpmwqbQx6OEMyBf2e20YM2w7kz2yIIXBw=
+github.com/greatliontech/ocifs v0.17.0/go.mod h1:x7GDe6WkqUHtQzYrlINQ9Gg8VgaNP++jXsZjKkqghmc=
 github.com/greatliontech/oslock v0.1.1 h1:/IzdeIPzV5XPIFncYf2z9+x+nPwF/0pBW3n+9NwxCNg=
 github.com/greatliontech/oslock v0.1.1/go.mod h1:ZkmQhMrR58sSTifhFo0rj0t2bkMI3fZEd9QOLvOQyNc=
 github.com/greatliontech/pando v0.2.1 h1:pwZwqcpL05cNivKrEJXe9pO8y437sr9PLMmBQn81Ihw=
