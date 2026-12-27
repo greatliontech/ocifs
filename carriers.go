@@ -82,7 +82,7 @@ type Carrier struct {
 // transport and keychain (api.md REQ-api-carriers).
 func (o *OCIFS) DiscoverCarriers(ctx context.Context, imageRefOrRepo string, digest v1.Hash) iter.Seq2[Carrier, error] {
 	if o == nil || o.store == nil {
-		return singleCarrierError(errors.New("ocifs: nil OCIFS store"))
+		return singleCarrierError(ErrNilStore)
 	}
 	return o.Registry().DiscoverCarriers(ctx, imageRefOrRepo, digest)
 }

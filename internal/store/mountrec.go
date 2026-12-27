@@ -330,9 +330,9 @@ func (c *MountClaim) retire() {
 // registration, which folds it into the mount's claim.
 func (s *Store) ClaimUpper(name string) (*oslock.Lock, error) {
 	if !validMountID(name) {
-		return nil, fmt.Errorf("upper name %q is not a single path element", name)
+		return nil, ErrInvalidUpperName
 	}
-	l, err := oslock.TryAcquire(s.upperLockPath(name))
+	l, err := s.tryAcquireClaim(s.upperLockPath(name))
 	if errors.Is(err, oslock.ErrHeld) {
 		return nil, fmt.Errorf("upper %q already serves a writable mount", name)
 	}
@@ -355,9 +355,9 @@ func (s *Store) ClaimMount(id string) (string, *oslock.Lock, error) {
 		id = uid.String()
 	}
 	if !validMountID(id) {
-		return "", nil, fmt.Errorf("mount id %q is not a single path element", id)
+		return "", nil, ErrInvalidMountID
 	}
-	mountLock, err := oslock.TryAcquire(s.mountLockPath(id))
+	mountLock, err := s.tryAcquireClaim(s.mountLockPath(id))
 	if errors.Is(err, oslock.ErrHeld) {
 		return "", nil, fmt.Errorf("mount id %q is in use by a live mount", id)
 	}

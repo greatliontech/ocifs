@@ -8,7 +8,7 @@ Normative behavioral contracts, error semantics, and invariants live under [`doc
 
 `ocifs` ships as two Go modules in one repository:
 
-- **`github.com/greatliontech/ocifs`** (root `go.mod`): pure Go OCI store, stateless registry client, acquisition, verification seam, signature carrier discovery, verified export, daemon archiving, deterministic multi-platform image building, OCI layout reading and writing, symmetric local archive/index ingestion and export, credential resolution, garbage collection, and upper commit. CI enforces that root `go.mod` and `go.sum` never depend on `go-fuse`, `fskit-go`, `projfs-go`, `purego`, `cobra`, `pflag`, or `go-winio`.
+- **`github.com/greatliontech/ocifs`** (root `go.mod`): pure Go OCI store, stateless registry client, acquisition, verification seam, signature carrier discovery, verified export, daemon archiving, deterministic multi-platform image building, OCI layout reading and writing, symmetric local archive/index ingestion and export, read-only store inspection, credential resolution, garbage collection, and upper commit. CI enforces that root `go.mod` and `go.sum` never depend on `go-fuse`, `fskit-go`, `projfs-go`, `purego`, `cobra`, `pflag`, or `go-winio`.
 - **`github.com/greatliontech/ocifs/mount`** (`mount/go.mod`): live filesystem projection backends (`FUSE` on Linux, `FSKit` on macOS, `ProjFS` on Windows `amd64`), mount lifecycle orchestration, and the `ocifs` and `ocifs-fskit` CLI binaries.
 
 ```mermaid
@@ -51,7 +51,7 @@ flowchart TD
 
 | Package | Role |
 | :--- | :--- |
-| `ocifs` (root) | Public facade: store construction (`New`), stateless `Registry` (`NewRegistry`, `Resolve`, `ListTags`, `Push`, `DiscoverCarriers`), `Pull`, `Resolve`, `Export`, `Hold`, `GC`, `Remove*`, `Commit`, `BuildIndex`, `ReadLayout` / `Index.WriteLayout`, `Load` / `LoadIndex` / `Index` / `Image.Index`, and `NewKeychain` / ambient auth (`authn.go`). |
+| `ocifs` (root) | Public facade: store construction (`New`), stateless `Registry` (`NewRegistry`, `Resolve`, `ListTags`, `Push`, `DiscoverCarriers`), `Pull`, `Resolve`, `Export`, `Hold`, `GC`, `Remove*`, store inspection (`Refs`, `LocalImages`, `Uppers`, `Mounts`, `MountStatus`), `Commit`, `BuildIndex`, `ReadLayout` / `Index.WriteLayout`, `Load` / `LoadIndex` / `Index` / `Image.Index`, and `NewKeychain` / ambient auth (`authn.go`). |
 | `internal/atomicfile` | Atomic temp-write, `Sync`, and non-replacing publish (`WriteNew`) or atomic replace helpers. |
 | `internal/cas` | Content-addressed blob store keyed by digest (`blobs/<algo>/<hex>`), verifying SHA-256 on ingest. |
 | `internal/layer` | Pure, filesystem-free OCI layer unification (`Unify`): path cleaning, escape rejection (`ErrPathEscape`), two-pass whiteout and opaque application, hardlink capture, and strictly byte-sorted `View`. |
@@ -59,7 +59,7 @@ flowchart TD
 | `internal/upper` | Overlayfs-inspired writable upper directory dialect (`.wh.<name>`, `.wh..wh..opq`, xattr overrides for unprivileged ownership, mode, and special bits, and stand-ins for kinds kernels cannot carry user xattrs on). |
 | `internal/projection` | Platform-independent read-only projection (`Projection`) with capability-driven omission/alteration reporting (`Report`), plus the writable merged write engine (`Merged`). |
 | `internal/commit` | Diffs a writable upper against its base `layer.View` and emits a canonical, deterministic OCI diff layer tar stream. |
-| `internal/store` | Crash-safe local store: OCI layout management, `pando` bookkeeping, `oslock` claim locks, sanitized `RegistryError` wrapping, platform selection, `Load` / `LoadIndex` / `ReadIndex`, `ExportVerified`, `Archive`, `CommitUpper`, and mark/condemn/sweep GC. |
+| `internal/store` | Crash-safe local store: OCI layout management, `pando` bookkeeping, `oslock` claim locks, sanitized `RegistryError` wrapping, platform selection, `Load` / `LoadIndex` / `ReadIndex`, read-only store inspection (`Refs`, `LocalImages`, `Uppers`, `Mounts`, `MountStatus`), `ExportVerified`, `Archive`, `CommitUpper`, and mark/condemn/sweep GC. |
 | `mount` | Public mount orchestration (`Mount`, `ImageMount`, `ReportOf`), mount registration, upper arbitration, and platform dispatch (`mount_linux.go`, `mount_darwin.go`, `mount_windows.go`, `mount_other.go`). |
 | `mount/internal/fusefs` | Linux FUSE server (`go-fuse/v2`) for read-only and writable projections, including dynamic path tracking via `go-fuse` parent chains and weak inode registries. |
 | `mount/internal/fskitfs` | macOS FSKit volume and `FileSystem` implementation hosted inside the sandboxed appex (`mount/cmd/ocifs-fskit` and `packaging/darwin/`). |

@@ -125,6 +125,10 @@ type Store struct {
 	autoGC              bool
 	gcGrace             time.Duration
 	verifyCachedExports bool
+	// claimProbeStripes serializes in-process shared-lock claimHeld probes
+	// against exclusive claim acquisitions on this Store handle without
+	// introducing package-global mutable state across processes or runs.
+	claimProbeStripes [16]sync.RWMutex
 	// publishDirFn overrides renameDir for export publication in tests.
 	publishDirFn func(src, dst string) error
 }
@@ -381,7 +385,7 @@ func (s *Store) prepareMountState(id string, alreadyClaimed bool) (stateDir, mou
 		id = uid.String()
 	}
 	if !validMountID(id) {
-		return "", "", fmt.Errorf("mount id %q is not a single path element", id)
+		return "", "", ErrInvalidMountID
 	}
 	stateDir = filepath.Join(s.path, "mounts", id)
 	mountDir = filepath.Join(stateDir, "mnt")
@@ -445,10 +449,10 @@ func (s *Store) BlobPath(h v1.Hash) string {
 // means the configured default, only explicit requests constrain a
 // direct manifest).
 type request struct {
-	// ref parses the reference as the consumer requested it.
-	// Calling ref.String() returns that original spelling — the seam's
-	// Reference input (verification-seam.md REQ-seam-input) — while
-	// name resolution uses the parsed form.
+	// rawRef preserves the reference string exactly as the consumer
+	// requested it — the seam's Reference input (verification-seam.md
+	// REQ-seam-input) — while name resolution uses the parsed form.
+	rawRef   string
 	ref      name.Reference
 	digest   *v1.Hash
 	platform v1.Platform
@@ -463,7 +467,7 @@ type request struct {
 // (REQ-store-digest-entry) — for the requested platform (nil: the
 // store's default).
 func (s *Store) newRequest(imageRef string, platform *v1.Platform) (request, error) {
-	ref, err := name.ParseReference(imageRef)
+	ref, err := parseStoreReference(imageRef)
 	if err != nil {
 		return request{}, err
 	}
@@ -471,7 +475,7 @@ func (s *Store) newRequest(imageRef string, platform *v1.Platform) (request, err
 	if IsLocalRegistry(reg) && !strings.EqualFold(reg, LocalRegistry) {
 		return request{}, fmt.Errorf("reference %s: reserved %s namespace does not accept a port or trailing dot", ref, LocalRegistry)
 	}
-	req := request{ref: ref, platform: s.defaultPlatform, explicit: platform != nil, policy: s.pullPolicy}
+	req := request{rawRef: imageRef, ref: ref, platform: s.defaultPlatform, explicit: platform != nil, policy: s.pullPolicy}
 	if platform != nil {
 		req.platform = *platform
 	}

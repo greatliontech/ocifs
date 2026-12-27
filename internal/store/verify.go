@@ -90,8 +90,8 @@ func (s *Store) verify(ctx context.Context, req request, top v1.Hash, lg *leaseG
 	if err != nil {
 		return err
 	}
-	if err := s.verifier(ctx, ResolvedIdentity{Reference: req.ref.String(), Digest: top, Artifact: raw}); err != nil {
-		return &VerificationError{Reference: req.ref.String(), Digest: top, Err: err}
+	if err := s.verifier(ctx, ResolvedIdentity{Reference: req.rawRef, Digest: top, Artifact: raw}); err != nil {
+		return &VerificationError{Reference: req.rawRef, Digest: top, Err: err}
 	}
 	return nil
 }

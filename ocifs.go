@@ -259,6 +259,9 @@ func New(opts ...Option) (*OCIFS, error) {
 // extraDirs to github.com/greatliontech/ocifs/mount without leaking
 // internal types to external consumers.
 func (o *OCIFS) MountState(store.Internal) (st *store.Store, workDir string, extraDirs []string) {
+	if o == nil {
+		return nil, "", nil
+	}
 	return o.store, o.workDir, slices.Clone(o.extraDirs)
 }
 
@@ -305,6 +308,9 @@ func PullWithPlatform(p v1.Platform) PullOption {
 // materialized without any tag re-resolution
 // (REQ-store-digest-entry).
 func (o *OCIFS) Pull(ctx context.Context, imageRef string, opts ...PullOption) (*Image, error) {
+	if o == nil || o.store == nil {
+		return nil, ErrNilStore
+	}
 	var r pullReq
 	for _, opt := range opts {
 		if opt != nil {
@@ -355,6 +361,9 @@ func ResolveUnder(p PullPolicy) ResolveOption {
 // acquisition. A digest-form reference resolves to itself and still
 // runs the seam.
 func (o *OCIFS) Resolve(ctx context.Context, imageRef string, opts ...ResolveOption) (*Resolved, error) {
+	if o == nil || o.store == nil {
+		return nil, ErrNilStore
+	}
 	r := resolveReq{policy: o.pullPolicy}
 	for _, opt := range opts {
 		if opt != nil {
@@ -371,7 +380,12 @@ func (o *OCIFS) Resolve(ctx context.Context, imageRef string, opts ...ResolveOpt
 // Keychain is the store's credential resolution (api.md
 // REQ-api-keychain), for round trips the consumer makes itself: what
 // the store sends for a registry, the consumer sends.
-func (o *OCIFS) Keychain() authn.Keychain { return o.authn }
+func (o *OCIFS) Keychain() authn.Keychain {
+	if o == nil || o.authn == nil {
+		return nil
+	}
+	return o.authn
+}
 
 // Registry returns a stateless OCI registry client sharing this
 // store's configured keychain and custom transport (api.md
@@ -392,7 +406,7 @@ func (o *OCIFS) Registry() *Registry {
 // REQ-api-load).
 func (o *OCIFS) LoadIndex(ctx context.Context, idx *Index) (v1.Hash, error) {
 	if o == nil || o.store == nil {
-		return v1.Hash{}, errors.New("ocifs: nil OCIFS store")
+		return v1.Hash{}, ErrNilStore
 	}
 	if idx == nil || idx.idx == nil {
 		return v1.Hash{}, errors.New("ocifs: nil Index")
@@ -417,7 +431,7 @@ func (o *OCIFS) LoadIndex(ctx context.Context, idx *Index) (v1.Hash, error) {
 // for offline acquisition via LocalRef (api.md REQ-api-load).
 func (o *OCIFS) Load(ctx context.Context, path string) (v1.Hash, []v1.Platform, error) {
 	if o == nil || o.store == nil {
-		return v1.Hash{}, nil, errors.New("ocifs: nil OCIFS store")
+		return v1.Hash{}, nil, ErrNilStore
 	}
 	return o.store.Load(ctx, path)
 }
@@ -429,7 +443,7 @@ func (o *OCIFS) Load(ctx context.Context, path string) (v1.Hash, []v1.Platform, 
 // (api.md REQ-api-load).
 func (o *OCIFS) Index(ctx context.Context, digest v1.Hash) (*Index, error) {
 	if o == nil || o.store == nil {
-		return nil, errors.New("ocifs: nil OCIFS store")
+		return nil, ErrNilStore
 	}
 	vIdx, err := o.store.ReadIndex(ctx, digest)
 	if err != nil {
@@ -486,6 +500,9 @@ type GCResult = store.GCResult
 // collected, what was deferred, and the live rows of another version
 // that halted image-tier collection (api.md REQ-api-gc).
 func (o *OCIFS) GC(ctx context.Context, opts ...GCOption) (*GCResult, error) {
+	if o == nil || o.store == nil {
+		return nil, ErrNilStore
+	}
 	co := store.CollectOpts{Grace: o.gcGrace}
 	for _, opt := range opts {
 		if opt != nil {
@@ -499,12 +516,18 @@ func (o *OCIFS) GC(ctx context.Context, opts ...GCOption) (*GCResult, error) {
 // root, not the content. Collection reclaims what nothing else
 // roots (api.md REQ-api-remove).
 func (o *OCIFS) RemoveRef(ctx context.Context, ref string) error {
+	if o == nil || o.store == nil {
+		return ErrNilStore
+	}
 	return o.store.RemoveRef(ctx, ref)
 }
 
 // RemoveImage deletes a committed image's root. An image a live
 // mount serves is refused.
 func (o *OCIFS) RemoveImage(ctx context.Context, digest string) error {
+	if o == nil || o.store == nil {
+		return ErrNilStore
+	}
 	h, err := v1.NewHash(digest)
 	if err != nil {
 		return err
@@ -515,6 +538,9 @@ func (o *OCIFS) RemoveImage(ctx context.Context, digest string) error {
 // RemoveUpper deletes a named upper — dialect tree and base
 // binding. An upper a live mount serves is refused.
 func (o *OCIFS) RemoveUpper(ctx context.Context, name string) error {
+	if o == nil || o.store == nil {
+		return ErrNilStore
+	}
 	return o.store.RemoveUpper(ctx, name)
 }
 
@@ -526,6 +552,9 @@ func (o *OCIFS) RemoveUpper(ctx context.Context, name string) error {
 // index-resolved reference, not the index. Collection reclaims what
 // nothing roots any more (api.md REQ-api-remove).
 func (o *OCIFS) RemoveAll(ctx context.Context) ([]string, error) {
+	if o == nil || o.store == nil {
+		return nil, ErrNilStore
+	}
 	kept, err := o.store.RemoveAll(ctx)
 	if err != nil {
 		return nil, err
@@ -574,6 +603,9 @@ type RegistryError = store.RegistryError
 // meanwhile, so a consumer holds, then exports. A refused hold wraps
 // ErrGone or ErrCondemned.
 func (o *OCIFS) Hold(ctx context.Context, img *Image) (*Hold, error) {
+	if o == nil || o.store == nil {
+		return nil, ErrNilStore
+	}
 	if img == nil {
 		return nil, errors.New("ocifs: hold over no image")
 	}

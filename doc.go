@@ -76,13 +76,27 @@
 // [OCIFS.Index] and [Image.Index] export any store-resident image or index
 // (including images produced by [OCIFS.Commit]) back as a verified [*Index].
 //
+// # Store Inspection
+//
+// [OCIFS.Refs], [OCIFS.LocalImages], [OCIFS.Uppers], [OCIFS.Mounts], and
+// [OCIFS.MountStatus] provide read-only transactional inspection of cached
+// reference resolutions ([RefRecord]), committed or locally loaded image roots
+// and their retained platforms ([LocalImageRecord]), store-managed named uppers
+// and their held-lock active state ([UpperRecord]), and registered mounts with
+// held-lock liveness verdicts, foreign-version visibility, report publication
+// state, and [Report] entries ([MountStatus]). Claim locks and retained OCI
+// blobs are probed outside database read transactions without leaving lock-file
+// debris or disturbing dead-mount reclamation deferral.
+//
 // # Errors
 //
 // Package-level sentinel errors share the immutable string-backed [Error] type:
 // [ErrIntegrity], [ErrGone], [ErrCondemned], [ErrRegistry], [ErrNotFound],
-// [ErrRejectedCarrier], and [ErrTagTaken]. Match sentinels with [errors.Is] and
-// structured errors ([*IntegrityError], [*VerificationError], [*RegistryError])
-// with [errors.As].
+// [ErrRejectedCarrier], [ErrTagTaken], [ErrNilStore], [ErrInvalidMountID],
+// [ErrInvalidUpperName], [ErrMountNotFound], [ErrCorruptBookkeeping], and
+// [ErrCommitUnsupported]. Match sentinels with [errors.Is] and structured
+// errors ([*IntegrityError], [*VerificationError], [*RegistryError],
+// [*UpperBaseError]) with [errors.As].
 //
 // Normative contracts live under docs/specs/ (starting with docs/specs/api.md).
 package ocifs

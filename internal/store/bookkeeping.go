@@ -298,15 +298,39 @@ func walkTree(tr *pando.Tree, fn func(k, v []byte) error) error {
 	return c.Err()
 }
 
+// parseStoreReference parses an image reference while canonicalizing mixed-case
+// docker.io and index.docker.io registry authorities so default-registry
+// rewriting and implicit library/ repository qualification match lowercased
+// spellings identically.
+func parseStoreReference(raw string) (name.Reference, error) {
+	if first, rest, ok := strings.Cut(raw, "/"); ok &&
+		(strings.EqualFold(first, "docker.io") || strings.EqualFold(first, name.DefaultRegistry)) &&
+		first != strings.ToLower(first) {
+		if ref, err := name.ParseReference(strings.ToLower(first) + "/" + rest); err == nil {
+			return ref, nil
+		}
+	}
+	return name.ParseReference(raw)
+}
+
 // refKey lays a reference out as
 // registry 0x00 repository 0x00 identifier — the registry
-// lowercased (DNS names are case-insensitive), everything else
-// byte-exact (REQ-store-bookkeeping).
+// lowercased and canonicalized across Docker Hub aliases (DNS names
+// are case-insensitive), everything else byte-exact
+// (REQ-store-bookkeeping).
 func refKey(ref name.Reference) []byte {
+	reg := strings.ToLower(ref.Context().RegistryStr())
+	repo := ref.Context().RepositoryStr()
+	if reg == "docker.io" {
+		reg = name.DefaultRegistry
+	}
+	if reg == name.DefaultRegistry && !strings.Contains(repo, "/") {
+		repo = "library/" + repo
+	}
 	var k bytes.Buffer
-	k.WriteString(strings.ToLower(ref.Context().RegistryStr()))
+	k.WriteString(reg)
 	k.WriteByte(refSep)
-	k.WriteString(ref.Context().RepositoryStr())
+	k.WriteString(repo)
 	k.WriteByte(refSep)
 	k.WriteString(ref.Identifier())
 	return k.Bytes()

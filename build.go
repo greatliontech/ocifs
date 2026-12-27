@@ -134,14 +134,8 @@ func BuildWithRegistry(reg *Registry) BuildOption {
 }
 
 // PlatformImage records a single platform's built or verified manifest
-// digest inside an Index.
-type PlatformImage struct {
-	Platform     string
-	OS           string
-	Architecture string
-	Variant      string
-	Digest       v1.Hash
-}
+// digest inside an Index or LocalImageRecord.
+type PlatformImage = store.PlatformImage
 
 // Index is a verified, immutable multi-platform OCI image index ready
 // for WriteLayout, Registry.Push, OCIFS.LoadIndex, or BaseSource.Index.
@@ -201,7 +195,7 @@ func indexFromVerified(vIdx *store.VerifiedIndex) *Index {
 // overridden via BuildWithRegistry (api.md REQ-api-build).
 func (o *OCIFS) BuildIndex(ctx context.Context, spec BuildSpec, opts ...BuildOption) (*Index, error) {
 	if o == nil || o.store == nil {
-		return nil, errors.New("ocifs: nil OCIFS store")
+		return nil, ErrNilStore
 	}
 	allOpts := make([]BuildOption, 0, len(opts)+1)
 	allOpts = append(allOpts, BuildWithRegistry(o.Registry()))

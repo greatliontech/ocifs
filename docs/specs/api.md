@@ -6,8 +6,8 @@ initialization, credential resolution, stateless registry operations,
 image acquisition, resolution, signature-carrier discovery,
 deterministic image-index building, OCI image-layout reading and
 writing, local archive and index ingest, export, archive, commit,
-holds, removal, and garbage collection with zero filesystem-mount
-dependencies, and the nested `mount` module
+holds, read-only store inspection, removal, and garbage collection with
+zero filesystem-mount dependencies, and the nested `mount` module
 (`github.com/greatliontech/ocifs/mount`), providing live filesystem
 projection mounting, mount-report inspection, and the `ocifs`
 (`mount/cmd/ocifs`) and `ocifs-fskit` (`mount/cmd/ocifs-fskit`) CLIs.
@@ -267,6 +267,46 @@ can open the store, so no unjudgeable class exists to report, and
 the report's type is the library's own to name, so a consumer can
 spell what it holds the collection to. The CLI exposes the same
 verb.
+
+## Store inspection
+
+**REQ-api-inspect** (behavior): The library MUST offer read-only
+enumeration and lookup of store bookkeeping state without mutating
+any bookkeeping keyspace or leaving lock-file debris, refusing
+uninitialized store handles distinguishably and surfacing malformed
+current-version bookkeeping rows as a distinguishable
+corrupt-bookkeeping error: cached reference resolutions (`store.md`
+REQ-store-bookkeeping `refs`) returned in deterministic
+`(registry, repository, identifier)` order with canonical
+tag-or-digest reference rendering and resolved top-level digest;
+local images (`store.md` REQ-store-bookkeeping `localimages`,
+skipping foreign-version rows as absent) returned in deterministic
+digest order with local-namespace reference, UTC creation
+timestamp, and best-effort retained platform descriptors sorted by
+canonical `<os>/<arch>[/<variant>]` platform and child digest
+(inspecting retained OCI blobs outside the database read
+transaction, omitting `unknown/unknown` attestation descriptors,
+filling missing index-descriptor platforms from child image
+configurations, emitting a single platform entry from a standalone
+manifest's configuration when present, and returning an empty
+platform list when retained metadata is absent or carries no
+platform); store-managed named uppers (`store.md`
+REQ-store-bookkeeping `uppers`) returned in deterministic name
+order with recorded base digest, upper dialect-tree path, and
+held-lock active state probed outside the database read transaction
+without creating or unlinking lock files under `locks/`; and mount
+records (`store.md` REQ-store-bookkeeping `mounts`) enumerated in
+deterministic mount-id order or queried by validated single-element
+mount id (REQ-api-mount-id, refusing invalid ids and missing mount
+rows with distinguishable errors), decoding rows inside the
+database read transaction and probing held-lock liveness outside it
+without unlinking dead mount claim files (preserving dead-mount
+reclamation deferral for collection), reporting foreign-version
+mount rows visibly with an empty projection report alongside their
+held-lock liveness verdict, and exposing the recorded diagnostic
+owner process identifier, served image digest, named upper when
+bound, mountpoint path, report publication flag, and projection
+report (`projection.md` REQ-proj-report) for current-version rows.
 
 ## Registry, signature carriers, building, layout, and local ingest
 

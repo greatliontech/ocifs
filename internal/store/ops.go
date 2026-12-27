@@ -211,7 +211,7 @@ type OpClaim struct {
 // unleased (REQ-store-gc-safe).
 func (s *Store) BeginOp(ctx context.Context, kind string, pins []v1.Hash, temps []string) (*OpClaim, error) {
 	id := kind + "-" + uuid.NewString()
-	l, err := oslock.TryAcquire(s.opLockPath(id))
+	l, err := s.tryAcquireClaim(s.opLockPath(id))
 	if err != nil {
 		return nil, fmt.Errorf("op %s claim: %w", id, err)
 	}
@@ -332,5 +332,6 @@ func retired(err error) error {
 // opClaimHeld is the judge-only three-valued verdict on an op id's
 // claim (see claimHeld).
 func (s *Store) opClaimHeld(id string) bool {
-	return claimHeld(s.opLockPath(id))
+	p := s.opLockPath(id)
+	return claimHeldWith(p, s.claimProbeMutex(p))
 }

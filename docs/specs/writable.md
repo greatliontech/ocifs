@@ -319,8 +319,7 @@ both the pairing and the exclusivity.
 ## Non-goals
 
 subuid/subgid range mapping (the override mechanism needs no
-privileged helpers); pushing committed images (the store is local;
-push is a future surface); freezing or snapshotting live mounts for
+privileged helpers); freezing or snapshotting live mounts for
 commit; the ProjFS and FSKit write arms (their dialect reader and
 write path land with their platform arcs, gated on the platform
 validation runs — the abstract diff and commit core here are the

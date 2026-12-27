@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	v1 "github.com/google/go-containerregistry/pkg/v1"
@@ -82,6 +84,52 @@ func upperDirOf(path, name string) string {
 	return filepath.Join(path, "uppers", name)
 }
 
+// UpperDir returns the named upper's dialect root without creating
+// or validating anything.
+func (s *Store) UpperDir(name string) string {
+	return filepath.Join(upperDirOf(s.path, name), "upper")
+}
+
+// ErrInvalidUpperName refuses a named upper whose name is not a single
+// printable path element (api.md REQ-api-mount-id).
+const ErrInvalidUpperName Error = "ocifs: upper name is not a single path element"
+
+// UpperBaseError reports that a store-managed named upper is already bound to
+// a different base image digest (writable.md REQ-writable-base-binding).
+type UpperBaseError struct {
+	Name     string
+	Recorded v1.Hash
+	Base     v1.Hash
+}
+
+func (e *UpperBaseError) Error() string {
+	return "upper " + strconv.Quote(e.Name) + " is bound to base " + e.Recorded.String() + "; refusing base " + e.Base.String() + " — a whiteout set produced over one base applied to another materializes a tree nobody wrote"
+}
+
+// NewUpper creates (or reopens) the store-managed upper named name,
+// binding it to base on first use: the binding record is created
+// atomically without replacement, and the loser of a creation race
+// reads the winner's binding and validates against it
+// (REQ-writable-base-binding). The returned directory is the dialect
+// tree root.
+func (s *Store) NewUpper(ctx context.Context, name string, base v1.Hash) (string, error) {
+	if !validMountID(name) {
+		return "", ErrInvalidUpperName
+	}
+	dir := s.UpperDir(name)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	recorded, err := s.bk.UpperBind(ctx, name, base)
+	if err != nil {
+		return "", err
+	}
+	if recorded != base {
+		return "", &UpperBaseError{Name: name, Recorded: recorded, Base: base}
+	}
+	return dir, nil
+}
+
 // claimVerdict is the three-valued judgment of a claim's lock file
 // (held-lock liveness, store.md). judgeClaim is the ONLY derivation
 // site: call sites branch on these named values, never on raw error
@@ -106,12 +154,52 @@ const (
 	claimUndecided
 )
 
-// judgeClaim renders the verdict on a claim lock file. For
-// claimDead the returned Lock is non-nil and owned by the caller
-// (see claimDead's disposal contract). For every other verdict it
-// is nil.
-func judgeClaim(path string) (claimVerdict, *oslock.Lock) {
-	l, err := oslock.TryAcquire(path)
+func (s *Store) claimProbeMutex(path string) *sync.RWMutex {
+	if s == nil {
+		return nil
+	}
+	base := filepath.Base(path)
+	h := uint64(14695981039346656037)
+	for i := 0; i < len(base); i++ {
+		h ^= uint64(base[i])
+		h *= 1099511628211
+	}
+	return &s.claimProbeStripes[h%uint64(len(s.claimProbeStripes))]
+}
+
+func (s *Store) tryAcquireClaimWith(path string, onAcquire func(*oslock.Lock)) (*oslock.Lock, error) {
+	mu := s.claimProbeMutex(path)
+	delay := 50 * time.Microsecond
+	for attempt := 0; ; attempt++ {
+		if mu != nil {
+			mu.Lock()
+		}
+		l, err := oslock.TryAcquire(path)
+		if err == nil && onAcquire != nil {
+			onAcquire(l)
+			l = nil
+		}
+		if mu != nil {
+			mu.Unlock()
+		}
+		if !errors.Is(err, oslock.ErrHeld) || attempt >= 4 {
+			return l, err
+		}
+		time.Sleep(delay)
+		delay *= 2
+	}
+}
+
+// tryAcquireClaim acquires an exclusive claim lock without blocking on live
+// holders, fencing against in-process shared-lock claimHeld probes across
+// oslock.TryAcquire's open-to-flock window and retrying brief sub-millisecond
+// cross-process shared-lock probe overlaps. Must only be called outside
+// bookkeeping transactions.
+func (s *Store) tryAcquireClaim(path string) (*oslock.Lock, error) {
+	return s.tryAcquireClaimWith(path, nil)
+}
+
+func classifyClaimAcquire(l *oslock.Lock, err error) (claimVerdict, *oslock.Lock) {
 	switch {
 	case err == nil:
 		return claimDead, l
@@ -122,23 +210,47 @@ func judgeClaim(path string) (claimVerdict, *oslock.Lock) {
 	}
 }
 
-// claimHeld is the judge-only consult: a dead claim's accidental
-// acquisition is released immediately without unlink (the deferral
-// shape, leaving disposal to the sweep), and both live and
-// UNDECIDED read as held. Callers that must KEEP a dead claim's
-// acquisition (reclamation, the sweep) use judgeClaim directly.
-func claimHeld(path string) bool {
-	v, l := judgeClaim(path)
-	if v == claimDead {
-		l.Close()
-		return false
+// judgeClaim renders the single-shot verdict on a claim lock file without
+// sleeping (safe inside bookkeeping write transactions), fenced against
+// in-process shared-lock claimHeld probes on the same stripe. For claimDead
+// the returned Lock is non-nil and owned by the caller (see claimDead's
+// disposal contract). For every other verdict it is nil.
+func (s *Store) judgeClaim(path string) (claimVerdict, *oslock.Lock) {
+	mu := s.claimProbeMutex(path)
+	if mu != nil {
+		mu.Lock()
 	}
-	return true
+	l, err := oslock.TryAcquire(path)
+	if mu != nil {
+		mu.Unlock()
+	}
+	return classifyClaimAcquire(l, err)
 }
 
-// mountClaimHeld is claimHeld over a mount id's claim.
+// judgeClaimRetry renders the verdict on a claim lock file outside database
+// transactions, fencing against in-process shared-lock claimHeld probes and
+// retrying brief sub-millisecond cross-process shared-lock probe overlaps.
+func (s *Store) judgeClaimRetry(path string) (claimVerdict, *oslock.Lock) {
+	l, err := s.tryAcquireClaim(path)
+	return classifyClaimAcquire(l, err)
+}
+
+// maxClaimProbeRetries bounds claimHeld retries under concurrent lock-file
+// retire/recreate inode churn before conservatively reporting held.
+const maxClaimProbeRetries = 16
+
+// mountClaimHeld probes whether a mount id's claim lock is held without
+// creating or unlinking files in locks/.
 func (s *Store) mountClaimHeld(id string) bool {
-	return claimHeld(s.mountLockPath(id))
+	p := s.mountLockPath(id)
+	return claimHeldWith(p, s.claimProbeMutex(p))
+}
+
+// upperClaimHeld probes whether a named upper's serve claim lock is held
+// without creating or unlinking files in locks/.
+func (s *Store) upperClaimHeld(name string) bool {
+	p := s.upperLockPath(name)
+	return claimHeldWith(p, s.claimProbeMutex(p))
 }
 
 // rowExists reports whether ANY row occupies the id in the named
@@ -164,6 +276,16 @@ func (s *Store) rowExists(ctx context.Context, keyspace, id string) bool {
 	return exists || err != nil
 }
 
+func lockEntryResidueRow(name string) (keyspace, id string, hasRow bool) {
+	if id, ok := strings.CutPrefix(name, "mount-"); ok {
+		return ksMounts, id, true
+	}
+	if id, ok := strings.CutPrefix(name, "op-"); ok {
+		return ksOps, id, true
+	}
+	return "", "", false
+}
+
 // sweepLockTier disposes of dead claims' lock files
 // (REQ-store-gc-roots): for each locks/ file, try-lock — blocked
 // means live, untouched. Acquired means the claim is dead, and the
@@ -180,7 +302,19 @@ func (s *Store) sweepLockTier(ctx context.Context) {
 	}
 	for _, e := range ents {
 		name := e.Name()
-		v, l := judgeClaim(filepath.Join(s.locksDir(), name))
+		p := filepath.Join(s.locksDir(), name)
+		ks, id, hasRow := lockEntryResidueRow(name)
+		if !hasRow {
+			// Retire residue-free locks (such as stranded upper, probe,
+			// or export locks) under the path's claimProbeStripes write
+			// lock so concurrent Uppers() readers never observe the
+			// sweeper's own transient disposal lock as Active=true.
+			_, _ = s.tryAcquireClaimWith(p, func(l *oslock.Lock) {
+				_ = l.Retire()
+			})
+			continue
+		}
+		v, l := s.judgeClaimRetry(p)
 		if v != claimDead {
 			continue // live or undecided: untouched
 		}
@@ -189,19 +323,11 @@ func (s *Store) sweepLockTier(ctx context.Context) {
 		// getters (heal-as-absent), but its FILE must stay with the
 		// row (the deferral shape). Only a proven-absent row makes
 		// the file residue-free. An undecided read keeps it too.
-		if id, ok := strings.CutPrefix(name, "mount-"); ok {
-			if s.rowExists(ctx, ksMounts, id) {
-				l.Close()
-				continue
-			}
+		if s.rowExists(ctx, ks, id) {
+			l.Close()
+			continue
 		}
-		if id, ok := strings.CutPrefix(name, "op-"); ok {
-			if s.rowExists(ctx, ksOps, id) {
-				l.Close()
-				continue
-			}
-		}
-		l.Retire()
+		_ = l.Retire()
 	}
 }
 

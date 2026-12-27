@@ -61,6 +61,9 @@ func ExportWithVerify() ExportOption {
 // when WithVerifyCachedExports or ExportWithVerify is enabled).
 // Cached exports are shared: treat them as read-only.
 func (o *OCIFS) Export(ctx context.Context, imageRef string, opts ...ExportOption) (string, error) {
+	if o == nil || o.store == nil {
+		return "", ErrNilStore
+	}
 	var r exportReq
 	for _, opt := range opts {
 		if opt != nil {

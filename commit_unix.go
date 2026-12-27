@@ -23,6 +23,9 @@ import (
 // under concurrent writes yields a point-in-time result. Quiescence
 // is the caller's to arrange.
 func (o *OCIFS) Commit(ctx context.Context, baseRef string, opts ...CommitOption) (*Image, error) {
+	if o == nil || o.store == nil {
+		return nil, ErrNilStore
+	}
 	var r commitReq
 	for _, opt := range opts {
 		if opt != nil {

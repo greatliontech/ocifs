@@ -197,6 +197,29 @@ func TestRefsRegistryCaseFolds(t *testing.T) {
 	if err != nil || !ok || got != h {
 		t.Fatalf("uppercase spelling: %s ok=%v err=%v, want the lowercase row", got, ok, err)
 	}
+
+	// Mixed-case Docker.IO and INDEX.DOCKER.IO aliases (including implicit
+	// library/ official repositories) fold onto the canonical index.docker.io row.
+	for _, pair := range [][2]string{
+		{"Docker.IO/fold/repo:v1", "index.docker.io/fold/repo:v1"},
+		{"INDEX.DOCKER.IO/alpine:3.19", "docker.io/library/alpine:3.19"},
+		{"Docker.IO/busybox", "busybox:latest"},
+	} {
+		r1, err := name.ParseReference(pair[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		r2, err := name.ParseReference(pair[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := bk.RefPut(t.Context(), r1, h); err != nil {
+			t.Fatal(err)
+		}
+		if got, ok, err := bk.RefGet(t.Context(), r2); err != nil || !ok || got != h {
+			t.Fatalf("%q -> %q: %s ok=%v err=%v, want %s", pair[0], pair[1], got, ok, err, h)
+		}
+	}
 }
 
 // TestPropertyRefKeyInjective pins key injectivity for all parsed

@@ -9,7 +9,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/greatliontech/oslock"
 	"github.com/greatliontech/pando"
@@ -22,7 +21,7 @@ import (
 // row, not the remote. A missing row is not an error: the root is
 // equally severed.
 func (s *Store) RemoveRef(ctx context.Context, refStr string) error {
-	ref, err := name.ParseReference(refStr)
+	ref, err := parseStoreReference(refStr)
 	if err != nil {
 		return err
 	}
@@ -205,12 +204,12 @@ var removeUpperTree = forceRemoveTree
 
 func (s *Store) RemoveUpper(ctx context.Context, upperName string) error {
 	if !validMountID(upperName) {
-		return fmt.Errorf("upper name %q is not a single path element", upperName)
+		return ErrInvalidUpperName
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	l, err := oslock.TryAcquire(s.upperLockPath(upperName))
+	l, err := s.tryAcquireClaim(s.upperLockPath(upperName))
 	if errors.Is(err, oslock.ErrHeld) {
 		return fmt.Errorf("upper %q is served by a live writable mount", upperName)
 	}

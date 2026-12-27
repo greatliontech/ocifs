@@ -8,8 +8,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
-	"path/filepath"
 	"time"
 
 	v1 "github.com/google/go-containerregistry/pkg/v1"
@@ -18,37 +16,6 @@ import (
 	"github.com/greatliontech/ocifs/internal/commit"
 	"github.com/greatliontech/ocifs/internal/upper"
 )
-
-// NewUpper creates (or reopens) the store-managed upper named name,
-// binding it to base on first use: the binding record is created
-// atomically without replacement, and the loser of a creation race
-// reads the winner's binding and validates against it
-// (REQ-writable-base-binding). The returned directory is the dialect
-// tree root.
-func (s *Store) NewUpper(ctx context.Context, name string, base v1.Hash) (string, error) {
-	if !validMountID(name) {
-		return "", fmt.Errorf("upper name %q is not a single path element", name)
-	}
-	root := upperDirOf(s.path, name)
-	dir := filepath.Join(root, "upper")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", err
-	}
-	recorded, err := s.bk.UpperBind(ctx, name, base)
-	if err != nil {
-		return "", err
-	}
-	if recorded != base {
-		return "", fmt.Errorf("upper %q is bound to base %s; refusing base %s — a whiteout set produced over one base applied to another materializes a tree nobody wrote", name, recorded, base)
-	}
-	return dir, nil
-}
-
-// UpperDir returns the named upper's dialect root without creating
-// or validating anything.
-func (s *Store) UpperDir(name string) string {
-	return filepath.Join(s.path, "uppers", name, "upper")
-}
 
 // CommitUpper serializes the canonical diff of img and the upper at
 // upperRoot, assembles the committed image — base layers plus the
@@ -160,14 +127,14 @@ func (s *Store) CommitUpper(ctx context.Context, img *Image, upperRoot string) (
 // validating its base binding first (REQ-writable-base-binding).
 func (s *Store) CommitNamedUpper(ctx context.Context, img *Image, name string) (v1.Hash, error) {
 	if !validMountID(name) {
-		return v1.Hash{}, fmt.Errorf("upper name %q is not a single path element", name)
+		return v1.Hash{}, ErrInvalidUpperName
 	}
 	recorded, err := s.bk.UpperBinding(ctx, name)
 	if err != nil {
 		return v1.Hash{}, err
 	}
 	if recorded != img.Hash() {
-		return v1.Hash{}, fmt.Errorf("upper %q is bound to base %s; refusing commit over %s", name, recorded, img.Hash())
+		return v1.Hash{}, &UpperBaseError{Name: name, Recorded: recorded, Base: img.Hash()}
 	}
 	return s.CommitUpper(ctx, img, s.UpperDir(name))
 }

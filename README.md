@@ -8,7 +8,7 @@ Pure Go OCI image acquisition, verification seam, stateless registry client, cra
 
 | Module | Purpose | Platform support |
 | :--- | :--- | :--- |
-| `github.com/greatliontech/ocifs` | OCI store, stateless `Registry` client, pull/resolve, verification seam, lazy signature carrier discovery, verified export, daemon archive, deterministic `BuildIndex`, `ReadLayout` / `WriteLayout`, `Load` / `LoadIndex` / `Index`, ambient keychain, GC, holds, and upper commit | `linux`, `darwin`, `freebsd`, `windows` (pure Go) |
+| `github.com/greatliontech/ocifs` | OCI store, stateless `Registry` client, pull/resolve, verification seam, lazy signature carrier discovery, verified export, daemon archive, deterministic `BuildIndex`, `ReadLayout` / `WriteLayout`, `Load` / `LoadIndex` / `Index`, store inspection (`Refs`, `LocalImages`, `Uppers`, `Mounts`, `MountStatus`), ambient keychain, GC, holds, and upper commit | `linux`, `darwin`, `freebsd`, `windows` (pure Go) |
 | `github.com/greatliontech/ocifs/mount` | Live read-only and writable filesystem projections (`FUSE`, `FSKit`, `ProjFS`) and the `ocifs` CLI (`mount/cmd/ocifs`) | Linux (`FUSE` read-only & writable), macOS (`FSKit` read-only appex), Windows (`amd64`, `ProjFS` read-only) |
 
 ## Features

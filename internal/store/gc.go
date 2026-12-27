@@ -1032,7 +1032,7 @@ func (s *Store) condemnedByLiveSweep(_ context.Context, tx *pando.Tx, h v1.Hash)
 		// release is WITHOUT unlink: the sweeper's row still exists
 		// and its file follows the row's own reclamation path
 		// (deferral shape — foreign rows defer indefinitely).
-		verdict, l := judgeClaim(s.opLockPath(sweeper))
+		verdict, l := s.judgeClaim(s.opLockPath(sweeper))
 		if verdict != claimDead {
 			return true, nil // live or undecided: a live sweeper binds
 		}
@@ -1069,7 +1069,7 @@ func (s *Store) sweeperLiveness(ops *pando.Tree, sweeper string) (sweeperVerdict
 	if !ok {
 		return sweeperGone, nil
 	}
-	verdict, l := judgeClaim(s.opLockPath(sweeper))
+	verdict, l := s.judgeClaim(s.opLockPath(sweeper))
 	if verdict == claimDead {
 		l.Close() // judge-only consult: the deferral shape
 		return sweeperDead, nil
@@ -1230,7 +1230,7 @@ func (s *Store) ReclaimDeadMounts(ctx context.Context) ([]string, error) {
 	}
 	var reclaimed []string
 	for _, id := range candidates {
-		verdict, l := judgeClaim(s.mountLockPath(id))
+		verdict, l := s.judgeClaimRetry(s.mountLockPath(id))
 		if verdict != claimDead {
 			// Live or undecided: nothing to reclaim now.
 			continue
@@ -1298,7 +1298,7 @@ func (s *Store) reclaimDeadOps(ctx context.Context, res *GCResult) error {
 		if d.foreign {
 			continue
 		}
-		verdict, l := judgeClaim(s.opLockPath(d.id))
+		verdict, l := s.judgeClaimRetry(s.opLockPath(d.id))
 		if verdict != claimDead {
 			continue
 		}
