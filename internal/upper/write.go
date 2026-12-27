@@ -4,7 +4,6 @@ package upper
 
 import (
 	"errors"
-	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -57,11 +56,11 @@ func (w *Writer) host(rel string) string {
 func checkName(rel string) error {
 	base := path.Base(rel)
 	if strings.HasPrefix(base, WhiteoutPrefix) {
-		return fmt.Errorf("upper: name %q is in the reserved marker namespace", rel)
+		return &UpperError{Kind: UpperReservedName, Path: rel}
 	}
 	if rel == "" || rel == "." || rel == ".." || path.IsAbs(rel) ||
 		path.Clean(rel) != rel || strings.HasPrefix(rel, "../") {
-		return fmt.Errorf("upper: path %q is not a clean relative path", rel)
+		return &UpperError{Kind: UpperInvalidPath, Path: rel}
 	}
 	return nil
 }
@@ -290,7 +289,7 @@ func (w *Writer) Mksock(rel string, mode uint32) error {
 // escape classification.
 func (w *Writer) SetNativeXattr(rel, name string, value []byte) error {
 	if strings.HasPrefix(name, XattrNS) {
-		return fmt.Errorf("upper: xattr %q is in the reserved namespace", name)
+		return &UpperError{Kind: UpperReservedXattr, Path: rel, Attr: name}
 	}
 	if err := w.gate("xattr-set " + rel); err != nil {
 		return err
@@ -306,7 +305,7 @@ func (w *Writer) SetNativeXattr(rel, name string, value []byte) error {
 // are no-ops. removed reports whether anything went.
 func (w *Writer) RemoveXattrRecord(rel, name string) (bool, error) {
 	if strings.HasPrefix(name, XattrNS) {
-		return false, fmt.Errorf("upper: xattr %q is in the reserved namespace", name)
+		return false, &UpperError{Kind: UpperReservedXattr, Path: rel, Attr: name}
 	}
 	host := w.host(rel)
 	if err := w.gate("xattr-remove " + rel); err != nil {
@@ -439,18 +438,6 @@ func (w *Writer) Opaque(rel string) error {
 	return f.Close()
 }
 
-// Error is an immutable sentinel error returned by package upper.
-type Error string
-
-// Error implements error.
-func (e Error) Error() string { return string(e) }
-
-// ErrNeedsStandIn reports an override the node kind cannot carry
-// natively (the kernel refuses user xattrs on symlinks, FIFOs, and
-// sockets). The caller converts the node first (ConvertToStandIn)
-// and retries.
-const ErrNeedsStandIn Error = "upper: node kind cannot carry overrides; convert to a stand-in"
-
 // SetOwner applies ownership: natively when the host permits,
 // otherwise as override xattrs on the caller-owned node — clearing
 // setuid/setgid exactly as a native chown would
@@ -462,7 +449,7 @@ func (w *Writer) SetOwner(rel string, uid, gid int) error {
 	// clears host bits (REQ-writable-fidelity) — record-first, so
 	// the crash intermediate is the cleared record with the old
 	// owner, only ever reducing privilege.
-	if rec, ok, err := readModeRecord(host); err != nil {
+	if rec, ok, err := readModeRecord(rel, host); err != nil {
 		return err
 	} else if ok && rec&0o6000 != 0 {
 		if err := w.gate("chown-clear-record " + rel); err != nil {
@@ -514,10 +501,10 @@ func (w *Writer) SetOwner(rel string, uid, gid int) error {
 // The real name must not itself be machinery.
 func (w *Writer) SetEscapedXattr(rel, name string, value []byte) error {
 	if strings.HasPrefix(name, XattrNS) {
-		return fmt.Errorf("upper: xattr %q is in the reserved namespace", name)
+		return &UpperError{Kind: UpperReservedXattr, Path: rel, Attr: name}
 	}
 	if name == "" {
-		return fmt.Errorf("upper: empty xattr name")
+		return &UpperError{Kind: UpperEmptyXattr, Path: rel}
 	}
 	if err := w.gate("xattr-escape " + rel); err != nil {
 		return err
@@ -539,22 +526,22 @@ func (w *Writer) MakeStandIn(rel string, kind Kind, target string, rdev Rdev, mo
 	switch kind {
 	case KindCharDev:
 		xattrs[XattrKind] = "char"
-		xattrs[XattrRdev] = fmt.Sprintf("%d:%d", rdev.Major, rdev.Minor)
+		xattrs[XattrRdev] = strconv.FormatUint(uint64(rdev.Major), 10) + ":" + strconv.FormatUint(uint64(rdev.Minor), 10)
 	case KindBlockDev:
 		xattrs[XattrKind] = "block"
-		xattrs[XattrRdev] = fmt.Sprintf("%d:%d", rdev.Major, rdev.Minor)
+		xattrs[XattrRdev] = strconv.FormatUint(uint64(rdev.Major), 10) + ":" + strconv.FormatUint(uint64(rdev.Minor), 10)
 	case KindFifo:
 		xattrs[XattrKind] = "fifo"
 	case KindSocket:
 		xattrs[XattrKind] = "socket"
 	case KindSymlink:
 		if target == "" {
-			return fmt.Errorf("upper: symlink stand-in %q needs a target", rel)
+			return &UpperError{Kind: UpperInvalidStandIn, Path: rel, detail: "symlink stand-in requires target"}
 		}
 		xattrs[XattrKind] = "symlink"
 		xattrs[XattrTarget] = target
 	default:
-		return fmt.Errorf("upper: kind %d is a native node, not a stand-in", kind)
+		return &UpperError{Kind: UpperInvalidStandIn, Path: rel, detail: "native node kind " + strconv.FormatUint(uint64(kind), 10)}
 	}
 	for name, val := range extra {
 		xattrs[XattrEscapePrefix+name] = val
@@ -572,7 +559,7 @@ func (w *Writer) ConvertToStandIn(rel string, uid, gid int) error {
 	if err := unix.Lstat(host, &lst); err != nil {
 		return &os.PathError{Op: "lstat", Path: host, Err: err}
 	}
-	mtime := time.Unix(lst.Mtim.Sec, lst.Mtim.Nsec)
+	mtime := time.Unix(int64(lst.Mtim.Sec), int64(lst.Mtim.Nsec))
 	mode := uint32(lst.Mode) & 0o7777
 	switch uint32(lst.Mode) & unix.S_IFMT {
 	case unix.S_IFLNK:
@@ -586,7 +573,7 @@ func (w *Writer) ConvertToStandIn(rel string, uid, gid int) error {
 	case unix.S_IFSOCK:
 		return w.MakeStandIn(rel, KindSocket, "", Rdev{}, mode, uid, gid, mtime, nil)
 	}
-	return fmt.Errorf("upper: %q is not a convertible native node", rel)
+	return &UpperError{Kind: UpperInvalidStandIn, Path: rel, detail: "node is not convertible"}
 }
 
 // StripMachineryXattrs removes every reserved-namespace xattr from a
@@ -651,7 +638,7 @@ func hostModeFor(mode uint32, isDir bool) (uint32, bool) {
 }
 
 // readModeRecord reads a node's mode record when one exists.
-func readModeRecord(host string) (uint32, bool, error) {
+func readModeRecord(rel, host string) (uint32, bool, error) {
 	val, err := getXattr(host, XattrMode)
 	if err != nil {
 		var pe *os.PathError
@@ -662,7 +649,7 @@ func readModeRecord(host string) (uint32, bool, error) {
 	}
 	mv, perr := strconv.ParseUint(val, 8, 32)
 	if perr != nil || mv > 0o7777 {
-		return 0, false, fmt.Errorf("upper: malformed mode record %q on %q", val, host)
+		return 0, false, &UpperError{Kind: UpperCorruptXattr, Path: rel, Attr: XattrMode, detail: "malformed mode " + strconv.Quote(val)}
 	}
 	return uint32(mv), true, nil
 }

@@ -5,7 +5,6 @@ package upper
 import (
 	"bytes"
 	"errors"
-	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -80,7 +79,7 @@ func Walk(root string) (*State, error) {
 		switch {
 		case base == OpaqueMarker:
 			if dir == "" {
-				return fmt.Errorf("upper: opaque marker at the root has no directory to mark")
+				return &UpperError{Kind: UpperCorruptMarker, Path: OpaqueMarker, detail: "opaque marker at root"}
 			}
 			st.Opaque[dir] = true
 			return nil
@@ -95,10 +94,10 @@ func Walk(root string) (*State, error) {
 		case strings.HasPrefix(base, WhiteoutPrefix):
 			target := base[len(WhiteoutPrefix):]
 			if target == "" || target == "." || target == ".." || strings.HasPrefix(target, WhiteoutPrefix) {
-				return fmt.Errorf("upper: degenerate whiteout marker %q — the provider never writes one", rel)
+				return &UpperError{Kind: UpperCorruptMarker, Path: rel, detail: "degenerate whiteout marker"}
 			}
 			if d.IsDir() {
-				return fmt.Errorf("upper: whiteout marker %q is a directory — markers are files", rel)
+				return &UpperError{Kind: UpperCorruptMarker, Path: rel, detail: "whiteout marker is a directory"}
 			}
 			whPath := target
 			if dir != "" {
@@ -167,14 +166,14 @@ func statRootWithScratch(root string, scratch *xattrScratch) (*Entry, error) {
 		return nil, nil
 	}
 	if !recorded {
-		return nil, fmt.Errorf("upper: root carries machinery without a root record — the provider never writes one")
+		return nil, &UpperError{Kind: UpperCorruptRoot, Path: ".", detail: "machinery without owner record"}
 	}
 	e, err := readEntry(".", root, scratch)
 	if err != nil {
 		return nil, err
 	}
 	if e.Kind != KindDir {
-		return nil, fmt.Errorf("upper: root is not a directory")
+		return nil, &UpperError{Kind: UpperCorruptRoot, Path: ".", detail: "root is not a directory"}
 	}
 	return &e, nil
 }
@@ -219,7 +218,7 @@ func readEntryStat(rel, hostPath string, lst *unix.Stat_t, scratch *xattrScratch
 		UID:      int(lst.Uid),
 		GID:      int(lst.Gid),
 		Size:     lst.Size,
-		ModTime:  time.Unix(lst.Mtim.Sec, lst.Mtim.Nsec),
+		ModTime:  time.Unix(int64(lst.Mtim.Sec), int64(lst.Mtim.Nsec)),
 		Nlink:    uint64(lst.Nlink),
 		Ino:      lst.Ino,
 		HostPath: hostPath,
@@ -249,7 +248,11 @@ func readEntryStat(rel, hostPath string, lst *unix.Stat_t, scratch *xattrScratch
 		e.Kind = KindSocket
 		return e, nil
 	default:
-		return Entry{}, fmt.Errorf("upper: %q has host node type %#o the dialect never stores", rel, uint32(lst.Mode)&unix.S_IFMT)
+		return Entry{}, &UpperError{
+			Kind:   UpperUnsupportedHostNode,
+			Path:   rel,
+			detail: "0o" + strconv.FormatUint(uint64(uint32(lst.Mode)&unix.S_IFMT), 8),
+		}
 	}
 
 	raw, err := listXattrRaw(hostPath, &scratch.listBuf)
@@ -287,11 +290,11 @@ func readEntryStat(rel, hostPath string, lst *unix.Stat_t, scratch *xattrScratch
 		switch {
 		case name == XattrKind:
 			if e.Kind != KindFile {
-				return Entry{}, fmt.Errorf("upper: stand-in record on non-regular %q", rel)
+				return Entry{}, &UpperError{Kind: UpperCorruptStandIn, Path: rel, Attr: XattrKind, detail: "stand-in record on non-regular node"}
 			}
-			kind, err := standInKind(val)
-			if err != nil {
-				return Entry{}, fmt.Errorf("upper: %q: %w", rel, err)
+			kind, ok := standInKind(val)
+			if !ok {
+				return Entry{}, &UpperError{Kind: UpperCorruptStandIn, Path: rel, Attr: XattrKind, detail: "unknown stand-in kind " + strconv.Quote(val)}
 			}
 			e.Kind, e.StandIn = kind, true
 		case name == XattrTarget:
@@ -299,12 +302,12 @@ func readEntryStat(rel, hostPath string, lst *unix.Stat_t, scratch *xattrScratch
 		case name == XattrRdev:
 			maj, min, ok := strings.Cut(val, ":")
 			if !ok {
-				return Entry{}, fmt.Errorf("upper: %q: malformed rdev record %q", rel, val)
+				return Entry{}, &UpperError{Kind: UpperCorruptXattr, Path: rel, Attr: XattrRdev, detail: "malformed rdev " + strconv.Quote(val)}
 			}
 			ma, err1 := strconv.ParseUint(maj, 10, 32)
 			mi, err2 := strconv.ParseUint(min, 10, 32)
 			if err1 != nil || err2 != nil {
-				return Entry{}, fmt.Errorf("upper: %q: malformed rdev record %q", rel, val)
+				return Entry{}, &UpperError{Kind: UpperCorruptXattr, Path: rel, Attr: XattrRdev, detail: "malformed rdev " + strconv.Quote(val)}
 			}
 			e.Rdev = Rdev{Major: uint32(ma), Minor: uint32(mi)}
 		case name == XattrOwner:
@@ -312,13 +315,13 @@ func readEntryStat(rel, hostPath string, lst *unix.Stat_t, scratch *xattrScratch
 			uid, err1 := strconv.Atoi(u)
 			gid, err2 := strconv.Atoi(g)
 			if !ok || err1 != nil || err2 != nil {
-				return Entry{}, fmt.Errorf("upper: %q: malformed owner record %q", rel, val)
+				return Entry{}, &UpperError{Kind: UpperCorruptXattr, Path: rel, Attr: XattrOwner, detail: "malformed owner " + strconv.Quote(val)}
 			}
 			e.UID, e.GID = uid, gid
 		case name == XattrMode:
 			mv, err := strconv.ParseUint(val, 8, 32)
 			if err != nil || mv > 0o7777 {
-				return Entry{}, fmt.Errorf("upper: %q: malformed mode record %q", rel, val)
+				return Entry{}, &UpperError{Kind: UpperCorruptXattr, Path: rel, Attr: XattrMode, detail: "malformed mode " + strconv.Quote(val)}
 			}
 			// The record is the presented mode. The host bits are
 			// machinery (REQ-writable-fidelity's mode override).
@@ -326,7 +329,7 @@ func readEntryStat(rel, hostPath string, lst *unix.Stat_t, scratch *xattrScratch
 		case strings.HasPrefix(name, XattrEscapePrefix):
 			real := name[len(XattrEscapePrefix):]
 			if real == "" {
-				return Entry{}, fmt.Errorf("upper: %q: escape record with empty name", rel)
+				return Entry{}, &UpperError{Kind: UpperCorruptXattr, Path: rel, Attr: name, detail: "empty escaped attribute name"}
 			}
 			if e.Xattrs == nil {
 				e.Xattrs = map[string]string{}
@@ -338,17 +341,17 @@ func readEntryStat(rel, hostPath string, lst *unix.Stat_t, scratch *xattrScratch
 				e.Xattrs[real] = val
 			}
 		default:
-			return Entry{}, fmt.Errorf("upper: %q: unknown machinery xattr %q — the provider never writes one", rel, name)
+			return Entry{}, &UpperError{Kind: UpperUnknownMachinery, Path: rel, Attr: name}
 		}
 	}
 	if e.StandIn {
 		if lst.Size != 0 {
-			return Entry{}, fmt.Errorf("upper: stand-in %q carries content — stand-ins are empty records", rel)
+			return Entry{}, &UpperError{Kind: UpperCorruptStandIn, Path: rel, detail: "non-empty stand-in file"}
 		}
 		switch e.Kind {
 		case KindSymlink:
 			if e.Target == "" {
-				return Entry{}, fmt.Errorf("upper: symlink stand-in %q records no target", rel)
+				return Entry{}, &UpperError{Kind: UpperCorruptStandIn, Path: rel, Attr: XattrTarget, detail: "missing symlink target"}
 			}
 			e.Size = int64(len(e.Target))
 		case KindCharDev, KindBlockDev:
@@ -361,25 +364,25 @@ func readEntryStat(rel, hostPath string, lst *unix.Stat_t, scratch *xattrScratch
 		// A native node may not carry stand-in fields — files and
 		// directories alike (the other kinds return before the xattr
 		// loop).
-		return Entry{}, fmt.Errorf("upper: %q carries stand-in fields without a kind record", rel)
+		return Entry{}, &UpperError{Kind: UpperCorruptStandIn, Path: rel, Attr: XattrKind, detail: "stand-in fields without kind record"}
 	}
 	return e, nil
 }
 
-func standInKind(v string) (Kind, error) {
+func standInKind(v string) (Kind, bool) {
 	switch v {
 	case "char":
-		return KindCharDev, nil
+		return KindCharDev, true
 	case "block":
-		return KindBlockDev, nil
+		return KindBlockDev, true
 	case "fifo":
-		return KindFifo, nil
+		return KindFifo, true
 	case "socket":
-		return KindSocket, nil
+		return KindSocket, true
 	case "symlink":
-		return KindSymlink, nil
+		return KindSymlink, true
 	}
-	return 0, fmt.Errorf("unknown stand-in kind %q", v)
+	return 0, false
 }
 
 // listXattrRaw returns the raw NUL-separated xattr name list in *buf,

@@ -253,29 +253,42 @@ func TestReservedNamesRefused(t *testing.T) {
 	if err := w.Mkdir("d", 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for _, rel := range []string{".wh.x", "d/.wh.y", OpaqueMarker, TempPrefix + "z", ".wh..wh..tmp.1.2", "/abs", "..", "../out"} {
+	for _, tc := range []struct {
+		rel      string
+		wantKind UpperErrorKind
+	}{
+		{rel: ".wh.x", wantKind: UpperReservedName},
+		{rel: "d/.wh.y", wantKind: UpperReservedName},
+		{rel: OpaqueMarker, wantKind: UpperReservedName},
+		{rel: TempPrefix + "z", wantKind: UpperReservedName},
+		{rel: ".wh..wh..tmp.1.2", wantKind: UpperReservedName},
+		{rel: "/abs", wantKind: UpperInvalidPath},
+		{rel: "..", wantKind: UpperInvalidPath},
+		{rel: "../out", wantKind: UpperInvalidPath},
+	} {
 		for verb, err := range map[string]error{
-			"publish":  w.PublishFile(rel, strings.NewReader(""), 0o644, fixedTime, nil),
-			"mkdir":    w.Mkdir(rel, 0o755),
-			"rename":   w.Rename("a", rel),
-			"link":     w.Link("a", rel),
-			"whiteout": w.Whiteout(rel),
+			"publish":  w.PublishFile(tc.rel, strings.NewReader(""), 0o644, fixedTime, nil),
+			"mkdir":    w.Mkdir(tc.rel, 0o755),
+			"rename":   w.Rename("a", tc.rel),
+			"link":     w.Link("a", tc.rel),
+			"whiteout": w.Whiteout(tc.rel),
 		} {
-			if err == nil {
-				t.Fatalf("%s of reserved name %q accepted", verb, rel)
-			}
-			if !strings.Contains(err.Error(), "reserved") && !strings.Contains(err.Error(), "clean relative") {
-				t.Fatalf("%s of %q refused for the wrong reason: %v", verb, rel, err)
+			var ue *UpperError
+			if !errors.As(err, &ue) || ue.Kind != tc.wantKind || ue.Path != tc.rel || errors.Is(err, ErrCorruptUpper) {
+				t.Fatalf("%s of %q = %v (%+v), want Kind=%v Path=%q", verb, tc.rel, err, ue, tc.wantKind, tc.rel)
 			}
 		}
 	}
 	// Reserved SOURCES are refused too: a live marker cannot be
 	// renamed or linked out of its role.
-	if err := w.Rename(".wh.a", "out"); err == nil || !strings.Contains(err.Error(), "reserved") {
-		t.Fatalf("rename of a marker accepted: %v", err)
-	}
-	if err := w.Link(".wh.a", "out"); err == nil || !strings.Contains(err.Error(), "reserved") {
-		t.Fatalf("link of a marker accepted: %v", err)
+	for verb, err := range map[string]error{
+		"rename": w.Rename(".wh.a", "out"),
+		"link":   w.Link(".wh.a", "out"),
+	} {
+		var ue *UpperError
+		if !errors.As(err, &ue) || ue.Kind != UpperReservedName || ue.Path != ".wh.a" {
+			t.Fatalf("%s of a marker = %v (%+v), want UpperReservedName", verb, err, ue)
+		}
 	}
 }
 
@@ -319,8 +332,10 @@ func TestUnknownMachineryFailsLoudly(t *testing.T) {
 	if err := unix.Lsetxattr(filepath.Join(root, "f"), XattrNS+"future", []byte("?"), 0); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Walk(root); err == nil || !strings.Contains(err.Error(), "unknown machinery") {
-		t.Fatalf("unknown machinery record tolerated: %v", err)
+	_, err := Walk(root)
+	var ue *UpperError
+	if !errors.Is(err, ErrCorruptUpper) || !errors.As(err, &ue) || ue.Kind != UpperUnknownMachinery || ue.Path != "f" || ue.Attr != XattrNS+"future" {
+		t.Fatalf("unknown machinery record = %v (%+v), want UpperUnknownMachinery", err, ue)
 	}
 }
 
@@ -415,87 +430,179 @@ func TestRmdirDismantleSequence(t *testing.T) {
 // provider never writes are damage, and the walker names them
 // rather than repairing or tolerating (REQ-writable-crash).
 func TestWalkRefusesDamage(t *testing.T) {
-	cases := map[string]func(root string) error{
-		"degenerate marker": func(root string) error {
-			return os.WriteFile(filepath.Join(root, ".wh."), nil, 0o644)
+	cases := map[string]struct {
+		wantKind UpperErrorKind
+		wantPath string
+		wantAttr string
+		plant    func(root string) error
+	}{
+		"degenerate marker": {
+			wantKind: UpperCorruptMarker,
+			wantPath: ".wh.",
+			plant: func(root string) error {
+				return os.WriteFile(filepath.Join(root, ".wh."), nil, 0o644)
+			},
 		},
-		"reserved-target marker": func(root string) error {
-			return os.WriteFile(filepath.Join(root, ".wh..wh.x"), nil, 0o644)
+		"reserved-target marker": {
+			wantKind: UpperCorruptMarker,
+			wantPath: ".wh..wh.x",
+			plant: func(root string) error {
+				return os.WriteFile(filepath.Join(root, ".wh..wh.x"), nil, 0o644)
+			},
 		},
-		"marker as directory": func(root string) error {
-			return os.Mkdir(filepath.Join(root, ".wh.d"), 0o755)
+		"marker as directory": {
+			wantKind: UpperCorruptMarker,
+			wantPath: ".wh.d",
+			plant: func(root string) error {
+				return os.Mkdir(filepath.Join(root, ".wh.d"), 0o755)
+			},
 		},
-		"opaque at root": func(root string) error {
-			return os.WriteFile(filepath.Join(root, OpaqueMarker), nil, 0o644)
+		"opaque at root": {
+			wantKind: UpperCorruptMarker,
+			wantPath: OpaqueMarker,
+			plant: func(root string) error {
+				return os.WriteFile(filepath.Join(root, OpaqueMarker), nil, 0o644)
+			},
 		},
-		"malformed rdev": func(root string) error {
-			p := filepath.Join(root, "dev")
-			if err := os.WriteFile(p, nil, 0o644); err != nil {
-				return err
-			}
-			if err := unix.Lsetxattr(p, XattrKind, []byte("char"), 0); err != nil {
-				return err
-			}
-			return unix.Lsetxattr(p, XattrRdev, []byte("junk"), 0)
+		"malformed rdev missing colon": {
+			wantKind: UpperCorruptXattr,
+			wantPath: "dev",
+			wantAttr: XattrRdev,
+			plant: func(root string) error {
+				p := filepath.Join(root, "dev")
+				if err := os.WriteFile(p, nil, 0o644); err != nil {
+					return err
+				}
+				if err := unix.Lsetxattr(p, XattrKind, []byte("char"), 0); err != nil {
+					return err
+				}
+				return unix.Lsetxattr(p, XattrRdev, []byte("junk"), 0)
+			},
 		},
-		"malformed owner": func(root string) error {
-			p := filepath.Join(root, "f")
-			if err := os.WriteFile(p, nil, 0o644); err != nil {
-				return err
-			}
-			return unix.Lsetxattr(p, XattrOwner, []byte("root"), 0)
+		"malformed rdev non-uint": {
+			wantKind: UpperCorruptXattr,
+			wantPath: "dev2",
+			wantAttr: XattrRdev,
+			plant: func(root string) error {
+				p := filepath.Join(root, "dev2")
+				if err := os.WriteFile(p, nil, 0o644); err != nil {
+					return err
+				}
+				if err := unix.Lsetxattr(p, XattrKind, []byte("block"), 0); err != nil {
+					return err
+				}
+				return unix.Lsetxattr(p, XattrRdev, []byte("1:bad"), 0)
+			},
 		},
-		"stand-in record on a directory": func(root string) error {
-			p := filepath.Join(root, "d")
-			if err := os.Mkdir(p, 0o755); err != nil {
-				return err
-			}
-			return unix.Lsetxattr(p, XattrKind, []byte("fifo"), 0)
+		"malformed owner": {
+			wantKind: UpperCorruptXattr,
+			wantPath: "f",
+			wantAttr: XattrOwner,
+			plant: func(root string) error {
+				p := filepath.Join(root, "f")
+				if err := os.WriteFile(p, nil, 0o644); err != nil {
+					return err
+				}
+				return unix.Lsetxattr(p, XattrOwner, []byte("root"), 0)
+			},
 		},
-		"stray stand-in field": func(root string) error {
-			p := filepath.Join(root, "d2")
-			if err := os.Mkdir(p, 0o755); err != nil {
-				return err
-			}
-			return unix.Lsetxattr(p, XattrTarget, []byte("/x"), 0)
+		"malformed mode": {
+			wantKind: UpperCorruptXattr,
+			wantPath: "fm",
+			wantAttr: XattrMode,
+			plant: func(root string) error {
+				p := filepath.Join(root, "fm")
+				if err := os.WriteFile(p, nil, 0o644); err != nil {
+					return err
+				}
+				return unix.Lsetxattr(p, XattrMode, []byte("17777"), 0)
+			},
 		},
-		"empty escape name": func(root string) error {
-			p := filepath.Join(root, "f2")
-			if err := os.WriteFile(p, nil, 0o644); err != nil {
-				return err
-			}
-			return unix.Lsetxattr(p, XattrEscapePrefix, []byte("v"), 0)
+		"stand-in record on a directory": {
+			wantKind: UpperCorruptStandIn,
+			wantPath: "d",
+			wantAttr: XattrKind,
+			plant: func(root string) error {
+				p := filepath.Join(root, "d")
+				if err := os.Mkdir(p, 0o755); err != nil {
+					return err
+				}
+				return unix.Lsetxattr(p, XattrKind, []byte("fifo"), 0)
+			},
 		},
-		"content-bearing stand-in": func(root string) error {
-			p := filepath.Join(root, "si")
-			if err := os.WriteFile(p, []byte("junk"), 0o644); err != nil {
-				return err
-			}
-			return unix.Lsetxattr(p, XattrKind, []byte("char"), 0)
+		"stray stand-in field": {
+			wantKind: UpperCorruptStandIn,
+			wantPath: "d2",
+			wantAttr: XattrKind,
+			plant: func(root string) error {
+				p := filepath.Join(root, "d2")
+				if err := os.Mkdir(p, 0o755); err != nil {
+					return err
+				}
+				return unix.Lsetxattr(p, XattrTarget, []byte("/x"), 0)
+			},
 		},
-		"symlink stand-in without target": func(root string) error {
-			p := filepath.Join(root, "sl")
-			if err := os.WriteFile(p, nil, 0o644); err != nil {
-				return err
-			}
-			return unix.Lsetxattr(p, XattrKind, []byte("symlink"), 0)
+		"empty escape name": {
+			wantKind: UpperCorruptXattr,
+			wantPath: "f2",
+			wantAttr: XattrEscapePrefix,
+			plant: func(root string) error {
+				p := filepath.Join(root, "f2")
+				if err := os.WriteFile(p, nil, 0o644); err != nil {
+					return err
+				}
+				return unix.Lsetxattr(p, XattrEscapePrefix, []byte("v"), 0)
+			},
 		},
-		"unknown stand-in kind": func(root string) error {
-			p := filepath.Join(root, "si2")
-			if err := os.WriteFile(p, nil, 0o644); err != nil {
-				return err
-			}
-			return unix.Lsetxattr(p, XattrKind, []byte("door"), 0)
+		"content-bearing stand-in": {
+			wantKind: UpperCorruptStandIn,
+			wantPath: "si",
+			plant: func(root string) error {
+				p := filepath.Join(root, "si")
+				if err := os.WriteFile(p, []byte("junk"), 0o644); err != nil {
+					return err
+				}
+				return unix.Lsetxattr(p, XattrKind, []byte("char"), 0)
+			},
+		},
+		"symlink stand-in without target": {
+			wantKind: UpperCorruptStandIn,
+			wantPath: "sl",
+			wantAttr: XattrTarget,
+			plant: func(root string) error {
+				p := filepath.Join(root, "sl")
+				if err := os.WriteFile(p, nil, 0o644); err != nil {
+					return err
+				}
+				return unix.Lsetxattr(p, XattrKind, []byte("symlink"), 0)
+			},
+		},
+		"unknown stand-in kind": {
+			wantKind: UpperCorruptStandIn,
+			wantPath: "si2",
+			wantAttr: XattrKind,
+			plant: func(root string) error {
+				p := filepath.Join(root, "si2")
+				if err := os.WriteFile(p, nil, 0o644); err != nil {
+					return err
+				}
+				return unix.Lsetxattr(p, XattrKind, []byte("door"), 0)
+			},
 		},
 	}
-	for name, plant := range cases {
+	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			root, _ := newUpper(t)
-			if err := plant(root); err != nil {
+			if err := tc.plant(root); err != nil {
 				t.Fatalf("plant: %v", err)
 			}
-			if _, err := Walk(root); err == nil {
-				t.Fatalf("damage %q walked clean", name)
+			_, err := Walk(root)
+			var ue *UpperError
+			if !errors.Is(err, ErrCorruptUpper) || !errors.As(err, &ue) {
+				t.Fatalf("damage %q = %v, want ErrCorruptUpper/*UpperError", name, err)
+			}
+			if ue.Kind != tc.wantKind || ue.Path != tc.wantPath || ue.Attr != tc.wantAttr {
+				t.Fatalf("damage %q = %+v, want Kind=%v Path=%q Attr=%q", name, ue, tc.wantKind, tc.wantPath, tc.wantAttr)
 			}
 		})
 	}
@@ -604,8 +711,10 @@ func TestRootMachineryWithoutRecordRefused(t *testing.T) {
 	if err := unix.Lsetxattr(root, XattrEscapePrefix+"user.k", []byte("v"), 0); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Walk(root); err == nil || !strings.Contains(err.Error(), "root record") {
-		t.Fatalf("root machinery without record accepted: %v", err)
+	_, err := Walk(root)
+	var ue *UpperError
+	if !errors.Is(err, ErrCorruptUpper) || !errors.As(err, &ue) || ue.Kind != UpperCorruptRoot || ue.Path != "." {
+		t.Fatalf("root machinery without record = %v (%+v), want UpperCorruptRoot", err, ue)
 	}
 }
 
@@ -738,7 +847,7 @@ func TestPublishDirAtomic(t *testing.T) {
 	w2root, w2 := newUpper(t)
 	w2.SetStepHook(func(desc string) error {
 		if desc == "dir-publish e" {
-			return errors.New("crash")
+			return errCrash
 		}
 		return nil
 	})
@@ -930,5 +1039,107 @@ func TestStatErrorsAndXattrERANGEGrowth(t *testing.T) {
 	}
 	if st.Entries["zz_after"].Size != 5 || len(st.Entries["zz_after"].Xattrs) != 0 {
 		t.Fatalf("zz_after after scratch reuse = %+v", st.Entries["zz_after"])
+	}
+}
+
+func TestWriterAndStatRootStructuredErrorEmitters(t *testing.T) {
+	root, w := newUpper(t)
+	if err := w.PublishFile("reg", strings.NewReader("x"), 0o644, fixedTime, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-directory root passed to StatRoot carrying XattrOwner -> UpperCorruptRoot.
+	regHost := filepath.Join(root, "reg")
+	if err := unix.Lsetxattr(regHost, XattrOwner, []byte("0:0"), 0); err != nil {
+		t.Fatal(err)
+	}
+	_, err := StatRoot(regHost)
+	var ue *UpperError
+	if !errors.Is(err, ErrCorruptUpper) || !errors.As(err, &ue) || ue.Kind != UpperCorruptRoot || ue.Path != "." {
+		t.Fatalf("StatRoot(file) = %v (%+v), want UpperCorruptRoot", err, ue)
+	}
+
+	// Malformed XattrMode discovered during SetOwner -> UpperCorruptXattr.
+	if err := unix.Lsetxattr(regHost, XattrMode, []byte("bad-octal"), 0); err != nil {
+		t.Fatal(err)
+	}
+	err = w.SetOwner("reg", 0, 0)
+	ue = nil
+	if !errors.Is(err, ErrCorruptUpper) || !errors.As(err, &ue) || ue.Kind != UpperCorruptXattr || ue.Path != "reg" || ue.Attr != XattrMode {
+		t.Fatalf("SetOwner(corrupt mode) = %v (%+v), want UpperCorruptXattr on path \"reg\"", err, ue)
+	}
+
+	// Writer precondition refusals (not ErrCorruptUpper).
+	writerFaults := []struct {
+		name     string
+		call     func() error
+		wantKind UpperErrorKind
+		wantPath string
+		wantAttr string
+	}{
+		{
+			name:     "SetNativeXattr_reserved",
+			call:     func() error { return w.SetNativeXattr("reg", XattrOwner, []byte("0:0")) },
+			wantKind: UpperReservedXattr,
+			wantPath: "reg",
+			wantAttr: XattrOwner,
+		},
+		{
+			name: "RemoveXattrRecord_reserved",
+			call: func() error {
+				_, err := w.RemoveXattrRecord("reg", XattrMode)
+				return err
+			},
+			wantKind: UpperReservedXattr,
+			wantPath: "reg",
+			wantAttr: XattrMode,
+		},
+		{
+			name:     "SetEscapedXattr_reserved",
+			call:     func() error { return w.SetEscapedXattr("reg", XattrKind, []byte("char")) },
+			wantKind: UpperReservedXattr,
+			wantPath: "reg",
+			wantAttr: XattrKind,
+		},
+		{
+			name:     "SetEscapedXattr_empty",
+			call:     func() error { return w.SetEscapedXattr("reg", "", []byte("v")) },
+			wantKind: UpperEmptyXattr,
+			wantPath: "reg",
+		},
+		{
+			name:     "MakeStandIn_empty_symlink_target",
+			call:     func() error { return w.MakeStandIn("badln", KindSymlink, "", Rdev{}, 0o777, 0, 0, fixedTime, nil) },
+			wantKind: UpperInvalidStandIn,
+			wantPath: "badln",
+		},
+		{
+			name:     "MakeStandIn_native_kind",
+			call:     func() error { return w.MakeStandIn("badfile", KindFile, "", Rdev{}, 0o644, 0, 0, fixedTime, nil) },
+			wantKind: UpperInvalidStandIn,
+			wantPath: "badfile",
+		},
+		{
+			name:     "ConvertToStandIn_regular_file",
+			call:     func() error { return w.ConvertToStandIn("reg", 0, 0) },
+			wantKind: UpperInvalidStandIn,
+			wantPath: "reg",
+		},
+	}
+
+	for _, tc := range writerFaults {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.call()
+			var got *UpperError
+			if !errors.As(err, &got) {
+				t.Fatalf("errors.As(*UpperError) = false for %v", err)
+			}
+			if errors.Is(err, ErrCorruptUpper) {
+				t.Fatalf("writer precondition refusal matched ErrCorruptUpper: %v", err)
+			}
+			if got.Kind != tc.wantKind || got.Path != tc.wantPath || got.Attr != tc.wantAttr {
+				t.Fatalf("UpperError = %+v, want Kind=%v Path=%q Attr=%q", got, tc.wantKind, tc.wantPath, tc.wantAttr)
+			}
+		})
 	}
 }

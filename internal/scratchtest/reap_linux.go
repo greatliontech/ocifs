@@ -2,7 +2,6 @@ package scratchtest
 
 import (
 	"bufio"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -68,13 +67,13 @@ func reapMounts(dir string) error {
 			return err
 		}
 		if slices.Contains(still, mp) {
-			return fmt.Errorf("reap stale mount %s: %w", mp, derr)
+			return derr
 		}
 	}
 	if left, err := mountTable(base); err != nil {
 		return err
 	} else if len(left) != 0 {
-		return fmt.Errorf("mounts survived reap under %s: %v", dir, left)
+		return &Error{Op: "reap", Path: dir, Remaining: slices.Clone(left)}
 	}
 	return nil
 }
@@ -95,7 +94,7 @@ func detach(mp string) error {
 		}
 		lastOut = out
 	}
-	return fmt.Errorf("umount2: %v; fusermount: %s", uerr, strings.TrimSpace(string(lastOut)))
+	return &Error{Op: "detach", Path: mp, Err: uerr, detail: strings.TrimSpace(string(lastOut))}
 }
 
 // canonicalBase resolves dir to the kernel-canonical absolute path

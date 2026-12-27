@@ -14,11 +14,11 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -26,6 +26,58 @@ import (
 
 	"github.com/greatliontech/oslock"
 )
+
+// Error reports a scratch directory hold or stale-mount reap failure.
+type Error struct {
+	Op        string
+	Path      string
+	Remaining []string
+	Err       error
+	detail    string
+}
+
+// Error formats the scratchtest failure deterministically from its typed fields.
+func (e *Error) Error() string {
+	if e == nil {
+		return "scratchtest: <nil>"
+	}
+	var b strings.Builder
+	b.WriteString("scratchtest")
+	if e.Op != "" {
+		b.WriteString(": ")
+		b.WriteString(e.Op)
+	}
+	if e.Path != "" {
+		if e.Op == "" {
+			b.WriteString(": ")
+		} else {
+			b.WriteByte(' ')
+		}
+		b.WriteString(e.Path)
+	}
+	if len(e.Remaining) > 0 {
+		b.WriteString(": remaining mounts [")
+		b.WriteString(strings.Join(e.Remaining, ", "))
+		b.WriteByte(']')
+	}
+	if e.detail != "" {
+		b.WriteString(": ")
+		b.WriteString(e.detail)
+	}
+	if e.Err != nil {
+		b.WriteString(": ")
+		b.WriteString(e.Err.Error())
+	}
+	return b.String()
+}
+
+// Unwrap returns the underlying causal error, if any.
+func (e *Error) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
 
 var seq atomic.Uint64
 
@@ -126,7 +178,7 @@ func holdDirectory(t testing.TB, dir string) {
 		defer cancel()
 		l, err := oslock.Acquire(ctx, path)
 		if err != nil {
-			h.err = fmt.Errorf("scratch directory %s held by another process: %w", dir, err)
+			h.err = &Error{Op: "hold", Path: dir, Err: err, detail: "held by another process"}
 			return
 		}
 		pinned.Store(path, l)
