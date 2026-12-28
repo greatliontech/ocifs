@@ -43,9 +43,16 @@ func newExportCmd(env cliEnv) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			policy, err := parseOptionalPolicyFlag(cmd, policyFlag)
+			if err != nil {
+				return err
+			}
 			var exportOpts []ocifs.ExportOption
 			if plat != nil {
 				exportOpts = append(exportOpts, ocifs.ExportWithPlatform(*plat))
+			}
+			if policy != nil {
+				exportOpts = append(exportOpts, ocifs.ExportWithPolicy(*policy))
 			}
 			if verifyFlag {
 				exportOpts = append(exportOpts, ocifs.ExportWithVerify())
@@ -59,7 +66,7 @@ func newExportCmd(env cliEnv) *cobra.Command {
 				cached = false
 			}
 
-			ofs, err := env.openStore(cmd, workdirFlag, true, true, policyFlag)
+			ofs, err := env.openStore(cmd, workdirFlag, true)
 			if err != nil {
 				return err
 			}
@@ -136,8 +143,12 @@ func newArchiveCmd(env cliEnv) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			policy, err := parseOptionalPolicyFlag(cmd, policyFlag)
+			if err != nil {
+				return err
+			}
 
-			ofs, err := env.openStore(cmd, workdirFlag, true, true, policyFlag)
+			ofs, err := env.openStore(cmd, workdirFlag, true)
 			if err != nil {
 				return err
 			}
@@ -146,6 +157,9 @@ func newArchiveCmd(env cliEnv) *cobra.Command {
 			var pullOpts []ocifs.PullOption
 			if plat != nil {
 				pullOpts = append(pullOpts, ocifs.PullWithPlatform(*plat))
+			}
+			if policy != nil {
+				pullOpts = append(pullOpts, ocifs.PullWithPolicy(*policy))
 			}
 			img, err := ofs.Pull(cmd.Context(), args[0], pullOpts...)
 			if err != nil {
@@ -158,38 +172,14 @@ func newArchiveCmd(env cliEnv) *cobra.Command {
 			}
 
 			outPath := env.resolvePath(outputFlag)
-			tmpFile, err := os.CreateTemp(dirForGOOS(env.effectiveGOOS(), outPath), ".ocifs-archive-*")
-			if err != nil {
-				return &cliOpError{op: "stage archive", path: outPath, err: err}
-			}
-			tmpPath := tmpFile.Name()
-			committed := false
-			defer func() {
-				if !committed {
-					_ = os.Remove(tmpPath)
-				}
-			}()
-
-			imageID, archErr := img.Archive(cmd.Context(), tmpFile, form)
-			if archErr != nil {
-				_ = tmpFile.Close()
+			var imageID ocifs.Digest
+			if err := stageArchiveFile(dirForGOOS(env.effectiveGOOS(), outPath), outPath, true, func(w io.Writer) error {
+				var archErr error
+				imageID, archErr = img.Archive(cmd.Context(), w, form)
 				return archErr
+			}); err != nil {
+				return err
 			}
-			if err := tmpFile.Chmod(0o644); err != nil {
-				_ = tmpFile.Close()
-				return &cliOpError{op: "chmod staged archive", path: outPath, err: err}
-			}
-			if err := tmpFile.Sync(); err != nil {
-				_ = tmpFile.Close()
-				return &cliOpError{op: "sync staged archive", path: outPath, err: err}
-			}
-			if err := tmpFile.Close(); err != nil {
-				return &cliOpError{op: "close staged archive", path: outPath, err: err}
-			}
-			if err := os.Rename(tmpPath, outPath); err != nil {
-				return &cliOpError{op: "commit archive", path: outPath, err: err}
-			}
-			committed = true
 
 			if jsonOut {
 				return writeJSON(cmd.OutOrStdout(), archiveOutputJSON{
@@ -290,6 +280,10 @@ func newMountCmd(env cliEnv) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			policy, err := parseOptionalPolicyFlag(cmd, policyFlag)
+			if err != nil {
+				return err
+			}
 			for _, d := range extraDirs {
 				if err := requireNonEmpty(d, "--extra-dir"); err != nil {
 					return err
@@ -300,7 +294,7 @@ func newMountCmd(env cliEnv) *cobra.Command {
 			if len(extraDirs) > 0 {
 				storeOpts = append(storeOpts, ocifs.WithExtraDirs(extraDirs))
 			}
-			ofs, err := env.openStore(cmd, workdirFlag, true, true, policyFlag, storeOpts...)
+			ofs, err := env.openStore(cmd, workdirFlag, true, storeOpts...)
 			if err != nil {
 				return err
 			}
@@ -348,6 +342,9 @@ func newMountCmd(env cliEnv) *cobra.Command {
 			if plat != nil {
 				mountOpts = append(mountOpts, mount.WithPlatform(*plat))
 			}
+			if policy != nil {
+				mountOpts = append(mountOpts, mount.WithPullPolicy(*policy))
+			}
 			if hasUpper {
 				mountOpts = append(mountOpts, mount.WithNamedUpper(upperFlag))
 			}
@@ -386,18 +383,46 @@ func newMountCmd(env cliEnv) *cobra.Command {
 			}
 
 			ctxDone := cmd.Context().Done()
+			var (
+				retryTicker *time.Ticker
+				retryCh     <-chan time.Time
+			)
+			defer func() {
+				if retryTicker != nil {
+					retryTicker.Stop()
+				}
+			}()
+			triggerUnmount := func() bool {
+				err := unmountWithRetry(im, waitDone)
+				if err == nil {
+					<-waitDone
+					return true
+				}
+				_, _ = io.WriteString(
+					cmd.ErrOrStderr(),
+					"ocifs: warning: unmount "+im.MountPoint()+": "+err.Error()+" (retrying until idle)\n",
+				)
+				if retryTicker == nil {
+					retryTicker = time.NewTicker(100 * time.Millisecond)
+					retryCh = retryTicker.C
+				}
+				return false
+			}
 			for {
 				select {
 				case <-waitDone:
 					return nil
 				case <-ctxDone:
 					ctxDone = nil
-					if unmountWithRetry(im, waitDone) == nil {
-						<-waitDone
+					if triggerUnmount() {
 						return nil
 					}
 				case <-forwardSigs:
-					if unmountWithRetry(im, waitDone) == nil {
+					if triggerUnmount() {
+						return nil
+					}
+				case <-retryCh:
+					if im.Unmount() == nil {
 						<-waitDone
 						return nil
 					}
@@ -430,7 +455,7 @@ func newReportCmd(env cliEnv) *cobra.Command {
 			if err := requireNonEmpty(args[0], "mount-id"); err != nil {
 				return err
 			}
-			ofs, err := env.openStore(cmd, workdirFlag, false, false, "")
+			ofs, err := env.openStore(cmd, workdirFlag, false)
 			if err != nil {
 				return err
 			}
@@ -451,7 +476,7 @@ func newReportCmd(env cliEnv) *cobra.Command {
 			var buf bytes.Buffer
 			buf.WriteString("mount " + displayCell(st.ID) +
 				" state=" + state +
-				" image=" + dashIfEmpty(hashString(st.Image)) +
+				" image=" + dashIfEmpty(st.Image.String()) +
 				" upper=" + dashIfEmpty(st.UpperName) +
 				" mountpoint=" + dashIfEmpty(st.MountPoint) +
 				" report=" + mountReportSummary(st) + "\n")
@@ -526,8 +551,15 @@ func newCommitCmd(env cliEnv) *cobra.Command {
 			if plat != nil {
 				commitOpts = append(commitOpts, ocifs.CommitWithPlatform(*plat))
 			}
+			policy, err := parseOptionalPolicyFlag(cmd, policyFlag)
+			if err != nil {
+				return err
+			}
+			if policy != nil {
+				commitOpts = append(commitOpts, ocifs.CommitWithPolicy(*policy))
+			}
 
-			ofs, err := env.openStore(cmd, workdirFlag, true, true, policyFlag)
+			ofs, err := env.openStore(cmd, workdirFlag, true)
 			if err != nil {
 				return err
 			}

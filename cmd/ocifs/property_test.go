@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -162,7 +163,7 @@ func TestPropertyResolveWorkDirCrossOSPrecedence(t *testing.T) {
 			checkCleanOutput(rt, goos, gotWithNonAbs)
 		}
 		if goos == "windows" {
-			nonAbsLAD := rapid.SampledFrom([]string{`rel\lad`, `C:lad`, `\rooted`, "   "}).Draw(rt, "nonAbsLAD")
+			nonAbsLAD := rapid.SampledFrom([]string{`rel\lad`, `C:lad`, `\rooted`, `\\`, `\\filesrv`, `\\filesrv\`, `\\?\UNC\srv`, "   "}).Draw(rt, "nonAbsLAD")
 			profDir := rapid.SampledFrom([]string{`C:\Users\alice`, `\\nas\users\bob`}).Draw(rt, "winProf")
 			gotWithNonAbs, errA := makeEnv(map[string]string{"LOCALAPPDATA": nonAbsLAD, "USERPROFILE": profDir}, nil).resolveWorkDir(false, "")
 			gotWithoutLAD, errB := makeEnv(map[string]string{"USERPROFILE": profDir}, nil).resolveWorkDir(false, "")
@@ -183,8 +184,9 @@ func TestPropertyResolveWorkDirCrossOSPrecedence(t *testing.T) {
 // TestPropertyEndToEndBuildPushAcquireInspectMaterializeGC builds random
 // multi-platform images from both a strict JSON spec and equivalent CLI flags,
 // asserts bit-identical deterministic digests, and verifies ground-truth
-// equivalence across layout verify, push, tags, resolve, pull, export --verify,
-// archive (docker & oci), load, ls, save, rm, and gc --ignore-grace.
+// equivalence across layout verify, push (layout & archive), tags, resolve
+// (with cached offline re-resolution), pull, export --verify, archive (docker &
+// oci), load, ls, save (layout & --archive), rm, and gc --ignore-grace.
 func TestPropertyEndToEndBuildPushAcquireInspectMaterializeGC(t *testing.T) {
 	srv, host := startLoopbackRegistry(t)
 	var seq atomic.Int64
@@ -331,7 +333,8 @@ func TestPropertyEndToEndBuildPushAcquireInspectMaterializeGC(t *testing.T) {
 			rt.Fatal(err)
 		}
 
-		// 2. Build via equivalent CLI flags and assert bit-identical index digest!
+		// 2. Build via equivalent CLI flags (with --archive) and assert bit-identical index digest!
+		builtArchivePath := filepath.Join(iterRoot, "built-archive.tar")
 		flagArgs := []string{
 			"build",
 			"--layer", "../layer",
@@ -347,6 +350,7 @@ func TestPropertyEndToEndBuildPushAcquireInspectMaterializeGC(t *testing.T) {
 			"--expose", "8080/tcp",
 			"--volume", "/data",
 			"--stop-signal", "SIGTERM",
+			"--archive", builtArchivePath,
 			"--json",
 		}
 		for _, p := range m.platforms {
@@ -365,8 +369,8 @@ func TestPropertyEndToEndBuildPushAcquireInspectMaterializeGC(t *testing.T) {
 		if err := json.Unmarshal([]byte(runCmd(flagArgs...)), &buildFromFlags); err != nil {
 			rt.Fatal(err)
 		}
-		if buildFromSpec.Digest != buildFromFlags.Digest {
-			rt.Fatalf("JSON spec digest %s != CLI flag digest %s", buildFromSpec.Digest, buildFromFlags.Digest)
+		if buildFromSpec.Digest != buildFromFlags.Digest || buildFromFlags.Archive != builtArchivePath {
+			rt.Fatalf("JSON spec digest %s != CLI flag digest %s (archive=%s)", buildFromSpec.Digest, buildFromFlags.Digest, buildFromFlags.Archive)
 		}
 
 		// 3. layout verify matches exact digest and sorted platforms.
@@ -378,21 +382,21 @@ func TestPropertyEndToEndBuildPushAcquireInspectMaterializeGC(t *testing.T) {
 			rt.Fatalf("layout verify mismatch: %+v vs %+v", verifiedLayout, buildFromSpec)
 		}
 
-		// 4. Stateless push (new -> unchanged on repeat) & tags listing.
+		// 4. Stateless push from layout & archive (new -> unchanged on repeat) & tags listing.
 		repo := host + "/prop/app-" + iterID
 		tagRef := repo + ":v1"
 		var pushed1, pushed2 pushOutputJSON
 		if err := json.Unmarshal([]byte(runCmd("push", layoutSpecDir, tagRef, "--json")), &pushed1); err != nil {
 			rt.Fatal(err)
 		}
-		if pushed1.Unchanged || pushed1.Digest != buildFromSpec.Digest {
+		if pushed1.Unchanged || pushed1.Digest != buildFromSpec.Digest || pushed1.From != "layout" {
 			rt.Fatalf("first push unexpected: %+v", pushed1)
 		}
-		if err := json.Unmarshal([]byte(runCmd("push", layoutSpecDir, tagRef, "--json")), &pushed2); err != nil {
+		if err := json.Unmarshal([]byte(runCmd("push", builtArchivePath, tagRef, "--json")), &pushed2); err != nil {
 			rt.Fatal(err)
 		}
-		if !pushed2.Unchanged || pushed2.Digest != buildFromSpec.Digest {
-			rt.Fatalf("idempotent second push unexpected: %+v", pushed2)
+		if !pushed2.Unchanged || pushed2.Digest != buildFromSpec.Digest || pushed2.From != "archive" {
+			rt.Fatalf("idempotent archive push unexpected: %+v", pushed2)
 		}
 		var tagsOut tagsOutputJSON
 		if err := json.Unmarshal([]byte(runCmd("tags", repo, "--json")), &tagsOut); err != nil {
@@ -402,21 +406,28 @@ func TestPropertyEndToEndBuildPushAcquireInspectMaterializeGC(t *testing.T) {
 			rt.Fatalf("tags = %v, want [v1]", tagsOut.Tags)
 		}
 
-		// 5. resolve records nothing in refs, then pull + export --verify matches exact file bytes!
+		// 5. resolve caches refs for offline --policy never re-resolution without materializing layers,
+		// then pull + export --verify matches exact file bytes!
 		storeA := filepath.Join(iterRoot, "store-a")
-		var resolvedOut resolveOutputJSON
+		var resolvedOut, resolvedOffline resolveOutputJSON
 		if err := json.Unmarshal([]byte(runCmd("resolve", tagRef, "-w", storeA, "--json")), &resolvedOut); err != nil {
 			rt.Fatal(err)
 		}
-		if resolvedOut.Digest != buildFromSpec.Digest {
-			rt.Fatalf("resolve digest = %s, want %s", resolvedOut.Digest, buildFromSpec.Digest)
+		if resolvedOut.Digest != buildFromSpec.Digest || !resolvedOut.IsIndex || resolvedOut.MediaType == "" || len(resolvedOut.Platforms) != len(m.platforms) {
+			rt.Fatalf("resolve output mismatch: %+v", resolvedOut)
 		}
-		var refsBeforePull []refRecordJSON
-		if err := json.Unmarshal([]byte(runCmd("ls", "refs", "-w", storeA, "--json")), &refsBeforePull); err != nil {
+		var refsAfterResolve []refRecordJSON
+		if err := json.Unmarshal([]byte(runCmd("ls", "refs", "-w", storeA, "--json")), &refsAfterResolve); err != nil {
 			rt.Fatal(err)
 		}
-		if len(refsBeforePull) != 0 {
-			rt.Fatalf("resolve unexpectedly recorded refs: %+v", refsBeforePull)
+		if len(refsAfterResolve) != 1 || refsAfterResolve[0].Digest != buildFromSpec.Digest {
+			rt.Fatalf("resolve did not cache admitted refs row: %+v", refsAfterResolve)
+		}
+		if err := json.Unmarshal([]byte(runCmd("resolve", "--policy", "never", tagRef, "-w", storeA, "--json")), &resolvedOffline); err != nil {
+			rt.Fatal(err)
+		}
+		if resolvedOffline.Digest != resolvedOut.Digest || len(resolvedOffline.Platforms) != len(resolvedOut.Platforms) {
+			rt.Fatalf("offline resolve --policy never mismatch: %+v vs %+v", resolvedOffline, resolvedOut)
 		}
 
 		sortedPlats := append([]string(nil), m.platforms...)
@@ -444,7 +455,7 @@ func TestPropertyEndToEndBuildPushAcquireInspectMaterializeGC(t *testing.T) {
 		if err != nil || !bytes.Equal(gotEntry, entryBytes) {
 			rt.Fatalf("exported /bin/entry mismatch: err=%v", err)
 		}
-		if fi, err := os.Stat(filepath.Join(exportTarget, "bin", "entry")); err != nil || fi.Mode()&0o111 == 0 {
+		if fi, err := os.Stat(filepath.Join(exportTarget, "bin", "entry")); err != nil || (runtime.GOOS != "windows" && fi.Mode()&0o111 == 0) {
 			rt.Fatalf("exported /bin/entry missing executable bit: mode=%v err=%v", fi.Mode(), err)
 		}
 		for rel, wantBytes := range m.files {
@@ -454,7 +465,7 @@ func TestPropertyEndToEndBuildPushAcquireInspectMaterializeGC(t *testing.T) {
 			}
 		}
 
-		// 6. archive (docker or oci) -> load into fresh storeB -> ls images -> save -> layout verify.
+		// 6. archive (docker or oci) -> load into fresh storeB -> ls images -> save (layout & --archive) -> layout verify.
 		archivePath := filepath.Join(iterRoot, "archive.tar")
 		var archOut archiveOutputJSON
 		if err := json.Unmarshal([]byte(runCmd("archive", tagRef, "--platform", chosenPlat, "--format", m.archiveFmt, "-o", archivePath, "-w", storeA, "--json")), &archOut); err != nil {
@@ -478,6 +489,20 @@ func TestPropertyEndToEndBuildPushAcquireInspectMaterializeGC(t *testing.T) {
 			rt.Fatal(err)
 		}
 		runCmd("layout", "verify", savedLayoutDir)
+
+		savedArchivePath := filepath.Join(iterRoot, "saved-archive.tar")
+		var savedArchOut layoutOutputJSON
+		if err := json.Unmarshal([]byte(runCmd("save", "--archive", "--compression", m.compression, loadedOut.Digest, savedArchivePath, "-w", storeB, "--json")), &savedArchOut); err != nil {
+			rt.Fatal(err)
+		}
+		storeC := filepath.Join(iterRoot, "store-c")
+		var reloadedOut loadOutputJSON
+		if err := json.Unmarshal([]byte(runCmd("load", savedArchivePath, "-w", storeC, "--json")), &reloadedOut); err != nil {
+			rt.Fatal(err)
+		}
+		if reloadedOut.Digest != savedArchOut.Digest {
+			rt.Fatalf("reloaded saved archive digest %s != %s", reloadedOut.Digest, savedArchOut.Digest)
+		}
 
 		// 7. rm ref + gc --ignore-grace reclaims unrooted storeA blobs.
 		runCmd("rm", "ref", tagRef, "-w", storeA)

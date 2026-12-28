@@ -8,7 +8,6 @@ import (
 	"text/tabwriter"
 	"time"
 
-	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/greatliontech/ocifs"
 	"github.com/spf13/cobra"
 )
@@ -39,7 +38,11 @@ func newPullCmd(env cliEnv) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			ofs, err := env.openStore(cmd, workdirFlag, true, true, policyFlag)
+			policy, err := parseOptionalPolicyFlag(cmd, policyFlag)
+			if err != nil {
+				return err
+			}
+			ofs, err := env.openStore(cmd, workdirFlag, true)
 			if err != nil {
 				return err
 			}
@@ -49,17 +52,16 @@ func newPullCmd(env cliEnv) *cobra.Command {
 			if plat != nil {
 				pullOpts = append(pullOpts, ocifs.PullWithPlatform(*plat))
 			}
+			if policy != nil {
+				pullOpts = append(pullOpts, ocifs.PullWithPolicy(*policy))
+			}
 			img, err := ofs.Pull(cmd.Context(), args[0], pullOpts...)
 			if err != nil {
 				return err
 			}
 			var platStr string
 			if cfg := img.ConfigFile(); cfg != nil {
-				platStr = formatPlatform(v1.Platform{
-					OS:           cfg.OS,
-					Architecture: cfg.Architecture,
-					Variant:      cfg.Variant,
-				})
+				platStr = ocifs.FormatPlatform(cfg.OS, cfg.Architecture, cfg.Variant)
 			}
 			if jsonOut {
 				return writeJSON(cmd.OutOrStdout(), pullOutputJSON{
@@ -79,8 +81,11 @@ func newPullCmd(env cliEnv) *cobra.Command {
 }
 
 type resolveOutputJSON struct {
-	Reference string `json:"reference"`
-	Digest    string `json:"digest"`
+	Reference string              `json:"reference"`
+	Digest    string              `json:"digest"`
+	MediaType string              `json:"media_type"`
+	IsIndex   bool                `json:"is_index"`
+	Platforms []platformEntryJSON `json:"platforms"`
 }
 
 func newResolveCmd(env cliEnv) *cobra.Command {
@@ -92,21 +97,21 @@ func newResolveCmd(env cliEnv) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "resolve <reference>",
 		GroupID: groupStore,
-		Short:   "Resolve an OCI image reference to its top-level digest without materializing layers",
+		Short:   "Resolve an OCI image reference to its top-level artifact metadata without materializing layers",
 		Args:    exactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := requireNonEmpty(args[0], "reference"); err != nil {
 				return err
 			}
-			var resolveOpts []ocifs.ResolveOption
-			if cmd.Flags().Changed("policy") {
-				policy, err := parsePolicyValue(policyFlag)
-				if err != nil {
-					return err
-				}
-				resolveOpts = append(resolveOpts, ocifs.ResolveUnder(policy))
+			policy, err := parseOptionalPolicyFlag(cmd, policyFlag)
+			if err != nil {
+				return err
 			}
-			ofs, err := env.openStore(cmd, workdirFlag, true, false, "")
+			var resolveOpts []ocifs.ResolveOption
+			if policy != nil {
+				resolveOpts = append(resolveOpts, ocifs.ResolveWithPolicy(*policy))
+			}
+			ofs, err := env.openStore(cmd, workdirFlag, true)
 			if err != nil {
 				return err
 			}
@@ -120,6 +125,9 @@ func newResolveCmd(env cliEnv) *cobra.Command {
 				return writeJSON(cmd.OutOrStdout(), resolveOutputJSON{
 					Reference: res.Reference,
 					Digest:    res.Digest.String(),
+					MediaType: res.MediaType,
+					IsIndex:   res.IsIndex,
+					Platforms: toPlatformEntriesJSON(res.Platforms),
 				})
 			}
 			return writeLine(cmd.OutOrStdout(), res.Digest.String())
@@ -152,7 +160,7 @@ func newLoadCmd(env cliEnv) *cobra.Command {
 				return err
 			}
 			resolvedPath := env.resolvePath(args[0])
-			ofs, err := env.openStore(cmd, workdirFlag, true, false, "")
+			ofs, err := env.openStore(cmd, workdirFlag, true)
 			if err != nil {
 				return err
 			}
@@ -166,7 +174,7 @@ func newLoadCmd(env cliEnv) *cobra.Command {
 			if jsonOut {
 				plats := make([]string, 0, len(platforms))
 				for _, p := range platforms {
-					plats = append(plats, formatPlatform(p))
+					plats = append(plats, p.String())
 				}
 				return writeJSON(cmd.OutOrStdout(), loadOutputJSON{
 					Digest:    digest.String(),
@@ -190,38 +198,84 @@ type layoutOutputJSON struct {
 
 func newSaveCmd(env cliEnv) *cobra.Command {
 	var (
-		workdirFlag  string
-		platformFlag string
-		policyFlag   string
-		jsonOut      bool
+		workdirFlag     string
+		platformFlag    string
+		policyFlag      string
+		archiveFlag     bool
+		compressionFlag string
+		jsonOut         bool
 	)
 	cmd := &cobra.Command{
-		Use:     "save <source> <layout-dir>",
+		Use:     "save <source> <target>",
 		GroupID: groupStore,
-		Short:   "Export a stored image or index to a new verified OCI Image Layout directory",
+		Short:   "Export a stored image or index to a new verified OCI Image Layout directory or archive",
 		Args:    exactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := requireNonEmpty(args[0], "source"); err != nil {
 				return err
 			}
-			if err := requireNonEmpty(args[1], "layout-dir"); err != nil {
+			if err := requireNonEmpty(args[1], "target"); err != nil {
 				return err
+			}
+			if cmd.Flags().Changed("compression") && !archiveFlag {
+				return &cliUsageError{kind: usageErrMissingRequired, flag: "--archive"}
+			}
+			comp := ocifs.CompressionGzip
+			if archiveFlag && cmd.Flags().Changed("compression") {
+				if err := requireNonEmpty(compressionFlag, "--compression"); err != nil {
+					return err
+				}
+				var err error
+				comp, err = parseCompressionValue(compressionFlag, "--compression")
+				if err != nil {
+					return err
+				}
+			}
+			if args[1] == "-" {
+				if !archiveFlag {
+					return &cliUsageError{kind: usageErrMissingRequired, flag: "--archive"}
+				}
+				if jsonOut {
+					return &cliUsageError{kind: usageErrMutuallyExclusive, flag: "--json and -"}
+				}
 			}
 			plat, err := parseOptionalPlatformFlag(cmd, platformFlag)
 			if err != nil {
 				return err
 			}
-			resolvedDir := env.resolvePath(args[1])
-			ofs, err := env.openStore(cmd, workdirFlag, true, true, policyFlag)
+			policy, err := parseOptionalPolicyFlag(cmd, policyFlag)
+			if err != nil {
+				return err
+			}
+			ofs, err := env.openStore(cmd, workdirFlag, true)
 			if err != nil {
 				return err
 			}
 			defer ofs.Close()
 
-			idx, err := exportStoreIndex(cmd.Context(), ofs, args[0], plat)
+			idx, err := exportStoreIndex(cmd.Context(), ofs, args[0], plat, policy)
 			if err != nil {
 				return err
 			}
+			if archiveFlag {
+				if args[1] == "-" {
+					return idx.WriteArchive(cmd.OutOrStdout(), comp)
+				}
+				resolvedTarget := env.resolvePath(args[1])
+				if err := writeNewIndexArchiveFile(env.effectiveGOOS(), resolvedTarget, idx, comp); err != nil {
+					return err
+				}
+				if jsonOut {
+					return writeJSON(cmd.OutOrStdout(), layoutOutputJSON{
+						Digest:    idx.Digest().String(),
+						Path:      resolvedTarget,
+						Platforms: toPlatformEntriesJSON(idx.Platforms()),
+					})
+				}
+				return writeLine(cmd.OutOrStdout(), idx.Digest().String())
+			}
+
+			resolvedDir := env.resolvePath(args[1])
 			if err := idx.WriteLayout(resolvedDir); err != nil {
 				return err
 			}
@@ -238,6 +292,8 @@ func newSaveCmd(env cliEnv) *cobra.Command {
 	cmd.Flags().StringVarP(&workdirFlag, "workdir", "w", "", "Store root directory")
 	cmd.Flags().StringVar(&platformFlag, "platform", "", "Target platform (<os>/<arch>[/<variant>])")
 	cmd.Flags().StringVar(&policyFlag, "policy", "", "Pull policy (if-not-present|always|never)")
+	cmd.Flags().BoolVar(&archiveFlag, "archive", false, "Write a deterministic OCI Image Layout tar archive instead of a directory")
+	cmd.Flags().StringVar(&compressionFlag, "compression", "", "Archive compression with --archive (gzip|zstd|none)")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Format output as JSON")
 	return cmd
 }
@@ -298,7 +354,7 @@ func toRefRecordsJSON(in []ocifs.RefRecord) []refRecordJSON {
 			Registry:   r.Registry,
 			Repository: r.Repository,
 			Identifier: r.Identifier,
-			Digest:     hashString(r.Digest),
+			Digest:     r.Digest.String(),
 		})
 	}
 	return out
@@ -308,7 +364,7 @@ func toLocalImagesJSON(in []ocifs.LocalImageRecord) []localImageJSON {
 	out := make([]localImageJSON, 0, len(in))
 	for _, r := range in {
 		out = append(out, localImageJSON{
-			Digest:    hashString(r.Digest),
+			Digest:    r.Digest.String(),
 			LocalRef:  r.Reference,
 			Created:   r.Created.UTC().Format(time.RFC3339Nano),
 			Platforms: toPlatformEntriesJSON(r.Platforms),
@@ -322,7 +378,7 @@ func toUpperRecordsJSON(in []ocifs.UpperRecord) []upperRecordJSON {
 	for _, r := range in {
 		out = append(out, upperRecordJSON{
 			Name:   r.Name,
-			Base:   hashString(r.Base),
+			Base:   r.Base.String(),
 			Path:   r.Path,
 			Active: r.Active,
 		})
@@ -345,7 +401,7 @@ func toMountStatusJSON(m ocifs.MountStatus) mountStatusJSON {
 		Live:           m.Live,
 		ForeignVersion: m.ForeignVersion,
 		PID:            m.PID,
-		Image:          hashString(m.Image),
+		Image:          m.Image.String(),
 		UpperName:      m.UpperName,
 		MountPoint:     m.MountPoint,
 		Published:      m.Published,
@@ -365,7 +421,7 @@ func writeRefsTable(buf *bytes.Buffer, refs []ocifs.RefRecord) {
 	tw := tabwriter.NewWriter(buf, 0, 0, 2, ' ', 0)
 	_, _ = io.WriteString(tw, "REFERENCE\tDIGEST\n")
 	for _, r := range refs {
-		_, _ = io.WriteString(tw, displayCell(r.Reference)+"\t"+displayCell(hashString(r.Digest))+"\n")
+		_, _ = io.WriteString(tw, displayCell(r.Reference)+"\t"+displayCell(r.Digest.String())+"\n")
 	}
 	_ = tw.Flush()
 }
@@ -378,12 +434,12 @@ func writeImagesTable(buf *bytes.Buffer, imgs []ocifs.LocalImageRecord) {
 		if len(r.Platforms) > 0 {
 			names := make([]string, 0, len(r.Platforms))
 			for _, p := range r.Platforms {
-				names = append(names, p.Platform)
+				names = append(names, p.Platform.String())
 			}
 			plats = strings.Join(names, ",")
 		}
 		_, _ = io.WriteString(tw,
-			displayCell(hashString(r.Digest))+"\t"+
+			displayCell(r.Digest.String())+"\t"+
 				displayCell(plats)+"\t"+
 				r.Created.UTC().Format(time.RFC3339)+"\t"+
 				displayCell(r.Reference)+"\n")
@@ -401,7 +457,7 @@ func writeUppersTable(buf *bytes.Buffer, uppers []ocifs.UpperRecord) {
 		}
 		_, _ = io.WriteString(tw,
 			displayCell(r.Name)+"\t"+
-				displayCell(hashString(r.Base))+"\t"+
+				displayCell(r.Base.String())+"\t"+
 				state+"\t"+
 				displayCell(r.Path)+"\n")
 	}
@@ -439,7 +495,7 @@ func writeMountsTable(buf *bytes.Buffer, mounts []ocifs.MountStatus) {
 		_, _ = io.WriteString(tw,
 			displayCell(m.ID)+"\t"+
 				state+"\t"+
-				dashIfEmpty(hashString(m.Image))+"\t"+
+				dashIfEmpty(m.Image.String())+"\t"+
 				dashIfEmpty(m.UpperName)+"\t"+
 				dashIfEmpty(m.MountPoint)+"\t"+
 				mountReportSummary(m)+"\n")
@@ -468,7 +524,7 @@ func newLsCmd(env cliEnv) *cobra.Command {
 					return &cliUsageError{kind: usageErrInvalidChoice, flag: "section", value: args[0]}
 				}
 			}
-			ofs, err := env.openStore(cmd, workdirFlag, false, false, "")
+			ofs, err := env.openStore(cmd, workdirFlag, false)
 			if err != nil {
 				return err
 			}
@@ -610,7 +666,7 @@ func newRmRefCmd(env cliEnv) *cobra.Command {
 					return err
 				}
 			}
-			ofs, err := env.openStore(cmd, workdirFlag, true, false, "")
+			ofs, err := env.openStore(cmd, workdirFlag, true)
 			if err != nil {
 				return err
 			}
@@ -649,7 +705,7 @@ func newRmImageCmd(env cliEnv) *cobra.Command {
 		Short: "Remove one or more committed or locally loaded image roots",
 		Args:  minArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			digests := make([]string, 0, len(args))
+			digests := make([]ocifs.Digest, 0, len(args))
 			for _, a := range args {
 				if err := requireNonEmpty(a, "digest"); err != nil {
 					return err
@@ -658,9 +714,9 @@ func newRmImageCmd(env cliEnv) *cobra.Command {
 				if !ok {
 					return &cliUsageError{kind: usageErrInvalidDigest, flag: "digest", value: a}
 				}
-				digests = append(digests, h.String())
+				digests = append(digests, h)
 			}
-			ofs, err := env.openStore(cmd, workdirFlag, true, false, "")
+			ofs, err := env.openStore(cmd, workdirFlag, true)
 			if err != nil {
 				return err
 			}
@@ -671,7 +727,7 @@ func newRmImageCmd(env cliEnv) *cobra.Command {
 				if err := ofs.RemoveImage(cmd.Context(), d); err != nil {
 					return err
 				}
-				removed = append(removed, d)
+				removed = append(removed, d.String())
 			}
 			if jsonOut {
 				return writeJSON(cmd.OutOrStdout(), rmRemovedJSON{Removed: removed})
@@ -704,7 +760,7 @@ func newRmUpperCmd(env cliEnv) *cobra.Command {
 					return err
 				}
 			}
-			ofs, err := env.openStore(cmd, workdirFlag, true, false, "")
+			ofs, err := env.openStore(cmd, workdirFlag, true)
 			if err != nil {
 				return err
 			}
@@ -744,15 +800,19 @@ func newRmAllCmd(env cliEnv) *cobra.Command {
 		Short: "Sever all cached references and unmounted local image roots",
 		Args:  noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			ofs, err := env.openStore(cmd, workdirFlag, !runGC, false, "")
+			ofs, err := env.openStore(cmd, workdirFlag, !runGC)
 			if err != nil {
 				return err
 			}
 			defer ofs.Close()
 
-			kept, err := ofs.RemoveAll(cmd.Context())
+			keptDigests, err := ofs.RemoveAll(cmd.Context())
 			if err != nil {
 				return err
+			}
+			kept := make([]string, 0, len(keptDigests))
+			for _, d := range keptDigests {
+				kept = append(kept, d.String())
 			}
 			var gcRes *ocifs.GCResult
 			if runGC {
@@ -864,7 +924,7 @@ func newGCCmd(env cliEnv) *cobra.Command {
 		Short:   "Collect unreachable store blobs, cached exports, and dead mount state",
 		Args:    noArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			ofs, err := env.openStore(cmd, workdirFlag, false, false, "")
+			ofs, err := env.openStore(cmd, workdirFlag, false)
 			if err != nil {
 				return err
 			}

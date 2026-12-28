@@ -6,6 +6,7 @@ require (
 	github.com/google/go-containerregistry v0.22.0
 	github.com/greatliontech/ocifs v0.17.1
 	github.com/greatliontech/ocifs/mount v0.17.1
+	github.com/greatliontech/pando v0.2.1
 	github.com/spf13/cobra v1.10.2
 	pgregory.net/rapid v1.3.0
 )
@@ -17,7 +18,6 @@ require (
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/greatliontech/hamt v0.1.3 // indirect
 	github.com/greatliontech/oslock v0.1.1 // indirect
-	github.com/greatliontech/pando v0.2.1 // indirect
 	github.com/greatliontech/projfs-go v0.0.0-20260525064235-9bffba15968f // indirect
 	github.com/greatliontech/xaes v0.1.0 // indirect
 	github.com/hanwen/go-fuse/v2 v2.12.1 // indirect

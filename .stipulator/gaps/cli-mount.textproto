@@ -3,6 +3,6 @@
 
 requirement_id: "REQ-cli-mount"
 reason: "The Linux FUSE read-only and writable mount lifecycle arms are pinned by network-free tests; the macOS FSKit appex and Windows ProjFS CLI mount arms await platform-runner validation"
-content_hash: "69b8b820865e56b107e92a9846797e3520138dc9ce0e76521cfab34ff3f1f74e"
-source_hash: "cc41e4bff01ee8e4e6d386602cbe11512eed052dccd5f674da329327914a5647"
+content_hash: "8c797f4b23f37680c604fcf1cfece1b723dfa739bb5f1e16f137bf24fc41d4e2"
+source_hash: "4c9bbed0c1ced3fbddda248e925cbdc18181fafcebc2cf6535869cd55d05a20e"
 lands { manual { condition: "macOS FSKit appex and Windows ProjFS CLI mount validation runs pass" } }

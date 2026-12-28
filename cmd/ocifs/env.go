@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
+	"os/user"
 	"path"
 	"runtime"
 	"strconv"
@@ -14,7 +17,6 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/greatliontech/ocifs"
 	"github.com/spf13/cobra"
 )
@@ -31,10 +33,18 @@ type cliEnv struct {
 	sigCh     <-chan os.Signal
 }
 
+func osUserEntryHome() (string, error) {
+	u, err := user.Current()
+	if err != nil {
+		return "", err
+	}
+	return u.HomeDir, nil
+}
+
 func defaultCLIEnv() cliEnv {
 	return cliEnv{
 		goos:     runtime.GOOS,
-		userHome: os.UserHomeDir,
+		userHome: osUserEntryHome,
 		stdin:    os.Stdin,
 		stdout:   os.Stdout,
 		stderr:   os.Stderr,
@@ -184,15 +194,44 @@ func windowsVolumeLen(p string) int {
 	return 0
 }
 
-func isWindowsAbsPath(p string) bool {
-	l := windowsVolumeLen(p)
-	if l == 0 {
+func isValidWinVolumeSeg(s string) bool {
+	return s != "" && s != "." && s != ".."
+}
+
+func hasValidWinUNCServerShare(rest string) bool {
+	server, afterServer, ok := cutWinPath(rest)
+	if !ok || !isValidWinVolumeSeg(server) {
 		return false
 	}
-	if isWinSep(p[0]) && isWinSep(p[1]) {
-		return true
+	share, _, _ := cutWinPath(afterServer)
+	return isValidWinVolumeSeg(share)
+}
+
+func isWindowsAbsPath(p string) bool {
+	if len(p) >= 3 && isASCIIAlpha(p[0]) && p[1] == ':' {
+		return isWinSep(p[2])
 	}
-	return len(p) > l && isWinSep(p[l])
+	if len(p) < 2 || !isWinSep(p[0]) {
+		return false
+	}
+	if winHasPrefixFold(p, `\\.`) || winHasPrefixFold(p, `\\?`) || winHasPrefixFold(p, `\??`) {
+		if len(p) <= 4 {
+			return false
+		}
+		rest := p[4:]
+		if winHasPrefixFold(rest, "UNC") {
+			if len(rest) <= 4 {
+				return false
+			}
+			return hasValidWinUNCServerShare(rest[4:])
+		}
+		dev, _, hasSep := cutWinPath(rest)
+		return hasSep && isValidWinVolumeSeg(dev)
+	}
+	if isWinSep(p[1]) {
+		return hasValidWinUNCServerShare(p[2:])
+	}
+	return false
 }
 
 func cleanWindowsPath(p string) string {
@@ -328,7 +367,7 @@ func resolveWindowsPath(baseDir, p string) string {
 		}
 		return cleanWindowsPath(p)
 	}
-	if pVol > 2 {
+	if pVol > 0 {
 		return cleanWindowsPath(p)
 	}
 	if len(baseDir) > 0 && (isWinSep(baseDir[len(baseDir)-1]) || baseDir[len(baseDir)-1] == ':') {
@@ -372,7 +411,7 @@ func (e cliEnv) resolveWorkDir(workdirChanged bool, workdirFlag string) (string,
 	if e.getenv == nil {
 		homeFn = e.userHome
 		if homeFn == nil {
-			homeFn = os.UserHomeDir
+			homeFn = osUserEntryHome
 		}
 	} else if e.userHome != nil {
 		homeFn = e.userHome
@@ -444,6 +483,30 @@ func parsePolicyValue(raw string) (ocifs.PullPolicy, error) {
 	}
 }
 
+func parseOptionalPolicyFlag(cmd *cobra.Command, raw string) (*ocifs.PullPolicy, error) {
+	if !cmd.Flags().Changed("policy") {
+		return nil, nil
+	}
+	p, err := parsePolicyValue(raw)
+	if err != nil {
+		return nil, err
+	}
+	return &p, nil
+}
+
+func parseCompressionValue(raw, flagName string) (ocifs.Compression, error) {
+	switch raw {
+	case "", "gzip":
+		return ocifs.CompressionGzip, nil
+	case "zstd":
+		return ocifs.CompressionZstd, nil
+	case "none":
+		return ocifs.CompressionNone, nil
+	default:
+		return 0, &cliUsageError{kind: usageErrInvalidChoice, flag: flagName, value: raw}
+	}
+}
+
 func (e cliEnv) baseOptions() []ocifs.Option {
 	opts := []ocifs.Option{
 		ocifs.WithEnableDefaultKeychain(),
@@ -459,45 +522,105 @@ func (e cliEnv) newRegistry() *ocifs.Registry {
 	return ocifs.NewRegistry(e.baseOptions()...)
 }
 
-func (e cliEnv) openStore(cmd *cobra.Command, workdirFlag string, autoGC bool, applyPolicy bool, policyFlag string, extraOpts ...ocifs.Option) (*ocifs.OCIFS, error) {
-	workDir, err := e.resolveWorkDir(cmd.Flags().Changed("workdir"), workdirFlag)
-	if err != nil {
-		return nil, err
-	}
+func (e cliEnv) openStoreAt(workDir string, autoGC bool, extraOpts ...ocifs.Option) (*ocifs.OCIFS, error) {
 	opts := append([]ocifs.Option{
 		ocifs.WithWorkDir(workDir),
 		ocifs.WithAutoGC(autoGC),
 	}, e.baseOptions()...)
-	if applyPolicy && cmd.Flags().Changed("policy") {
-		policy, perr := parsePolicyValue(policyFlag)
-		if perr != nil {
-			return nil, perr
-		}
-		opts = append(opts, ocifs.WithPullPolicy(policy))
-	}
 	opts = append(opts, extraOpts...)
 	return ocifs.New(opts...)
 }
 
-func exportStoreIndex(ctx context.Context, ofs *ocifs.OCIFS, source string, plat *v1.Platform) (*ocifs.Index, error) {
-	if plat == nil {
-		if h, ok := parseBareOrLocalDigest(source); ok {
-			return ofs.Index(ctx, h)
-		}
+func (e cliEnv) openStore(cmd *cobra.Command, workdirFlag string, autoGC bool, extraOpts ...ocifs.Option) (*ocifs.OCIFS, error) {
+	workDir, err := e.resolveWorkDir(cmd.Flags().Changed("workdir"), workdirFlag)
+	if err != nil {
+		return nil, err
 	}
-	pullRef := source
-	if h, ok := parseSHA256Hash(source); ok {
-		pullRef = ocifs.LocalRef(h)
+	return e.openStoreAt(workDir, autoGC, extraOpts...)
+}
+
+func exportStoreIndex(ctx context.Context, ofs *ocifs.OCIFS, source string, plat *ocifs.Platform, policy *ocifs.PullPolicy) (*ocifs.Index, error) {
+	if h, ok := parseBareOrLocalDigest(source); ok {
+		var idxOpts []ocifs.IndexOption
+		if plat != nil {
+			idxOpts = append(idxOpts, ocifs.IndexWithPlatform(*plat))
+		}
+		return ofs.Index(ctx, h, idxOpts...)
 	}
 	var pullOpts []ocifs.PullOption
 	if plat != nil {
 		pullOpts = append(pullOpts, ocifs.PullWithPlatform(*plat))
 	}
-	img, err := ofs.Pull(ctx, pullRef, pullOpts...)
+	if policy != nil {
+		pullOpts = append(pullOpts, ocifs.PullWithPolicy(*policy))
+	}
+	img, err := ofs.Pull(ctx, source, pullOpts...)
 	if err != nil {
 		return nil, err
 	}
 	return img.Index(ctx)
+}
+
+func stageArchiveFile(parentDir, outPath string, replace bool, writeFn func(io.Writer) error) error {
+	tmpFile, err := os.CreateTemp(parentDir, ".ocifs-archive-*")
+	if err != nil {
+		return &cliOpError{op: "stage archive", path: outPath, err: err}
+	}
+	tmpPath := tmpFile.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := writeFn(tmpFile); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Chmod(0o644); err != nil {
+		_ = tmpFile.Close()
+		return &cliOpError{op: "chmod staged archive", path: outPath, err: err}
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return &cliOpError{op: "sync staged archive", path: outPath, err: err}
+	}
+	if err := tmpFile.Close(); err != nil {
+		return &cliOpError{op: "close staged archive", path: outPath, err: err}
+	}
+	if replace {
+		if err := os.Rename(tmpPath, outPath); err != nil {
+			return &cliOpError{op: "commit archive", path: outPath, err: err}
+		}
+		committed = true
+		return nil
+	}
+	linkErr := os.Link(tmpPath, outPath)
+	_ = os.Remove(tmpPath)
+	committed = true
+	if linkErr != nil {
+		if errors.Is(linkErr, fs.ErrExist) {
+			return &os.PathError{Op: "archive", Path: outPath, Err: fs.ErrExist}
+		}
+		return &cliOpError{op: "commit archive", path: outPath, err: linkErr}
+	}
+	return nil
+}
+
+func writeNewIndexArchiveFile(goos, outPath string, idx *ocifs.Index, comp ocifs.Compression) error {
+	if _, err := os.Lstat(outPath); err == nil {
+		return &os.PathError{Op: "archive", Path: outPath, Err: fs.ErrExist}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	parent := dirForGOOS(goos, outPath)
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		return &cliOpError{op: "stage archive", path: outPath, err: err}
+	}
+	return stageArchiveFile(parent, outPath, false, func(w io.Writer) error {
+		return idx.WriteArchive(w, comp)
+	})
 }
 
 type platformEntryJSON struct {
@@ -508,13 +631,9 @@ type platformEntryJSON struct {
 func toPlatformEntriesJSON(in []ocifs.PlatformImage) []platformEntryJSON {
 	out := make([]platformEntryJSON, 0, len(in))
 	for _, p := range in {
-		plat := p.Platform
-		if plat == "" {
-			plat = formatPlatform(v1.Platform{OS: p.OS, Architecture: p.Architecture, Variant: p.Variant})
-		}
 		out = append(out, platformEntryJSON{
-			Platform: plat,
-			Digest:   hashString(p.Digest),
+			Platform: p.Platform.String(),
+			Digest:   p.Digest.String(),
 		})
 	}
 	return out

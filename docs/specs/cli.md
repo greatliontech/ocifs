@@ -31,24 +31,26 @@ operational error rather than falling back to a shared temporary
 directory when no absolute per-user home or data directory can be
 determined, while commands that do not require local store state —
 help, version, shell completion, offline layout verification,
-containerless image building without `--load`, layout-sourced registry
-pushes, remote tag enumeration, and remote signature-carrier discovery
-— execute statelessly without opening or initializing a store on disk.
+containerless image building without `--load`, local layout- or
+archive-sourced registry pushes, remote tag enumeration, and remote
+signature-carrier discovery — execute statelessly without opening or
+initializing a store on disk.
 
 **REQ-cli-streams-and-exit** (behavior): The CLI MUST route primary
 command outputs — digests, filesystem paths, tables, structured
 `--json` documents (pretty-printed with non-null array fields), help
-text, version lines, shell completion scripts, and streamed `-o -`
-archive bytes — exclusively to standard output, while routing error
-diagnostics and non-fatal rejected-carrier warnings exclusively to
-standard error and sanitizing non-printable or control runes in
-human-readable tabular cells so output cannot forge columns or inject
-terminal control sequences, and exit with status `0` on
-success (including no-argument help, `-h` or `--help`, `version` or
-`--version`, `completion`, and clean signal-triggered unmount), `2`
-on any CLI usage, unknown-command, flag, argument, or build-spec
-schema validation failure, and `1` on any operational, store,
-filesystem, integrity, or remote registry failure.
+text, version lines, shell completion scripts, and streamed
+standard-output archive bytes — exclusively to standard output, while
+routing error diagnostics and non-fatal rejected-carrier or
+busy-unmount retry warnings exclusively to standard error and
+sanitizing non-printable or control runes in human-readable tabular
+cells so output cannot forge columns or inject terminal control
+sequences, and exit with status `0` on success (including no-argument
+help, `-h` or `--help`, `version` or `--version`, `completion`, and
+clean signal-triggered unmount), `2` on any CLI usage,
+unknown-command, flag, argument, or build-spec schema validation
+failure, and `1` on any operational, store, filesystem, integrity, or
+remote registry failure.
 
 ## Store lifecycle and inspection
 
@@ -60,9 +62,12 @@ overrides (`if-not-present`, `always`, `never`) and, on `pull`, an
 optional `<os>/<arch>[/<variant>]` target platform (`store.md`
 REQ-store-platform-strict), emitting the materialized platform-child
 manifest digest for `pull` (`store.md`
-REQ-store-platform-serves-child) or the resolved top-level digest
-without materializing layers or recording a reference-cache row for
-`resolve`, in either line-oriented text or structured `--json` form.
+REQ-store-platform-serves-child) or, for `resolve`, recording the
+admitted reference-cache row for the top-level artifact while
+materializing no child manifests, configuration, or layer blobs and
+emitting the resolved top-level digest in line-oriented text or the
+reference, top-level digest, media type, index flag, and sorted
+per-platform manifest descriptors in structured `--json` form.
 
 **REQ-cli-transfer** (behavior): The CLI MUST expose symmetric local
 image ingestion (`load`) and layout export (`save`) (`api.md`
@@ -74,9 +79,14 @@ reference (or `--json` digest, local reference, and platform list),
 while `save` exports a stored image or multi-platform index — preserving
 all child platforms when addressed by bare `sha256:<hex>` digest or
 `ocifs.local` digest reference without `--platform`, or selecting and
-wrapping a single materialized platform image otherwise — atomically
-into a new verified OCI image layout directory and refuses pre-existing
-destination paths.
+wrapping a single materialized platform image otherwise — either
+atomically into a new verified OCI image layout directory (refusing `-`
+and pre-existing destination paths) or, with `--archive` and optional
+`--compression` (`gzip` by default, `zstd`, or `none`, rejecting
+`--compression` without `--archive`), as a deterministic OCI image
+layout tar archive streamed to `-` standard output (rejecting `--json`)
+or atomically staged to a new archive file (refusing pre-existing
+destination paths and unlinking temporary staging files on failure).
 
 **REQ-cli-inspect** (behavior): The CLI MUST expose read-only store
 inspection (`api.md` REQ-api-inspect) through `ls` (`refs`, `images`,
@@ -129,7 +139,9 @@ resolved mountpoint line (or `--json` mount descriptor including
 resolved mount identifier, served digest, mountpoint, and upper path)
 to standard output once the mount is ready, and waiting until the
 projection is unmounted externally or signalled (`SIGINT` or `SIGTERM`
-triggering unmount, mount deregistration, store close, and exit `0`),
+triggering unmount — emitting a warning to standard error and retrying
+while continuing to serve open handles if the mountpoint is busy until
+idle — followed by mount deregistration, store close, and exit `0`),
 serving filesystem operations in-process on Linux (`FUSE`) and Windows
 (`ProjFS`) and orchestrating and supervising the out-of-process `FSKit`
 app-extension mount on macOS (`api.md` REQ-api-mount-darwin).
@@ -153,13 +165,17 @@ trailing JSON tokens, and malformed octal override modes as usage
 errors while resolving spec-internal relative paths against the spec
 file's directory) and/or composable CLI flags (resolving CLI paths
 against the working directory, supporting scratch, explicit remote
-digest bases, and verified local OCI layout bases, deterministic
-`gzip`, `zstd`, or `none` layer compression, executable bit promotion,
-symlink and case-collision controls, and OCI runtime configuration and
-annotations), executing statelessly without opening a store unless
-`--load` is requested and composably writing a new verified layout
-directory (`--layout`), loading into the local store (`--load`), and
-publishing to a remote tag (`--push`, honoring `--force`).
+digest bases, and verified local OCI image layout directory or archive
+bases (`--base` or `--base-layout`), deterministic `gzip`, `zstd`, or
+`none` layer compression, executable bit promotion, symlink and
+case-collision controls, and OCI runtime configuration and annotations),
+executing statelessly without opening a store unless `--load` is
+requested and composably writing a new verified layout directory
+(`--layout`), atomically writing a new verified OCI image layout
+archive (`--archive`, framed with the build's compression and refusing
+pre-existing destination paths), loading into the local store
+(`--load`), and publishing to a remote tag (`--push`, honoring
+`--force`).
 
 **REQ-cli-layout** (behavior): The `ocifs layout verify <dir>` command
 MUST verify an on-disk OCI image layout directory offline without
@@ -173,10 +189,12 @@ per-platform manifest digests in text or `--json` form.
 operations (`api.md` REQ-api-registry, REQ-api-registry-errors,
 REQ-api-carriers, REQ-api-publish) honoring ambient credentials:
 `push <source> <tag>` (auto-detecting or explicitly selecting via
-`--from <auto|layout|store>` between stateless layout-directory
-publishing and store-backed image or index publishing, short-circuiting
-unchanged tags idempotently, and refusing colliding tags with an
-operational failure unless `--force` is supplied), stateless paginated
+`--from <auto|source|layout|store>` between stateless local OCI
+layout-directory or image-archive publishing and store-backed image or
+index publishing, failing closed on symbolic links or unreadable local
+sources during auto-detection, short-circuiting unchanged tags
+idempotently, and refusing colliding tags with an operational failure
+unless `--force` is supplied), stateless paginated
 `tags <repository>` enumeration, and stateless lazy `carriers
 <reference>` signature-carrier discovery (resolving an explicit
 `--digest`, a digest-form reference, or the tag's remote head digest,

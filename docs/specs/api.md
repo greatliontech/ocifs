@@ -1,23 +1,26 @@
 # ocifs — public API surface
 
-The `ocifs` repository exposes two Go modules: the root `ocifs`
+The `ocifs` repository exposes three Go modules: the root `ocifs`
 module (`github.com/greatliontech/ocifs`), providing store
 initialization, credential resolution, stateless registry operations,
 image acquisition, resolution, signature-carrier discovery,
 deterministic image-index building, store-free local OCI layout and
 archive detection, reading, and writing, local archive and index
 ingest, export, archive, commit, holds, read-only store inspection,
-removal, and garbage collection with zero filesystem-mount
-dependencies, and the nested `mount` module
+removal, and garbage collection with zero filesystem-mount or CLI
+dependencies; the nested `mount` module
 (`github.com/greatliontech/ocifs/mount`), providing live filesystem
-projection mounting, mount-report inspection, and the `ocifs`
-(`mount/cmd/ocifs`) and `ocifs-fskit` (`mount/cmd/ocifs-fskit`) CLIs.
-Both modules expose exclusively `ocifs`-owned domain representations
-for digests, platforms, references, image configurations, and
-registry authentication, with zero third-party registry client types
-in public signatures. This spec pins the observable behavior of both
-surfaces. Go shapes (option names, signatures) live in the code and
-its doc comments.
+projection mounting, mount-report inspection, and the `ocifs-fskit`
+macOS app extension (`mount/cmd/ocifs-fskit`); and the standalone leaf
+CLI module (`github.com/greatliontech/ocifs/cmd/ocifs`), providing the
+`ocifs` command-line interface specified in `cli.md`. The `ocifs` and
+`ocifs/mount` library modules expose exclusively `ocifs`-owned domain
+representations for digests, platforms, references, image
+configurations, and registry authentication, with zero third-party
+registry client types in public signatures. This spec pins the
+observable behavior of the `ocifs` and `ocifs/mount` library surfaces.
+Go shapes (option names, signatures) live in the code and its doc
+comments.
 
 ## Construction
 
@@ -480,14 +483,3 @@ beforehand, back as a verified image index (wrapping a single manifest
 in a single-entry OCI image index carrying its configuration platform)
 usable for layout writing, registry pushing, or local base
 inheritance.
-
-## CLI
-
-**REQ-api-cli** (behavior): The `ocifs` CLI MUST mount an image at a
-required mountpoint from a required image reference, with optional
-work directory and extra directories, using the ambient default
-keychain; on platforms with in-process mounting (linux, windows) it
-serves until unmounted or signalled (SIGINT/SIGTERM trigger
-unmount), while on darwin it orchestrates the appex-mediated mount
-(REQ-api-mount-darwin) and does not serve. The CLI is a consumer of
-the library surface and adds no semantics of its own.

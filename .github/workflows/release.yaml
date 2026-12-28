@@ -4,8 +4,11 @@ name: Release
 # the pushed commit. Root `vX.Y.Z` is minted by go-release.yml; once
 # `mount/go.mod` pins that released root tag (with zero replace
 # directives and passing standalone `GOWORK=off` vet), `release-mount`
-# mints the matching `mount/vX.Y.Z` submodule tag via the same releaser
-# app token so external `go get` and `go install` of `ocifs/mount` work.
+# mints `mount/vX.Y.Z`; once `mount/vX.Y.Z` exists and `cmd/ocifs/go.mod`
+# pins both `ocifs vX.Y.Z` and `ocifs/mount vX.Y.Z` (with zero replace
+# directives and passing standalone `GOWORK=off` cross-OS vet),
+# `release-cli` mints `cmd/ocifs/vX.Y.Z` via the same releaser app token
+# so external `go get` and `go install` work across all three modules.
 on:
   workflow_run:
     workflows: ["CI"]
@@ -98,4 +101,87 @@ jobs:
             --repo "${{ github.repository }}" \
             --target "$TARGET_SHA" \
             --title "$MOUNT_TAG" \
+            --generate-notes
+
+  release-cli:
+    needs: [release, release-mount]
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
+          fetch-tags: true
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Check eligibility for CLI submodule release
+        id: check
+        shell: bash
+        run: |
+          git fetch origin main --tags
+          if [ "$(git rev-parse origin/main)" != "${{ github.event.workflow_run.head_sha }}" ]; then
+            echo "superseded: origin/main moved past the judged commit"
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          root_tag="$( (git tag --list 'v[0-9]*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true) | head -n1 )"
+          if [ -z "$root_tag" ]; then
+            echo "no root vX.Y.Z tag exists yet"
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! git rev-parse -q --verify "refs/tags/mount/$root_tag" >/dev/null; then
+            echo "mount/$root_tag does not exist yet"
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          cli_tag="cmd/ocifs/$root_tag"
+          if git rev-parse -q --verify "refs/tags/$cli_tag" >/dev/null; then
+            echo "$cli_tag already exists"
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if grep -E '^[[:space:]]*replace([[:space:]]|\()' cmd/ocifs/go.mod; then
+            echo "refusing $cli_tag: cmd/ocifs/go.mod contains a replace directive" >&2
+            exit 1
+          fi
+          req_root="$(awk '$1 == "github.com/greatliontech/ocifs" {print $2}' cmd/ocifs/go.mod)"
+          req_mount="$(awk '$1 == "github.com/greatliontech/ocifs/mount" {print $2}' cmd/ocifs/go.mod)"
+          if [ "$req_root" != "$root_tag" ] || [ "$req_mount" != "$root_tag" ]; then
+            echo "cmd/ocifs/go.mod requires ocifs=$req_root ocifs/mount=$req_mount (latest root tag is $root_tag); bump cmd/ocifs/go.mod to $root_tag to mint $cli_tag"
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          GOWORK=off go -C cmd/ocifs vet ./...
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 GOWORK=off go -C cmd/ocifs vet ./...
+          CGO_ENABLED=0 GOOS=freebsd GOARCH=amd64 GOWORK=off go -C cmd/ocifs vet ./...
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 GOWORK=off go -C cmd/ocifs vet ./...
+          echo "release=true" >> "$GITHUB_OUTPUT"
+          echo "cli_tag=$cli_tag" >> "$GITHUB_OUTPUT"
+      - uses: actions/create-github-app-token@v2
+        if: steps.check.outputs.release == 'true'
+        id: app-token
+        with:
+          app-id: ${{ vars.GLT_RELEASER_APP_ID }}
+          private-key: ${{ secrets.GLT_RELEASER_APP_KEY }}
+      - name: Mint CLI submodule release
+        if: steps.check.outputs.release == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          CLI_TAG: ${{ steps.check.outputs.cli_tag }}
+          TARGET_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          gh release create "$CLI_TAG" \
+            --repo "${{ github.repository }}" \
+            --target "$TARGET_SHA" \
+            --title "$CLI_TAG" \
             --generate-notes

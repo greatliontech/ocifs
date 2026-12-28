@@ -15,6 +15,8 @@ import (
 	"io"
 	"os"
 	"runtime/debug"
+
+	"github.com/greatliontech/ocifs"
 )
 
 // version is the build-stamped CLI version, overridden at link time via
@@ -40,6 +42,16 @@ func resolveVersion(stamped string, info *debug.BuildInfo, ok bool) string {
 	return "dev"
 }
 
+func exitCodeForError(err error) int {
+	if err == nil {
+		return 0
+	}
+	if errors.Is(err, errUsage) || errors.Is(err, ocifs.ErrBuildSpec) {
+		return 2
+	}
+	return 1
+}
+
 func runCLI(ctx context.Context, env cliEnv, args []string) int {
 	if ctx == nil {
 		ctx = context.Background()
@@ -54,8 +66,5 @@ func runCLI(ctx context.Context, env cliEnv, args []string) int {
 		return 0
 	}
 	_, _ = io.WriteString(env.effectiveStderr(), "ocifs: "+err.Error()+"\n")
-	if errors.Is(err, errUsage) {
-		return 2
-	}
-	return 1
+	return exitCodeForError(err)
 }

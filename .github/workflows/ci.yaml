@@ -1,7 +1,7 @@
 # The suite on every operating system ocifs builds for: the store and
 # the export are witnessed where they run, what a platform cannot
 # mount skipping as the suite says, and the records tier checks the
-# stipulator corpus and bindings across both modules.
+# stipulator corpus and bindings across all three modules.
 name: CI
 
 on:
@@ -31,6 +31,7 @@ jobs:
           cache-dependency-path: |
             go.sum
             mount/go.sum
+            cmd/ocifs/go.sum
             go.work.sum
       - name: Verify module boundaries and absence of replace directives
         shell: bash
@@ -39,7 +40,11 @@ jobs:
             echo "root ocifs module must not depend on mount or CLI libraries" >&2
             exit 1
           fi
-          replace_targets=(go.mod mount/go.mod)
+          if grep -E 'spf13/cobra|spf13/pflag|inconshreveable/mousetrap' mount/go.mod mount/go.sum; then
+            echo "mount module must not depend on CLI libraries" >&2
+            exit 1
+          fi
+          replace_targets=(go.mod mount/go.mod cmd/ocifs/go.mod)
           if [ -f go.work ]; then
             replace_targets+=(go.work)
           fi
@@ -49,9 +54,10 @@ jobs:
           fi
           root_go="$(awk '/^go / {print $2}' go.mod)"
           mount_go="$(awk '/^go / {print $2}' mount/go.mod)"
+          cli_go="$(awk '/^go / {print $2}' cmd/ocifs/go.mod)"
           work_go="$(awk '/^go / {print $2}' go.work)"
-          if [ "$root_go" != "$mount_go" ] || [ "$root_go" != "$work_go" ]; then
-            echo "go version mismatch: root=$root_go mount=$mount_go work=$work_go" >&2
+          if [ "$root_go" != "$mount_go" ] || [ "$root_go" != "$cli_go" ] || [ "$root_go" != "$work_go" ]; then
+            echo "go version mismatch: root=$root_go mount=$mount_go cli=$cli_go work=$work_go" >&2
             exit 1
           fi
       # The acceptance arms enter a user namespace; Ubuntu 24.04
@@ -63,31 +69,46 @@ jobs:
           if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
-      - name: Vet root module standalone (GOWORK=off) and mount module
+      - name: Vet root (GOWORK=off), mount, and CLI modules
         run: |
           GOWORK=off go vet ./...
           go -C mount vet ./...
+          go -C cmd/ocifs vet ./...
         shell: bash
-      - name: Test root and mount modules with -race (Linux)
+      - name: Test root, mount, and CLI modules with -race (Linux)
         if: runner.os == 'Linux'
         shell: bash
+        env:
+          RAPID_NOFAILFILE: "1"
         run: |
           GOWORK=off go test -race -cover ./... -count=1 -timeout=30m
           go -C mount test -race -cover ./... -count=1 -timeout=30m
-      - name: Test root and mount modules (macOS / Windows)
+          go -C cmd/ocifs test -race -cover ./... -count=1 -timeout=30m
+      - name: Test root, mount, and CLI modules (macOS / Windows)
         if: runner.os != 'Linux'
         shell: bash
+        env:
+          RAPID_NOFAILFILE: "1"
         run: |
           GOWORK=off go test -cover ./... -count=1 -timeout=30m
           go -C mount test -cover ./... -count=1 -timeout=30m
-      - name: Verify standalone mount build when pinned to current root tag
+          go -C cmd/ocifs test -cover ./... -count=1 -timeout=30m
+      - name: Verify standalone mount and CLI builds when pinned to current tags
         shell: bash
         run: |
           latest_tag="$( (git tag --list 'v[0-9]*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true) | head -n1 )"
           req_ver="$(awk '$1 == "github.com/greatliontech/ocifs" {print $2}' mount/go.mod)"
           if [ -n "$latest_tag" ] && [ "$req_ver" = "$latest_tag" ] && \
-             git diff --quiet "$latest_tag" HEAD -- ':(exclude)mount' ':(exclude)go.work' ':(exclude)go.work.sum'; then
+             git diff --quiet "$latest_tag" HEAD -- ':(exclude)mount' ':(exclude)cmd/ocifs' ':(exclude)go.work' ':(exclude)go.work.sum'; then
             GOWORK=off go -C mount vet ./...
+          fi
+          cli_root_ver="$(awk '$1 == "github.com/greatliontech/ocifs" {print $2}' cmd/ocifs/go.mod)"
+          cli_mount_ver="$(awk '$1 == "github.com/greatliontech/ocifs/mount" {print $2}' cmd/ocifs/go.mod)"
+          if [ -n "$latest_tag" ] && \
+             git rev-parse -q --verify "refs/tags/mount/$latest_tag" >/dev/null && \
+             [ "$cli_root_ver" = "$latest_tag" ] && [ "$cli_mount_ver" = "$latest_tag" ] && \
+             git diff --quiet "mount/$latest_tag" HEAD -- ':(exclude)cmd/ocifs' ':(exclude)go.work' ':(exclude)go.work.sum'; then
+            GOWORK=off go -C cmd/ocifs vet ./...
           fi
 
   records:
@@ -101,6 +122,7 @@ jobs:
           cache-dependency-path: |
             go.sum
             mount/go.sum
+            cmd/ocifs/go.sum
             go.work.sum
       - run: go install github.com/greatliontech/stipulator/cmd/stipulator@v0.78.0
       - run: stipulator compile

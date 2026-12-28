@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -23,6 +24,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/static"
 	"github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/greatliontech/ocifs"
+	"github.com/greatliontech/pando"
 )
 
 const (
@@ -228,6 +230,7 @@ func TestUsageErrorMatrixExit2(t *testing.T) {
 		{name: "load-empty-path", args: []string{"load", " "}, wantKind: usageErrEmptyValue},
 		{name: "save-empty-source", args: []string{"save", "", "out"}, wantKind: usageErrEmptyValue},
 		{name: "save-empty-dir", args: []string{"save", "reg.io/a:v1", " "}, wantKind: usageErrEmptyValue},
+		{name: "save-archive-empty-compression", args: []string{"save", "reg.io/a:v1", "out.tar.gz", "--archive", "--compression", " "}, wantKind: usageErrEmptyValue},
 		{name: "rm-ref-empty", args: []string{"rm", "ref", ""}, wantKind: usageErrEmptyValue},
 		{name: "rm-image-empty", args: []string{"rm", "image", " "}, wantKind: usageErrEmptyValue},
 		{name: "rm-upper-empty", args: []string{"rm", "upper", ""}, wantKind: usageErrEmptyValue},
@@ -249,9 +252,14 @@ func TestUsageErrorMatrixExit2(t *testing.T) {
 		{name: "build-empty-platform", args: []string{"build", "--platform", ""}, wantKind: usageErrEmptyValue},
 		{name: "build-empty-compression", args: []string{"build", "--platform", "linux/amd64", "--compression", " "}, wantKind: usageErrEmptyValue},
 		{name: "build-empty-base", args: []string{"build", "--platform", "linux/amd64", "--base", " "}, wantKind: usageErrEmptyValue},
+		{name: "build-empty-base-layout", args: []string{"build", "--platform", "linux/amd64", "--base-layout", " "}, wantKind: usageErrEmptyValue},
 		{name: "build-empty-layer", args: []string{"build", "--platform", "linux/amd64", "--layer", ""}, wantKind: usageErrEmptyValue},
 		{name: "build-empty-layout", args: []string{"build", "--platform", "linux/amd64", "--layout", " "}, wantKind: usageErrEmptyValue},
+		{name: "build-empty-archive", args: []string{"build", "--platform", "linux/amd64", "--archive", " "}, wantKind: usageErrEmptyValue},
 		{name: "build-empty-push", args: []string{"build", "--platform", "linux/amd64", "--push", ""}, wantKind: usageErrEmptyValue},
+		{name: "build-load-empty-workdir-flag", args: []string{"build", "--platform", "linux/amd64", "--load", "-w", "   "}, wantKind: usageErrEmptyValue},
+		{name: "build-load-whitespace-workdir-env", envVars: map[string]string{"OCIFS_WORKDIR": "  \t "}, args: []string{"build", "--platform", "linux/amd64", "--load"}, wantKind: usageErrEmptyValue},
+		{name: "push-auto-empty-workdir-flag", args: []string{"push", "symlink.tar.gz", "reg.io/a:v1", "-w", "   "}, wantKind: usageErrEmptyValue},
 		{name: "layout-verify-empty", args: []string{"layout", "verify", " "}, wantKind: usageErrEmptyValue},
 		{name: "push-empty-src", args: []string{"push", "", "reg.io/a:v1"}, wantKind: usageErrEmptyValue},
 		{name: "push-empty-tag", args: []string{"push", "src", " "}, wantKind: usageErrEmptyValue},
@@ -262,23 +270,39 @@ func TestUsageErrorMatrixExit2(t *testing.T) {
 		// 8. usageErrInvalidChoice
 		{name: "pull-bad-policy", args: []string{"pull", "reg.io/a:v1", "--policy", "sometimes"}, wantKind: usageErrInvalidChoice},
 		{name: "resolve-bad-policy", args: []string{"resolve", "reg.io/a:v1", "--policy", "bogus"}, wantKind: usageErrInvalidChoice},
+		{name: "save-bad-policy", args: []string{"save", "reg.io/a:v1", "out", "--policy", "bogus"}, wantKind: usageErrInvalidChoice},
+		{name: "save-archive-bad-compression", args: []string{"save", "reg.io/a:v1", "out.tar.gz", "--archive", "--compression", "lz4"}, wantKind: usageErrInvalidChoice},
+		{name: "export-bad-policy", args: []string{"export", "reg.io/a:v1", "--policy", "bogus"}, wantKind: usageErrInvalidChoice},
+		{name: "archive-bad-policy", args: []string{"archive", "reg.io/a:v1", "-o", "out.tar", "--policy", "bogus"}, wantKind: usageErrInvalidChoice},
+		{name: "mount-bad-policy", args: []string{"mount", "reg.io/a:v1", "--policy", "bogus"}, wantKind: usageErrInvalidChoice},
+		{name: "commit-bad-policy", args: []string{"commit", "reg.io/a:v1", "--upper", "u", "--policy", "bogus"}, wantKind: usageErrInvalidChoice},
+		{name: "push-store-bad-policy", args: []string{"push", "reg.io/a:v1", "reg.io/b:v1", "--from", "store", "--policy", "bogus"}, wantKind: usageErrInvalidChoice},
+		{name: "push-auto-bad-policy-before-detect", args: []string{"push", "symlink.tar.gz", "reg.io/b:v1", "--policy", "bogus"}, wantKind: usageErrInvalidChoice},
 		{name: "ls-bad-section", args: []string{"ls", "blobs"}, wantKind: usageErrInvalidChoice},
 		{name: "archive-bad-format", args: []string{"archive", "reg.io/a:v1", "-o", "out.tar", "--format", "tar.xz"}, wantKind: usageErrInvalidChoice},
 		{name: "build-bad-compression-flag", args: []string{"build", "--platform", "linux/amd64", "--compression", "lz4"}, wantKind: usageErrInvalidChoice},
 		{name: "build-bad-compression-spec", stdin: `{"compression":"lz4","platforms":{"linux/amd64":{}}}`, args: []string{"build", "-f", "-"}, wantKind: usageErrInvalidChoice},
 		{name: "build-bad-push-tag", args: []string{"build", "--platform", "linux/amd64", "--push", "badtag"}, wantKind: usageErrInvalidChoice},
 		{name: "build-local-push-tag", args: []string{"build", "--platform", "linux/amd64", "--push", "ocifs.local/app:v1"}, wantKind: usageErrInvalidChoice},
+		{name: "push-bad-tag", args: []string{"push", "src", "badtag"}, wantKind: usageErrInvalidChoice},
+		{name: "push-local-tag", args: []string{"push", "src", "ocifs.local/app:v1"}, wantKind: usageErrInvalidChoice},
+		{name: "push-digest-as-tag", args: []string{"push", "src", "reg.io/org/app@sha256:" + strings.Repeat("a", 64)}, wantKind: usageErrInvalidChoice},
 		{name: "push-bad-from", args: []string{"push", "src", "reg.io/a:v1", "--from", "tarball"}, wantKind: usageErrInvalidChoice},
 		{name: "completion-bad-shell", args: []string{"completion", "tcsh"}, wantKind: usageErrInvalidChoice},
 
 		// 9. usageErrMutuallyExclusive
 		{name: "archive-stdout-and-json", args: []string{"archive", "reg.io/a:v1", "-o", "-", "--json"}, wantKind: usageErrMutuallyExclusive},
+		{name: "save-archive-stdout-and-json", args: []string{"save", "reg.io/a:v1", "-", "--archive", "--json"}, wantKind: usageErrMutuallyExclusive},
 		{name: "mount-both-uppers", args: []string{"mount", "reg.io/a:v1", "--upper", "a", "--upper-dir", "b"}, wantKind: usageErrMutuallyExclusive},
 		{name: "commit-both-uppers", args: []string{"commit", "reg.io/a:v1", "--upper", "a", "--upper-dir", "b"}, wantKind: usageErrMutuallyExclusive},
 		{name: "push-layout-with-platform", args: []string{"push", "./dir", "reg.io/a:v1", "--from", "layout", "--platform", "linux/amd64"}, wantKind: usageErrMutuallyExclusive},
 		{name: "push-layout-with-policy", args: []string{"push", "./dir", "reg.io/a:v1", "--from", "layout", "--policy", "never"}, wantKind: usageErrMutuallyExclusive},
 		{name: "push-layout-with-workdir", args: []string{"push", "./dir", "reg.io/a:v1", "--from", "layout", "-w", "/tmp/store"}, wantKind: usageErrMutuallyExclusive},
+		{name: "push-source-with-platform", args: []string{"push", "./a.tar", "reg.io/a:v1", "--from", "source", "--platform", "linux/amd64"}, wantKind: usageErrMutuallyExclusive},
+		{name: "push-source-with-policy", args: []string{"push", "./a.tar", "reg.io/a:v1", "--from", "source", "--policy", "never"}, wantKind: usageErrMutuallyExclusive},
+		{name: "push-source-with-workdir", args: []string{"push", "./a.tar", "reg.io/a:v1", "--from", "source", "-w", "/tmp/store"}, wantKind: usageErrMutuallyExclusive},
 		{name: "push-auto-layout-with-policy", args: []string{"push", "./dir", "reg.io/a:v1", "--policy", "never"}, wantKind: usageErrMutuallyExclusive},
+		{name: "build-both-base-and-base-layout", args: []string{"build", "--platform", "linux/amd64", "--base", "reg.io/a@sha256:" + strings.Repeat("a", 64), "--base-layout", "./dir"}, wantKind: usageErrMutuallyExclusive},
 		{name: "build-both-entrypoint-and-clear", args: []string{"build", "--platform", "linux/amd64", "--entrypoint", "/bin/x", "--clear-entrypoint"}, wantKind: usageErrMutuallyExclusive},
 		{name: "build-both-cmd-and-clear", args: []string{"build", "--platform", "linux/amd64", "--cmd", "--flag", "--clear-cmd"}, wantKind: usageErrMutuallyExclusive},
 		{name: "build-workdir-without-load", args: []string{"build", "--platform", "linux/amd64", "-w", "/tmp/store"}, wantKind: usageErrMutuallyExclusive},
@@ -288,6 +312,8 @@ func TestUsageErrorMatrixExit2(t *testing.T) {
 		{name: "rm-no-subcmd", args: []string{"rm"}, wantKind: usageErrMissingRequired},
 		{name: "layout-no-subcmd", args: []string{"layout"}, wantKind: usageErrMissingRequired},
 		{name: "archive-no-output", args: []string{"archive", "reg.io/a:v1"}, wantKind: usageErrMissingRequired},
+		{name: "save-compression-without-archive", args: []string{"save", "reg.io/a:v1", "out", "--compression", "gzip"}, wantKind: usageErrMissingRequired},
+		{name: "save-stdout-without-archive", args: []string{"save", "reg.io/a:v1", "-"}, wantKind: usageErrMissingRequired},
 		{name: "commit-no-upper", args: []string{"commit", "reg.io/a:v1"}, wantKind: usageErrMissingRequired},
 		{name: "build-no-file-no-platform", args: []string{"build"}, wantKind: usageErrMissingRequired},
 		{name: "build-spec-empty-platforms", stdin: `{}`, args: []string{"build", "-f", "-"}, wantKind: usageErrMissingRequired},
@@ -307,6 +333,7 @@ func TestUsageErrorMatrixExit2(t *testing.T) {
 
 		// 12. usageErrInvalidDigest
 		{name: "rm-image-bad-digest", args: []string{"rm", "image", "reg.io/a:v1"}, wantKind: usageErrInvalidDigest},
+		{name: "rm-image-local-with-port", args: []string{"rm", "image", "ocifs.local:5000/commits@sha256:" + strings.Repeat("a", 64)}, wantKind: usageErrInvalidDigest},
 		{name: "carriers-bad-digest-syntax", args: []string{"carriers", "reg.io/a:v1", "--digest", "not-a-digest"}, wantKind: usageErrInvalidDigest},
 		{name: "carriers-uppercase-sha256", args: []string{"carriers", "reg.io/a:v1", "--digest", "sha256:" + strings.Repeat("A", 64)}, wantKind: usageErrInvalidDigest},
 		{name: "carriers-short-sha256", args: []string{"carriers", "reg.io/a:v1", "--digest", "sha256:abcd"}, wantKind: usageErrInvalidDigest},
@@ -330,10 +357,15 @@ func TestUsageErrorMatrixExit2(t *testing.T) {
 		{name: "mount-bad-platform", args: []string{"mount", "reg.io/a:v1", "--platform", "BAD"}, wantKind: usageErrInvalidPlatform},
 		{name: "commit-bad-platform", args: []string{"commit", "reg.io/a:v1", "--upper", "u", "--platform", "BAD"}, wantKind: usageErrInvalidPlatform},
 		{name: "push-store-bad-platform", args: []string{"push", "reg.io/a:v1", "reg.io/b:v1", "--from", "store", "--platform", "BAD"}, wantKind: usageErrInvalidPlatform},
+		{name: "push-auto-bad-platform-before-detect", args: []string{"push", "symlink.tar.gz", "reg.io/b:v1", "--platform", "BAD"}, wantKind: usageErrInvalidPlatform},
 		{name: "build-flag-bad-platform", args: []string{"build", "--platform", "BAD"}, wantKind: usageErrInvalidPlatform},
+		{name: "build-spec-missing-base-with-bad-cli-platform", stdin: `{"platforms":{"linux/amd64":{"base":"./missing-base"}}}`, args: []string{"build", "-f", "-", "--platform", "BAD"}, wantKind: usageErrInvalidPlatform},
+		{name: "build-spec-missing-base-with-bad-cli-env", stdin: `{"platforms":{"linux/amd64":{"base":"./missing-base"}}}`, args: []string{"build", "-f", "-", "--env", "NOEQUALS"}, wantKind: usageErrInvalidKeyValue},
+		{name: "build-spec-missing-base-with-bad-cli-compression", stdin: `{"platforms":{"linux/amd64":{"base":"./missing-base"}}}`, args: []string{"build", "-f", "-", "--compression", "lz4"}, wantKind: usageErrInvalidChoice},
+		{name: "build-spec-missing-base-with-second-platform-empty-base-obj", stdin: `{"platforms":{"linux/amd64":{"base":"./missing-base"},"linux/arm64":{"base":{}}}}`, args: []string{"build", "-f", "-"}, wantKind: usageErrBuildSpec},
 		{name: "build-spec-bad-platform-key", stdin: `{"platforms":{"LINUX/AMD64":{}}}`, args: []string{"build", "-f", "-"}, wantKind: usageErrInvalidPlatform},
 
-		// 14. usageErrBuildSpec
+		// 14. usageErrBuildSpec (CLI JSON syntax, unknown fields, trailing tokens, octal modes, duplicate CLI platforms, empty base wrappers)
 		{name: "build-duplicate-platform", args: []string{"build", "--platform", "linux/amd64", "--platform", "linux/amd64"}, wantKind: usageErrBuildSpec},
 		{name: "build-spec-empty-stdin", stdin: ``, args: []string{"build", "-f", "-"}, wantKind: usageErrBuildSpec},
 		{name: "build-spec-malformed-json", stdin: `{bad`, args: []string{"build", "-f", "-"}, wantKind: usageErrBuildSpec},
@@ -346,49 +378,11 @@ func TestUsageErrorMatrixExit2(t *testing.T) {
 		{name: "build-spec-empty-base-ref-object", stdin: `{"platforms":{"linux/amd64":{"base":{"ref":""}}}}`, args: []string{"build", "-f", "-"}, wantKind: usageErrBuildSpec},
 		{name: "build-spec-whitespace-base-ref-object", stdin: `{"platforms":{"linux/amd64":{"base":{"ref":"  "}}}}`, args: []string{"build", "-f", "-"}, wantKind: usageErrBuildSpec},
 		{name: "build-spec-whitespace-base-layout-object", stdin: `{"platforms":{"linux/amd64":{"base":{"layout":"\t"}}}}`, args: []string{"build", "-f", "-"}, wantKind: usageErrBuildSpec},
-		{name: "build-spec-both-entrypoint-and-clear", stdin: `{"config":{"entrypoint":["/bin/a"],"clear_entrypoint":true},"platforms":{"linux/amd64":{}}}`, args: []string{"build", "-f", "-"}, wantKind: usageErrBuildSpec},
-		{name: "build-spec-both-cmd-and-clear", stdin: `{"config":{"cmd":["--a"],"clear_cmd":true},"platforms":{"linux/amd64":{}}}`, args: []string{"build", "-f", "-"}, wantKind: usageErrBuildSpec},
-		{name: "build-spec-bad-config-env", stdin: `{"config":{"env":["NOEQUALS"]},"platforms":{"linux/amd64":{}}}`, args: []string{"build", "-f", "-"}, wantKind: usageErrBuildSpec},
-		{name: "build-spec-platform-config-conflict", stdin: `{"platforms":{"linux/amd64":{"config":{"entrypoint":["/bin/a"],"clear_entrypoint":true}}}}`, args: []string{"build", "-f", "-"}, wantKind: usageErrBuildSpec},
-		{name: "build-spec-negative-layer-uid", stdin: `{"platforms":{"linux/amd64":{"layers":[{"dir":"x","uid":-1}]}}}`, args: []string{"build", "-f", "-"}, wantKind: usageErrBuildSpec},
-		{name: "build-spec-negative-layer-gid", stdin: `{"platforms":{"linux/amd64":{"layers":[{"dir":"x","gid":-1}]}}}`, args: []string{"build", "-f", "-"}, wantKind: usageErrBuildSpec},
-		{name: "build-spec-negative-override-uid", stdin: `{"platforms":{"linux/amd64":{"layers":[{"dir":"x","overrides":{"/a":{"uid":-1}}}]}}}`, args: []string{"build", "-f", "-"}, wantKind: usageErrBuildSpec},
-		{name: "build-spec-negative-override-gid", stdin: `{"platforms":{"linux/amd64":{"layers":[{"dir":"x","overrides":{"/a":{"gid":-1}}}]}}}`, args: []string{"build", "-f", "-"}, wantKind: usageErrBuildSpec},
 		{name: "build-spec-trailing-json", stdin: `{"platforms":{"linux/amd64":{}}} {"extra":1}`, args: []string{"build", "-f", "-"}, wantKind: usageErrBuildSpec},
 		{name: "build-spec-trailing-syntax-err", stdin: `{"platforms":{"linux/amd64":{}}} {invalid`, args: []string{"build", "-f", "-"}, wantKind: usageErrBuildSpec},
-		{name: "build-spec-empty-layer-dir", stdin: `{"platforms":{"linux/amd64":{"layers":[{"dir":"  "}]}}}`, args: []string{"build", "-f", "-"}, wantKind: usageErrBuildSpec},
 		{name: "build-spec-empty-override-mode", stdin: `{"platforms":{"linux/amd64":{"layers":[{"dir":"x","overrides":{"a":{"mode":""}}}]}}}`, args: []string{"build", "-f", "-"}, wantKind: usageErrBuildSpec},
 		{name: "build-spec-invalid-octal-mode", stdin: `{"platforms":{"linux/amd64":{"layers":[{"dir":"x","overrides":{"a":{"mode":"0999"}}}]}}}`, args: []string{"build", "-f", "-"}, wantKind: usageErrBuildSpec},
 		{name: "build-spec-overflow-octal-mode", stdin: `{"platforms":{"linux/amd64":{"layers":[{"dir":"x","overrides":{"a":{"mode":"17777"}}}]}}}`, args: []string{"build", "-f", "-"}, wantKind: usageErrBuildSpec},
-		{name: "build-expose-zero", args: []string{"build", "--platform", "linux/amd64", "--expose", "0"}, wantKind: usageErrBuildSpec},
-		{name: "build-expose-overflow", args: []string{"build", "--platform", "linux/amd64", "--expose", "70000"}, wantKind: usageErrBuildSpec},
-		{name: "build-expose-leading-zero", args: []string{"build", "--platform", "linux/amd64", "--expose", "080"}, wantKind: usageErrBuildSpec},
-		{name: "build-expose-uppercase-proto", args: []string{"build", "--platform", "linux/amd64", "--expose", "80/TCP"}, wantKind: usageErrBuildSpec},
-		{name: "build-expose-empty", args: []string{"build", "--platform", "linux/amd64", "--expose", ""}, wantKind: usageErrBuildSpec},
-		{name: "build-expose-space", args: []string{"build", "--platform", "linux/amd64", "--expose", "80 /tcp"}, wantKind: usageErrBuildSpec},
-		{name: "build-volume-empty", args: []string{"build", "--platform", "linux/amd64", "--volume", ""}, wantKind: usageErrBuildSpec},
-		{name: "build-volume-newline", args: []string{"build", "--platform", "linux/amd64", "--volume", "/data\nb"}, wantKind: usageErrBuildSpec},
-		{name: "build-entrypoint-empty", args: []string{"build", "--platform", "linux/amd64", "--entrypoint", ""}, wantKind: usageErrBuildSpec},
-		{name: "build-entrypoint-trailing-slash", args: []string{"build", "--platform", "linux/amd64", "--entrypoint", "/dir/"}, wantKind: usageErrBuildSpec},
-		{name: "build-entrypoint-root-slash", args: []string{"build", "--platform", "linux/amd64", "--entrypoint", "/"}, wantKind: usageErrBuildSpec},
-		{name: "build-entrypoint-dotdot", args: []string{"build", "--platform", "linux/amd64", "--entrypoint", "/bin/../sh"}, wantKind: usageErrBuildSpec},
-		{name: "build-entrypoint-nul", args: []string{"build", "--platform", "linux/amd64", "--entrypoint", "/bin/a\x00b"}, wantKind: usageErrBuildSpec},
-		{name: "build-cmd-nul", args: []string{"build", "--platform", "linux/amd64", "--cmd", "--a\x00b"}, wantKind: usageErrBuildSpec},
-		{name: "build-require-entrypoint-scratch-missing", args: []string{"build", "--platform", "linux/amd64", "--require-entrypoint"}, wantKind: usageErrBuildSpec},
-		{name: "build-require-entrypoint-with-clear", args: []string{"build", "--platform", "linux/amd64", "--clear-entrypoint", "--require-entrypoint"}, wantKind: usageErrBuildSpec},
-		{name: "build-require-entrypoint-relative", args: []string{"build", "--platform", "linux/amd64", "--entrypoint", "sh", "--require-entrypoint"}, wantKind: usageErrBuildSpec},
-		{name: "build-stop-signal-space", args: []string{"build", "--platform", "linux/amd64", "--stop-signal", "SIG TERM"}, wantKind: usageErrBuildSpec},
-		{name: "build-user-newline", args: []string{"build", "--platform", "linux/amd64", "--user", "u\nb"}, wantKind: usageErrBuildSpec},
-		{name: "build-working-dir-nul", args: []string{"build", "--platform", "linux/amd64", "--working-dir", "w\x00d"}, wantKind: usageErrBuildSpec},
-		{name: "build-executable-relative", args: []string{"build", "--platform", "linux/amd64", "--layer", "./dir", "--executable", "bin/rel"}, wantKind: usageErrBuildSpec},
-		{name: "build-executable-dir-slash", args: []string{"build", "--platform", "linux/amd64", "--layer", "./dir", "--executable", "/bin/"}, wantKind: usageErrBuildSpec},
-		{name: "build-spec-override-traversal", stdin: `{"platforms":{"linux/amd64":{"layers":[{"dir":"x","overrides":{"../etc":{"uid":0}}}]}}}`, args: []string{"build", "-f", "-"}, wantKind: usageErrBuildSpec},
-		{name: "build-spec-override-root", stdin: `{"platforms":{"linux/amd64":{"layers":[{"dir":"x","overrides":{"/":{"uid":0}}}]}}}`, args: []string{"build", "-f", "-"}, wantKind: usageErrBuildSpec},
-		{name: "build-spec-override-duplicate-normalized", stdin: `{"platforms":{"linux/amd64":{"layers":[{"dir":"x","overrides":{"/bin/a":{"uid":0},"bin/a":{"uid":1}}}]}}}`, args: []string{"build", "-f", "-"}, wantKind: usageErrBuildSpec},
-		{name: "build-spec-empty-top-annotation-key", stdin: `{"annotations":{"":"v"},"platforms":{"linux/amd64":{}}}`, args: []string{"build", "-f", "-"}, wantKind: usageErrBuildSpec},
-		{name: "build-spec-nul-top-annotation-val", stdin: "{\"annotations\":{\"k\":\"v\\u0000\"},\"platforms\":{\"linux/amd64\":{}}}", args: []string{"build", "-f", "-"}, wantKind: usageErrBuildSpec},
-		{name: "build-spec-nul-config-label", stdin: "{\"config\":{\"labels\":{\"k\":\"v\\u0000\"}},\"platforms\":{\"linux/amd64\":{}}}", args: []string{"build", "-f", "-"}, wantKind: usageErrBuildSpec},
-		{name: "build-spec-nul-config-annotation", stdin: "{\"config\":{\"annotations\":{\"k\":\"v\\u0000\"}},\"platforms\":{\"linux/amd64\":{}}}", args: []string{"build", "-f", "-"}, wantKind: usageErrBuildSpec},
 	}
 
 	seenKinds := make(map[usageErrorKind]bool)
@@ -435,6 +429,114 @@ func TestUsageErrorMatrixExit2(t *testing.T) {
 		if !seenKinds[kind] {
 			t.Fatalf("usageErrorKind %d was not exercised by TestUsageErrorMatrixExit2", kind)
 		}
+	}
+
+	// Verify upfront push tag validation never creates a default store directory on disk.
+	if _, err := os.Stat(h.envVars["HOME"]); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("usage error checks unexpectedly initialized default store under HOME %s: err=%v", h.envVars["HOME"], err)
+	}
+}
+
+// TestBuildSpecValidationMatrixExit2 verifies that BuildIndex spec validation
+// refusals (ocifs.ErrBuildSpec / *ocifs.BuildError) propagate directly without
+// duplicate CLI pre-validators and classify as exit status 2.
+func TestBuildSpecValidationMatrixExit2(t *testing.T) {
+	h := newHarness(t)
+
+	cases := []struct {
+		name     string
+		stdin    string
+		args     []string
+		wantKind ocifs.BuildErrorKind
+	}{
+		{name: "both-entrypoint-and-clear", stdin: `{"config":{"entrypoint":["/bin/a"],"clear_entrypoint":true},"platforms":{"linux/amd64":{}}}`, args: []string{"build", "-f", "-"}, wantKind: ocifs.BuildInvalidConfig},
+		{name: "global-entrypoint-conflict-with-plat-override", stdin: `{"config":{"entrypoint":["/bin/a"],"clear_entrypoint":true},"platforms":{"linux/amd64":{"config":{"entrypoint":["/bin/b"]}}}}`, args: []string{"build", "-f", "-"}, wantKind: ocifs.BuildInvalidConfig},
+		{name: "both-cmd-and-clear", stdin: `{"config":{"cmd":["--a"],"clear_cmd":true},"platforms":{"linux/amd64":{}}}`, args: []string{"build", "-f", "-"}, wantKind: ocifs.BuildInvalidConfig},
+		{name: "global-cmd-conflict-with-plat-override", stdin: `{"config":{"cmd":["--a"],"clear_cmd":true},"platforms":{"linux/amd64":{"config":{"cmd":["--b"]}}}}`, args: []string{"build", "-f", "-"}, wantKind: ocifs.BuildInvalidConfig},
+		{name: "platform-cmd-conflict", stdin: `{"platforms":{"linux/amd64":{"config":{"cmd":["--a"],"clear_cmd":true}}}}`, args: []string{"build", "-f", "-"}, wantKind: ocifs.BuildInvalidConfig},
+		{name: "bad-config-env", stdin: `{"config":{"env":["NOEQUALS"]},"platforms":{"linux/amd64":{}}}`, args: []string{"build", "-f", "-"}, wantKind: ocifs.BuildInvalidConfig},
+		{name: "platform-config-conflict", stdin: `{"platforms":{"linux/amd64":{"config":{"entrypoint":["/bin/a"],"clear_entrypoint":true}}}}`, args: []string{"build", "-f", "-"}, wantKind: ocifs.BuildInvalidConfig},
+		{name: "negative-layer-uid", stdin: `{"platforms":{"linux/amd64":{"layers":[{"dir":"x","uid":-1}]}}}`, args: []string{"build", "-f", "-"}, wantKind: ocifs.BuildInvalidLayerSpec},
+		{name: "negative-layer-gid", stdin: `{"platforms":{"linux/amd64":{"layers":[{"dir":"x","gid":-1}]}}}`, args: []string{"build", "-f", "-"}, wantKind: ocifs.BuildInvalidLayerSpec},
+		{name: "negative-override-uid", stdin: `{"platforms":{"linux/amd64":{"layers":[{"dir":"x","overrides":{"/a":{"uid":-1}}}]}}}`, args: []string{"build", "-f", "-"}, wantKind: ocifs.BuildInvalidLayerSpec},
+		{name: "negative-override-gid", stdin: `{"platforms":{"linux/amd64":{"layers":[{"dir":"x","overrides":{"/a":{"gid":-1}}}]}}}`, args: []string{"build", "-f", "-"}, wantKind: ocifs.BuildInvalidLayerSpec},
+		{name: "empty-layer-dir", stdin: `{"platforms":{"linux/amd64":{"layers":[{"dir":"  "}]}}}`, args: []string{"build", "-f", "-"}, wantKind: ocifs.BuildInvalidLayerSpec},
+		{name: "expose-zero", args: []string{"build", "--platform", "linux/amd64", "--expose", "0"}, wantKind: ocifs.BuildInvalidConfig},
+		{name: "expose-overflow", args: []string{"build", "--platform", "linux/amd64", "--expose", "70000"}, wantKind: ocifs.BuildInvalidConfig},
+		{name: "expose-leading-zero", args: []string{"build", "--platform", "linux/amd64", "--expose", "080"}, wantKind: ocifs.BuildInvalidConfig},
+		{name: "expose-uppercase-proto", args: []string{"build", "--platform", "linux/amd64", "--expose", "80/TCP"}, wantKind: ocifs.BuildInvalidConfig},
+		{name: "expose-empty", args: []string{"build", "--platform", "linux/amd64", "--expose", ""}, wantKind: ocifs.BuildInvalidConfig},
+		{name: "expose-space", args: []string{"build", "--platform", "linux/amd64", "--expose", "80 /tcp"}, wantKind: ocifs.BuildInvalidConfig},
+		{name: "volume-empty", args: []string{"build", "--platform", "linux/amd64", "--volume", ""}, wantKind: ocifs.BuildInvalidConfig},
+		{name: "volume-newline", args: []string{"build", "--platform", "linux/amd64", "--volume", "/data\nb"}, wantKind: ocifs.BuildInvalidConfig},
+		{name: "entrypoint-empty", args: []string{"build", "--platform", "linux/amd64", "--entrypoint", ""}, wantKind: ocifs.BuildInvalidConfig},
+		{name: "entrypoint-trailing-slash", args: []string{"build", "--platform", "linux/amd64", "--entrypoint", "/dir/"}, wantKind: ocifs.BuildInvalidConfig},
+		{name: "entrypoint-root-slash", args: []string{"build", "--platform", "linux/amd64", "--entrypoint", "/"}, wantKind: ocifs.BuildInvalidConfig},
+		{name: "entrypoint-dotdot", args: []string{"build", "--platform", "linux/amd64", "--entrypoint", "/bin/../sh"}, wantKind: ocifs.BuildInvalidConfig},
+		{name: "entrypoint-nul", args: []string{"build", "--platform", "linux/amd64", "--entrypoint", "/bin/a\x00b"}, wantKind: ocifs.BuildInvalidConfig},
+		{name: "cmd-nul", args: []string{"build", "--platform", "linux/amd64", "--cmd", "--a\x00b"}, wantKind: ocifs.BuildInvalidConfig},
+		{name: "require-entrypoint-scratch-missing", args: []string{"build", "--platform", "linux/amd64", "--require-entrypoint"}, wantKind: ocifs.BuildInvalidConfig},
+		{name: "require-entrypoint-with-clear", args: []string{"build", "--platform", "linux/amd64", "--clear-entrypoint", "--require-entrypoint"}, wantKind: ocifs.BuildInvalidConfig},
+		{name: "require-entrypoint-relative", args: []string{"build", "--platform", "linux/amd64", "--entrypoint", "sh", "--require-entrypoint"}, wantKind: ocifs.BuildInvalidConfig},
+		{name: "stop-signal-space", args: []string{"build", "--platform", "linux/amd64", "--stop-signal", "SIG TERM"}, wantKind: ocifs.BuildInvalidConfig},
+		{name: "user-newline", args: []string{"build", "--platform", "linux/amd64", "--user", "u\nb"}, wantKind: ocifs.BuildInvalidConfig},
+		{name: "working-dir-nul", args: []string{"build", "--platform", "linux/amd64", "--working-dir", "w\x00d"}, wantKind: ocifs.BuildInvalidConfig},
+		{name: "executable-relative", args: []string{"build", "--platform", "linux/amd64", "--layer", "./dir", "--executable", "bin/rel"}, wantKind: ocifs.BuildInvalidLayerSpec},
+		{name: "executable-dir-slash", args: []string{"build", "--platform", "linux/amd64", "--layer", "./dir", "--executable", "/bin/"}, wantKind: ocifs.BuildInvalidLayerSpec},
+		{name: "override-traversal", stdin: `{"platforms":{"linux/amd64":{"layers":[{"dir":"x","overrides":{"../etc":{"uid":0}}}]}}}`, args: []string{"build", "-f", "-"}, wantKind: ocifs.BuildInvalidLayerSpec},
+		{name: "override-root", stdin: `{"platforms":{"linux/amd64":{"layers":[{"dir":"x","overrides":{"/":{"uid":0}}}]}}}`, args: []string{"build", "-f", "-"}, wantKind: ocifs.BuildInvalidLayerSpec},
+		{name: "override-duplicate-normalized", stdin: `{"platforms":{"linux/amd64":{"layers":[{"dir":"x","overrides":{"/bin/a":{"uid":0},"bin/a":{"uid":1}}}]}}}`, args: []string{"build", "-f", "-"}, wantKind: ocifs.BuildInvalidLayerSpec},
+		{name: "empty-top-annotation-key", stdin: `{"annotations":{"":"v"},"platforms":{"linux/amd64":{}}}`, args: []string{"build", "-f", "-"}, wantKind: ocifs.BuildInvalidConfig},
+		{name: "nul-top-annotation-val", stdin: "{\"annotations\":{\"k\":\"v\\u0000\"},\"platforms\":{\"linux/amd64\":{}}}", args: []string{"build", "-f", "-"}, wantKind: ocifs.BuildInvalidConfig},
+		{name: "nul-config-label", stdin: "{\"config\":{\"labels\":{\"k\":\"v\\u0000\"}},\"platforms\":{\"linux/amd64\":{}}}", args: []string{"build", "-f", "-"}, wantKind: ocifs.BuildInvalidConfig},
+		{name: "nul-config-annotation", stdin: "{\"config\":{\"annotations\":{\"k\":\"v\\u0000\"}},\"platforms\":{\"linux/amd64\":{}}}", args: []string{"build", "-f", "-"}, wantKind: ocifs.BuildInvalidConfig},
+		{name: "global-malformed-env-overridden-in-same-slice", stdin: "{\"config\":{\"env\":[\"FOO=bad\\nnewline\",\"FOO=ok\"]},\"platforms\":{\"linux/amd64\":{}}}", args: []string{"build", "-f", "-"}, wantKind: ocifs.BuildInvalidConfig},
+		{name: "global-malformed-env-overridden-by-plat-and-cli", stdin: `{"config":{"env":["NOEQUALS"]},"platforms":{"linux/amd64":{"config":{"env":["NOEQUALS=1"]}}}}`, args: []string{"build", "-f", "-", "--env", "NOEQUALS=2"}, wantKind: ocifs.BuildInvalidConfig},
+		{name: "global-malformed-user-overridden-by-cli", stdin: "{\"config\":{\"user\":\"bad\\nuser\"},\"platforms\":{\"linux/amd64\":{}}}", args: []string{"build", "-f", "-", "--user", "1000:1000"}, wantKind: ocifs.BuildInvalidConfig},
+		{name: "global-malformed-working-dir-overridden-by-cli", stdin: "{\"config\":{\"working_dir\":\"/bad\\u0000dir\"},\"platforms\":{\"linux/amd64\":{}}}", args: []string{"build", "-f", "-", "--working-dir", "/app"}, wantKind: ocifs.BuildInvalidConfig},
+		{name: "global-malformed-stop-signal-overridden-by-cli", stdin: `{"config":{"stop_signal":"SIG TERM"},"platforms":{"linux/amd64":{}}}`, args: []string{"build", "-f", "-", "--stop-signal", "SIGTERM"}, wantKind: ocifs.BuildInvalidConfig},
+		{name: "global-malformed-label-overridden-by-cli", stdin: "{\"config\":{\"labels\":{\"k\":\"bad\\u0000\"}},\"platforms\":{\"linux/amd64\":{}}}", args: []string{"build", "-f", "-", "--label", "k=ok"}, wantKind: ocifs.BuildInvalidConfig},
+		{name: "top-malformed-annotation-overridden-by-cli", stdin: "{\"annotations\":{\"a\":\"bad\\u0000\"},\"platforms\":{\"linux/amd64\":{}}}", args: []string{"build", "-f", "-", "--annotation", "a=ok"}, wantKind: ocifs.BuildInvalidConfig},
+		{name: "global-require-entrypoint-not-cleared-by-plat", stdin: `{"config":{"entrypoint":["/bin/missing"],"require_entrypoint":true},"platforms":{"linux/amd64":{"config":{"clear_entrypoint":true}}}}`, args: []string{"build", "-f", "-"}, wantKind: ocifs.BuildInvalidConfig},
+		{name: "global-require-entrypoint-not-cleared-by-plat-with-cli-override", stdin: `{"config":{"entrypoint":["/bin/missing"],"require_entrypoint":true},"platforms":{"linux/amd64":{"config":{"clear_entrypoint":true}}}}`, args: []string{"build", "-f", "-", "--env", "FOO=1"}, wantKind: ocifs.BuildInvalidConfig},
+		{name: "global-require-entrypoint-not-cleared-by-cli", stdin: `{"config":{"entrypoint":["/bin/missing"],"require_entrypoint":true},"platforms":{"linux/amd64":{}}}`, args: []string{"build", "-f", "-", "--clear-entrypoint"}, wantKind: ocifs.BuildInvalidConfig},
+		{name: "unreachable-remote-base-with-relative-executable", args: []string{"build", "--platform", "linux/amd64", "--base", "127.0.0.1:1/org/base@sha256:" + strings.Repeat("a", 64), "--layer", "./dir", "--executable", "relative/path"}, wantKind: ocifs.BuildInvalidLayerSpec},
+		{name: "missing-local-base-layout-with-relative-executable", args: []string{"build", "--platform", "linux/amd64", "--base-layout", "./no-such-base-layout", "--layer", "./dir", "--executable", "relative/path"}, wantKind: ocifs.BuildInvalidLayerSpec},
+		{name: "missing-local-spec-base-with-overridden-bad-global-user", stdin: "{\"config\":{\"user\":\"bad\\nuser\"},\"platforms\":{\"linux/amd64\":{\"base\":{\"layout\":\"./no-such-base-layout\"}}}}", args: []string{"build", "-f", "-", "--user", "1000:1000"}, wantKind: ocifs.BuildInvalidConfig},
+		{name: "multi-platform-missing-layer-dir-and-negative-uid", stdin: `{"platforms":{"linux/amd64":{"layers":[{"dir":"./no-such-dir"}]},"linux/arm64":{"layers":[{"dir":"./other","uid":-1}]}}}`, args: []string{"build", "-f", "-"}, wantKind: ocifs.BuildInvalidLayerSpec},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := h.env
+			env.stdin = strings.NewReader(tc.stdin)
+			err := executeForTypedError(t, env, tc.args...)
+			if !errors.Is(err, ocifs.ErrBuildSpec) {
+				t.Fatalf("ExecuteContext(%v) err = %v, want errors.Is(ocifs.ErrBuildSpec)", tc.args, err)
+			}
+			var berr *ocifs.BuildError
+			if !errors.As(err, &berr) {
+				t.Fatalf("ExecuteContext(%v) err = %T, want *ocifs.BuildError", tc.args, err)
+			}
+			if berr.Kind != tc.wantKind {
+				t.Fatalf("berr.Kind = %v, want %v (err=%v)", berr.Kind, tc.wantKind, err)
+			}
+
+			var outBuf, errBuf bytes.Buffer
+			env.stdin = strings.NewReader(tc.stdin)
+			env.stdout = &outBuf
+			env.stderr = &errBuf
+			code := runCLI(t.Context(), env, tc.args)
+			if code != 2 {
+				t.Fatalf("runCLI(%v) = %d, want 2 (stderr=%q)", tc.args, code, errBuf.String())
+			}
+			if outBuf.Len() != 0 {
+				t.Fatalf("runCLI(%v) wrote unexpected stdout %q", tc.args, outBuf.String())
+			}
+			if !strings.HasPrefix(errBuf.String(), "ocifs: ") {
+				t.Fatalf("runCLI(%v) stderr = %q, want 'ocifs: ' prefix", tc.args, errBuf.String())
+			}
+		})
 	}
 }
 
@@ -504,7 +606,8 @@ func TestOperationalFaultMatrixExit1(t *testing.T) {
 		t.Fatal(err)
 	}
 	layout2 := filepath.Join(h.rootDir, "layout2")
-	if code, _, errOut := h.run("build", "--platform", "linux/amd64", "--layer", layer2, "--layout", layout2); code != 0 {
+	archive2 := filepath.Join(h.rootDir, "layout2.tar.gz")
+	if code, _, errOut := h.run("build", "--platform", "linux/amd64", "--layer", layer2, "--layout", layout2, "--archive", archive2); code != 0 {
 		t.Fatalf("build layout2 failed: %s", errOut)
 	}
 	errCollide := executeForTypedError(t, h.env, "push", layout2, host+"/fault/collide:v1")
@@ -518,8 +621,202 @@ func TestOperationalFaultMatrixExit1(t *testing.T) {
 		t.Fatalf("push --force failed: %s", errOut)
 	}
 
-	// 3. *ocifs.RegistryError and ocifs.ErrNotFound on missing remote reference & HTTP 500 registry.
+	// 2b. --from layout rejects an archive file and surfaces ErrTagTaken on tag collisions;
+	// corrupt archive in cwd fails closed under `build --base`; and symlink sources fail closed
+	// with ArtifactSymlink under push (--from auto and --from source) and build (--base and --base-layout)!
+	pushSyntheticImage(t, host+"/fault/layout-collide:v1", "linux", "amd64", []tarEntrySpec{{name: "c.txt", body: "1"}})
+	errLayoutTaken := executeForTypedError(t, h.env, "push", layout2, host+"/fault/layout-collide:v1", "--from", "layout")
+	if !errors.Is(errLayoutTaken, ocifs.ErrTagTaken) {
+		t.Fatalf("push --from layout tag collision err = %v, want ErrTagTaken", errLayoutTaken)
+	}
+	errArchAsLayout := executeForTypedError(t, h.env, "push", archive2, host+"/fault/from-layout-reject:v1", "--from", "layout")
+	if !errors.Is(errArchAsLayout, ocifs.ErrArtifactFormat) {
+		t.Fatalf("push archive with --from layout err = %v, want ErrArtifactFormat", errArchAsLayout)
+	}
+	if code, _, _ := h.run("push", archive2, host+"/fault/from-layout-reject:v1", "--from", "layout"); code != 1 {
+		t.Fatalf("push archive with --from layout exit = %d, want 1", code)
+	}
+	if err := os.MkdirAll(h.cwd, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	emptyBaseDirRel := "not-a-layout-dir"
+	if err := os.MkdirAll(filepath.Join(h.cwd, emptyBaseDirRel), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, _ := h.run("build", "--platform", "linux/amd64", "--base", emptyBaseDirRel); code != 1 {
+		t.Fatalf("build --base non-layout dir in cwd exit = %d, want 1", code)
+	}
+	// Existing on-disk SourceNone file (e.g. corrupt.tar.gz) fails closed statelessly with
+	// *ocifs.ArtifactError (exit 1, zero default store directory created) under both
+	// `ocifs push --from auto` and `ocifs build --base` (not exit 2!).
+	corruptArchRel := "corrupt.tar.gz"
+	if err := os.WriteFile(filepath.Join(h.cwd, corruptArchRel), []byte("not-a-valid-tar-gzip-or-zstd"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	freshPushHome := filepath.Join(h.rootDir, "unused-push-home")
+	pushCorruptHarness := h.cloneWithEnv(map[string]string{"HOME": freshPushHome, "USERPROFILE": freshPushHome})
+	errPushCorrupt := executeForTypedError(t, pushCorruptHarness.env, "push", corruptArchRel, host+"/fault/corrupt-push:v1")
+	var pushCorruptAE *ocifs.ArtifactError
+	if !errors.Is(errPushCorrupt, ocifs.ErrArtifactFormat) || !errors.As(errPushCorrupt, &pushCorruptAE) {
+		t.Fatalf("push corrupt.tar.gz err = %v (%T), want *ocifs.ArtifactError", errPushCorrupt, errPushCorrupt)
+	}
+	if code, _, _ := pushCorruptHarness.run("push", corruptArchRel, host+"/fault/corrupt-push:v1"); code != 1 {
+		t.Fatalf("push corrupt.tar.gz exit = %d, want 1", code)
+	}
+	if _, err := os.Stat(freshPushHome); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("push corrupt.tar.gz unexpectedly created default store under %s", freshPushHome)
+	}
+	errBuildCorrupt := executeForTypedError(t, h.env, "build", "--platform", "linux/amd64", "--base", corruptArchRel)
+	var buildCorruptAE *ocifs.ArtifactError
+	if !errors.Is(errBuildCorrupt, ocifs.ErrArtifactFormat) || !errors.As(errBuildCorrupt, &buildCorruptAE) {
+		t.Fatalf("build --base corrupt.tar.gz err = %v (%T), want *ocifs.ArtifactError", errBuildCorrupt, errBuildCorrupt)
+	}
+	if code, _, _ := h.run("build", "--platform", "linux/amd64", "--base", corruptArchRel); code != 1 {
+		t.Fatalf("build --base corrupt.tar.gz exit = %d, want 1", code)
+	}
+
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		roParent := filepath.Join(h.rootDir, "ro-parent")
+		if err := os.MkdirAll(roParent, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(roParent, 0o755) })
+		if code, _, _ := h.run("build", "--platform", "linux/amd64", "--layer", layer2, "--archive", filepath.Join(roParent, "sub", "out.tar.gz")); code != 1 {
+			t.Fatalf("build --archive under read-only parent exit = %d, want 1", code)
+		}
+		lockedDir := filepath.Join(h.cwd, "locked-dir")
+		if err := os.MkdirAll(lockedDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(lockedDir, "secret.tar"), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(lockedDir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(lockedDir, 0o755) })
+		if errPerm := executeForTypedError(t, h.env, "push", "locked-dir/secret.tar", host+"/fault/perm:v1"); !errors.Is(errPerm, fs.ErrPermission) {
+			t.Fatalf("push locked-dir/secret.tar err = %v, want fs.ErrPermission", errPerm)
+		}
+	}
+	symlinkRelName := "symlink-src.tar.gz"
+	symlinkPath := filepath.Join(h.cwd, symlinkRelName)
+	if err := os.Symlink(archive2, symlinkPath); err != nil {
+		if runtime.GOOS != "windows" {
+			t.Fatal(err)
+		}
+	} else {
+		for _, symArgs := range [][]string{
+			{"push", symlinkRelName, host + "/fault/sym:v1"},
+			{"push", symlinkRelName, host + "/fault/sym:v1", "--from", "source"},
+			{"build", "--platform", "linux/amd64", "--base", symlinkRelName},
+			{"build", "--platform", "linux/amd64", "--base-layout", symlinkRelName},
+		} {
+			errSym := executeForTypedError(t, h.env, symArgs...)
+			var aerr *ocifs.ArtifactError
+			if !errors.Is(errSym, ocifs.ErrArtifactFormat) || !errors.As(errSym, &aerr) || aerr.Kind != ocifs.ArtifactSymlink {
+				t.Fatalf("%v err = %v (%+v), want ArtifactSymlink", symArgs, errSym, aerr)
+			}
+			if code, _, _ := h.run(symArgs...); code != 1 {
+				t.Fatalf("%v exit = %d, want 1", symArgs, code)
+			}
+		}
+		// Upfront flag validation on push with an on-disk symlink source must exit 2 (errUsage), not 1!
+		for _, badPushArgs := range [][]string{
+			{"push", symlinkRelName, host + "/fault/sym:v1", "--policy", "bogus"},
+			{"push", symlinkRelName, host + "/fault/sym:v1", "--platform", "BAD"},
+			{"push", symlinkRelName, host + "/fault/sym:v1", "-w", "   "},
+		} {
+			errBadPush := executeForTypedError(t, h.env, badPushArgs...)
+			if !errors.Is(errBadPush, errUsage) {
+				t.Fatalf("%v err = %v, want errUsage", badPushArgs, errBadPush)
+			}
+			if code, _, _ := h.run(badPushArgs...); code != 2 {
+				t.Fatalf("%v exit = %d, want 2", badPushArgs, code)
+			}
+		}
+	}
+
+	// Stateless push failure on missing non-reference archive name and invalid --from store reference
+	// with empty HOME="" and unset OCIFS_WORKDIR: returns fs.ErrNotExist / *ocifs.ReferenceError (exit 1,
+	// NOT errNoDefaultWorkDir) and creates zero store directories on disk!
+	noHomePush := h.cloneWithEnv(map[string]string{})
+	errMissingArchPush := executeForTypedError(t, noHomePush.env, "push", "MISSING_ARCHIVE.tar.gz", host+"/fault/missing-arch:v1")
+	if !errors.Is(errMissingArchPush, fs.ErrNotExist) || errors.Is(errMissingArchPush, errNoDefaultWorkDir) {
+		t.Fatalf("push MISSING_ARCHIVE.tar.gz err = %v, want fs.ErrNotExist (not errNoDefaultWorkDir)", errMissingArchPush)
+	}
+	if code, _, _ := noHomePush.run("push", "MISSING_ARCHIVE.tar.gz", host+"/fault/missing-arch:v1"); code != 1 {
+		t.Fatalf("push MISSING_ARCHIVE.tar.gz exit = %d, want 1", code)
+	}
+	var badStoreRefErr *ocifs.ReferenceError
+	errInvalidStoreRefPush := executeForTypedError(t, noHomePush.env, "push", "--from", "store", "NOT A REF!!!", host+"/fault/bad-store-ref:v1")
+	if !errors.Is(errInvalidStoreRefPush, ocifs.ErrInvalidReference) || !errors.As(errInvalidStoreRefPush, &badStoreRefErr) || errors.Is(errInvalidStoreRefPush, errNoDefaultWorkDir) {
+		t.Fatalf("push --from store invalid ref err = %v (%T), want *ocifs.ReferenceError", errInvalidStoreRefPush, errInvalidStoreRefPush)
+	}
+	if code, _, _ := noHomePush.run("push", "--from", "store", "NOT A REF!!!", host+"/fault/bad-store-ref:v1"); code != 1 {
+		t.Fatalf("push --from store invalid ref exit = %d, want 1", code)
+	}
+	unusedStoreHome := filepath.Join(h.rootDir, "unused-invalid-ref-home")
+	withHomeBadPush := h.cloneWithEnv(map[string]string{"HOME": unusedStoreHome, "USERPROFILE": unusedStoreHome})
+	if code, _, _ := withHomeBadPush.run("push", "MISSING_ARCHIVE.tar.gz", host+"/fault/missing-arch:v1"); code != 1 {
+		t.Fatalf("push MISSING_ARCHIVE.tar.gz with HOME exit = %d, want 1", code)
+	}
+	if code, _, _ := withHomeBadPush.run("push", "--from", "store", "NOT A REF!!!", host+"/fault/bad-store-ref:v1"); code != 1 {
+		t.Fatalf("push --from store invalid ref with HOME exit = %d, want 1", code)
+	}
+	if _, statErr := os.Stat(unusedStoreHome); !errors.Is(statErr, fs.ErrNotExist) {
+		t.Fatalf("failed stateless push created default store directory under %s", unusedStoreHome)
+	}
+
+	// Upfront resolveWorkDir on `ocifs build --load` fails with errNoDefaultWorkDir (exit 1) when HOME=""
+	// BEFORE writing --layout or --archive outputs!
+	unwrittenLayout := filepath.Join(h.rootDir, "unwritten-nohome-layout")
+	unwrittenArchive := filepath.Join(h.rootDir, "unwritten-nohome.tar.gz")
+	errNoHomeBuildLoad := executeForTypedError(t, noHomePush.env, "build", "--platform", "linux/amd64", "--layer", layer2, "--layout", unwrittenLayout, "--archive", unwrittenArchive, "--load")
+	if !errors.Is(errNoHomeBuildLoad, errNoDefaultWorkDir) {
+		t.Fatalf("build --load without HOME err = %v, want errNoDefaultWorkDir", errNoHomeBuildLoad)
+	}
+	if code, _, _ := noHomePush.run("build", "--platform", "linux/amd64", "--layer", layer2, "--layout", unwrittenLayout, "--archive", unwrittenArchive, "--load"); code != 1 {
+		t.Fatalf("build --load without HOME exit = %d, want 1", code)
+	}
+	if _, statErr := os.Lstat(unwrittenLayout); !errors.Is(statErr, fs.ErrNotExist) {
+		t.Fatalf("failed upfront build --load wrote --layout %s", unwrittenLayout)
+	}
+	if _, statErr := os.Lstat(unwrittenArchive); !errors.Is(statErr, fs.ErrNotExist) {
+		t.Fatalf("failed upfront build --load wrote --archive %s", unwrittenArchive)
+	}
+
+	// 3. *ocifs.RegistryError and ocifs.ErrNotFound on missing remote reference,
+	// ErrPolicyNever across per-call --policy never on an uncached live remote tag, & HTTP 500 registry.
 	storeDir := filepath.Join(h.rootDir, "store")
+	uncachedLiveTag := host + "/fault/uncached-policy-never:v1"
+	pushSyntheticImage(t, uncachedLiveTag, "linux", "amd64", []tarEntrySpec{{name: "live.txt", body: "present-remotely"}})
+	policyNeverCases := [][]string{
+		{"resolve", "--policy", "never", uncachedLiveTag, "-w", storeDir},
+		{"pull", "--policy", "never", uncachedLiveTag, "-w", storeDir},
+		{"export", "--policy", "never", uncachedLiveTag, "-w", storeDir},
+		{"save", "--policy", "never", uncachedLiveTag, filepath.Join(h.rootDir, "never-save"), "-w", storeDir},
+		{"archive", "--policy", "never", uncachedLiveTag, "-o", filepath.Join(h.rootDir, "never.tar"), "-w", storeDir},
+		{"mount", "--policy", "never", uncachedLiveTag, "-w", storeDir},
+		{"push", "--from", "store", "--policy", "never", uncachedLiveTag, host + "/fault/never-dest:v1", "-w", storeDir},
+	}
+	if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
+		emptyUpper := filepath.Join(h.rootDir, "never-upper")
+		if err := os.MkdirAll(emptyUpper, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		policyNeverCases = append(policyNeverCases, []string{"commit", "--policy", "never", "--upper-dir", emptyUpper, uncachedLiveTag, "-w", storeDir})
+	}
+	for _, neverArgs := range policyNeverCases {
+		errNever := executeForTypedError(t, h.env, neverArgs...)
+		if !errors.Is(errNever, ocifs.ErrPolicyNever) {
+			t.Fatalf("%v err = %v, want ErrPolicyNever", neverArgs, errNever)
+		}
+		if code, _, _ := h.run(neverArgs...); code != 1 {
+			t.Fatalf("%v exit = %d, want 1", neverArgs, code)
+		}
+	}
+
 	errMissing := executeForTypedError(t, h.env, "pull", host+"/fault/missing:v1", "-w", storeDir)
 	if !errors.Is(errMissing, ocifs.ErrNotFound) || !errors.Is(errMissing, ocifs.ErrRegistry) {
 		t.Fatalf("missing pull err = %v, want ErrNotFound & ErrRegistry", errMissing)
@@ -556,7 +853,6 @@ func TestOperationalFaultMatrixExit1(t *testing.T) {
 	if strings.Contains(stderr500, secretToken) {
 		t.Fatalf("stderr leaked raw upstream HTTP body: %q", stderr500)
 	}
-	// Mid-stream transport failure in `carriers` when --digest skips head Resolve and fails inside DiscoverCarriers.
 	codeCar500, _, stderrCar500 := failHarness.run("carriers", failURL.Host+"/broken/repo", "--digest", "sha256:"+strings.Repeat("a", 64))
 	if codeCar500 != 1 {
 		t.Fatalf("HTTP 500 carriers --digest exit = %d, want 1", codeCar500)
@@ -569,12 +865,10 @@ func TestOperationalFaultMatrixExit1(t *testing.T) {
 	tamperStore := filepath.Join(h.rootDir, "tamper-store")
 	payloadText := "integrity-checked-payload-bytes"
 	pushSyntheticImage(t, host+"/fault/integrity:v1", "linux", "amd64", []tarEntrySpec{{name: "data.txt", body: payloadText}})
-	// Valid control: export --verify succeeds.
 	validExport := filepath.Join(h.rootDir, "valid-export")
 	if code, _, errOut := h.run("export", "--verify", host+"/fault/integrity:v1", validExport, "-w", tamperStore); code != 0 {
 		t.Fatalf("valid export --verify failed: %s", errOut)
 	}
-	// Corrupt the unpacked regular-file blob in blobs/sha256/ inside tamperStore.
 	corrupted := false
 	blobsRoot := filepath.Join(tamperStore, "blobs", "sha256")
 	entries, err := os.ReadDir(blobsRoot)
@@ -608,8 +902,8 @@ func TestOperationalFaultMatrixExit1(t *testing.T) {
 	if code, _, _ := h.run("export", "--verify", host+"/fault/integrity:v1", tamperExport, "-w", tamperStore); code != 1 {
 		t.Fatalf("tampered export --verify exit = %d, want 1", code)
 	}
-	// Mid-stream archive -o <file> failure when the retained OCI layer blob in oci/blobs/sha256/ is unreadable/replaced
-	// after writing partial tar headers into tmpFile: closes & unlinks staged .ocifs-archive-* file!
+	// Mid-stream archive -o <file> AND save --archive <file> failure when the retained OCI layer blob
+	// in oci/blobs/sha256/ is unreadable/replaced: closes & unlinks staged .ocifs-archive-* file!
 	ociBlobsRoot := filepath.Join(tamperStore, "oci", "blobs", "sha256")
 	ociEntries, err := os.ReadDir(ociBlobsRoot)
 	if err != nil {
@@ -641,24 +935,36 @@ func TestOperationalFaultMatrixExit1(t *testing.T) {
 	if code, _, _ := h.run("archive", host+"/fault/integrity:v1", "--policy", "never", "-o", tamperArchiveOut, "-w", tamperStore); code != 1 {
 		t.Fatalf("tampered archive -o exit = %d, want 1", code)
 	}
+	tamperSaveOut := filepath.Join(tamperArchiveDir, "corrupt-save.tar.gz")
+	if code, _, _ := h.run("save", "--archive", host+"/fault/integrity:v1", tamperSaveOut, "--policy", "never", "-w", tamperStore); code != 1 {
+		t.Fatalf("tampered save --archive exit = %d, want 1", code)
+	}
 	if _, err := os.Stat(tamperArchiveOut); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("tampered archive left partial file: %v", err)
 	}
+	if _, err := os.Stat(tamperSaveOut); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("tampered save --archive left partial file: %v", err)
+	}
 	if ents, err := os.ReadDir(tamperArchiveDir); err != nil || len(ents) != 0 {
-		t.Fatalf("tampered archive left staged temp files: %v (err=%v)", ents, err)
+		t.Fatalf("tampered archive/save left staged temp files: %v (err=%v)", ents, err)
 	}
 
-	// 5. Pre-existing target directory refused across export, save, and build --layout.
+	// 5. Pre-existing target path refused across export, save (layout & --archive), and build (--layout & --archive).
 	existingDir := filepath.Join(h.rootDir, "already-exists")
 	if err := os.MkdirAll(existingDir, 0o755); err != nil {
 		t.Fatal(err)
+	}
+	if code, _, _ := h.run("pull", host+"/fault/collide:v1", "-w", storeDir); code != 0 {
+		t.Fatal("seed pull collide:v1 failed")
 	}
 	if code, _, _ := h.run("export", host+"/fault/collide:v1", existingDir, "-w", storeDir); code != 1 {
 		t.Fatalf("export pre-existing dir exit = %d, want 1", code)
 	}
 	for _, args := range [][]string{
 		{"save", host + "/fault/collide:v1", existingDir, "-w", storeDir},
+		{"save", "--archive", host + "/fault/collide:v1", archive2, "-w", storeDir},
 		{"build", "--platform", "linux/amd64", "--layer", layer2, "--layout", existingDir},
+		{"build", "--platform", "linux/amd64", "--layer", layer2, "--archive", archive2},
 	} {
 		err := executeForTypedError(t, h.env, args...)
 		if !errors.Is(err, fs.ErrExist) {
@@ -674,7 +980,6 @@ func TestOperationalFaultMatrixExit1(t *testing.T) {
 	if err := os.MkdirAll(archiveStageDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	// Failure case A: missing image leaves no file at outA and no .ocifs-archive-* in archiveStageDir.
 	outA := filepath.Join(archiveStageDir, "missing.tar")
 	if code, _, _ := h.run("archive", host+"/fault/no-such-img:v1", "-o", outA, "-w", storeDir); code != 1 {
 		t.Fatalf("archive missing image exit = %d, want 1", code)
@@ -682,8 +987,6 @@ func TestOperationalFaultMatrixExit1(t *testing.T) {
 	if _, err := os.Stat(outA); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("failed archive left partial file at %s: %v", outA, err)
 	}
-	// Failure case B: rename target is an existing directory (os.Rename fails after writing temp archive),
-	// proving deferred cleanup unlinks the temp file!
 	collideDirTarget := filepath.Join(archiveStageDir, "dir-collision")
 	if err := os.MkdirAll(collideDirTarget, 0o755); err != nil {
 		t.Fatal(err)
@@ -698,7 +1001,6 @@ func TestOperationalFaultMatrixExit1(t *testing.T) {
 	if len(remEntries) != 1 || remEntries[0].Name() != "dir-collision" {
 		t.Fatalf("failed archive left staging temp files in %s: %v", archiveStageDir, remEntries)
 	}
-	// Failure case C: missing parent directory for -o returns *cliOpError.
 	missingParentOut := filepath.Join(h.rootDir, "no-such-parent", "out.tar")
 	errStage := executeForTypedError(t, h.env, "archive", host+"/fault/collide:v1", "-o", missingParentOut, "-w", storeDir)
 	var opErr *cliOpError
@@ -714,17 +1016,14 @@ func TestOperationalFaultMatrixExit1(t *testing.T) {
 	if code, _, _ := h.run("build", "-f", filepath.Join(h.rootDir, "missing-spec.json")); code != 1 {
 		t.Fatalf("build missing spec exit = %d, want 1", code)
 	}
-	// Directory passed to -f fails read with *cliOpError (exit 1).
 	if code, _, _ := h.run("build", "-f", existingDir); code != 1 {
 		t.Fatalf("build -f directory exit = %d, want 1", code)
 	}
-	// Broken stdin reader on -f - returns *cliOpError (exit 1).
 	brokenInEnv := h.env
 	brokenInEnv.stdin = failingReader{err: errBrokenStdin}
 	if errIn := executeForTypedError(t, brokenInEnv, "build", "-f", "-"); !errors.Is(errIn, errBrokenStdin) {
 		t.Fatalf("broken stdin build err = %v, want errBrokenStdin", errIn)
 	}
-	// Malformed JSON on disk -f <file> exits 2 (usageErrBuildSpec).
 	badSpecDisk := filepath.Join(h.rootDir, "bad-spec.json")
 	if err := os.WriteFile(badSpecDisk, []byte(`{"platforms":`), 0o644); err != nil {
 		t.Fatal(err)
@@ -732,7 +1031,6 @@ func TestOperationalFaultMatrixExit1(t *testing.T) {
 	if code, _, _ := h.run("build", "-f", badSpecDisk); code != 2 {
 		t.Fatalf("malformed disk build spec exit = %d, want 2", code)
 	}
-	// Oversized (>16 MiB) build spec on disk (via Truncate) and on stdin (-f -) both exit 2!
 	hugeSpecDisk := filepath.Join(h.rootDir, "huge-spec.json")
 	if err := os.WriteFile(hugeSpecDisk, []byte("{}"), 0o644); err != nil {
 		t.Fatal(err)
@@ -771,8 +1069,10 @@ func TestOperationalFaultMatrixExit1(t *testing.T) {
 		{"load", filepath.Join(h.rootDir, "no-such-archive.tar"), "-w", storeDir},
 		{"save", "sha256:" + strings.Repeat("f", 64), filepath.Join(h.rootDir, "save-fail"), "-w", storeDir},
 		{"save", host + "/fault/missing:v1", filepath.Join(h.rootDir, "save-fail-tag"), "-w", storeDir},
+		{"save", "--archive", host + "/fault/collide:v1", filepath.Join(fileNotDir, "sub", "out.tar.gz"), "-w", storeDir},
 		{"layout", "verify", filepath.Join(h.rootDir, "no-such-layout")},
 		{"push", "./no-such-layout", host + "/fault/nope:v1"},
+		{"push", "./no-such-archive.tar.gz", host + "/fault/nope:v1", "--from", "source"},
 		{"push", "sha256:" + strings.Repeat("f", 64), host + "/fault/nope:v1", "-w", storeDir},
 		{"carriers", host + "/fault/missing:v1"},
 		{"commit", host + "/fault/missing:v1", "--upper", "no-upper", "-w", storeDir},
@@ -780,6 +1080,8 @@ func TestOperationalFaultMatrixExit1(t *testing.T) {
 		{"rm", "upper", "../bad-upper", "-w", storeDir},
 		{"build", "--platform", "linux/amd64", "--base", "./no-such-base-layout"},
 		{"build", "--platform", "linux/amd64", "--base", filepath.Join(h.rootDir, "nonexistent-abs-layout")},
+		{"build", "--platform", "linux/amd64", "--base-layout", "no-such-archive.tar.zst"},
+		{"build", "--platform", "linux/amd64", "--layer", layer2, "--archive", filepath.Join(fileNotDir, "sub", "out.tar.gz")},
 		{"build", "--platform", "linux/amd64", "--layer", "./no-such-layer-dir"},
 		{"build", "--platform", "linux/amd64", "--layer", layer2, "--env", "DIFF=1", "--push", host + "/fault/collide:v1"},
 		{"build", "--platform", "linux/amd64", "--layer", layer2, "--load", "-w", fileNotDir},
@@ -819,20 +1121,134 @@ func TestOperationalFaultMatrixExit1(t *testing.T) {
 	if code, _, errOut := h.run("pull", host+"/fault/collide:v1", "-w", corruptIdxStore); code != 0 {
 		t.Fatalf("pull into corruptIdxStore: %s", errOut)
 	}
+	ociBlobsTier := filepath.Join(corruptIdxStore, "oci", "blobs")
+	if err := os.RemoveAll(ociBlobsTier); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ociBlobsTier, []byte("not-a-dir"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, _ := h.run("rm", "all", "--gc", "-w", corruptIdxStore); code != 1 {
+		t.Fatalf("rm all --gc onto non-dir oci/blobs tier exit = %d, want 1", code)
+	}
+	if code, refsAfterRmAll, errOut := h.run("ls", "refs", "-w", corruptIdxStore, "--json"); code != 0 || strings.TrimSpace(refsAfterRmAll) != "[]" {
+		t.Fatalf("expected RemoveAll to sever refs before GC failed at cmd_store.go:821: code=%d out=%s err=%s", code, refsAfterRmAll, errOut)
+	}
+	if err := os.Remove(ociBlobsTier); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(corruptIdxStore, "oci", "index.json"), []byte("{corrupt"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if code, _, _ := h.run("build", "--platform", "linux/amd64", "--layer", layer2, "--load", "-w", corruptIdxStore); code != 1 {
 		t.Fatalf("build --load onto corrupt oci/index.json exit = %d, want 1", code)
 	}
-	if err := os.RemoveAll(filepath.Join(corruptIdxStore, "exports")); err != nil {
+
+	// Corrupt current-version pando rows across localimages, uppers, and mounts
+	// during the 4-section `ocifs ls` summary surface ErrCorruptBookkeeping (exit 1).
+	for _, tc := range []struct {
+		keyspace string
+		key      []byte
+		val      []byte
+	}{
+		{keyspace: "localimages", key: []byte("sha256\x00" + strings.Repeat("a", 64)), val: []byte{1}},
+		{keyspace: "uppers", key: []byte("u1"), val: []byte("not-a-digest")},
+		{keyspace: "mounts", key: []byte("m1"), val: []byte{1}},
+	} {
+		sDir := filepath.Join(h.rootDir, "corrupt-bk-"+tc.keyspace)
+		if code, _, errOut := h.run("ls", "-w", sDir); code != 0 {
+			t.Fatalf("init %s store: %s", tc.keyspace, errOut)
+		}
+		db, derr := pando.Open(filepath.Join(sDir, "bookkeeping", "db"), pando.Options{
+			MaxSize:      64 << 20,
+			CrossProcess: &pando.CrossProcessOptions{},
+		})
+		if derr != nil {
+			t.Fatalf("pando.Open(%s): %v", tc.keyspace, derr)
+		}
+		uerr := db.Update(t.Context(), func(tx *pando.Tx) error {
+			ks, terr := tx.Tree(tc.keyspace)
+			if terr != nil {
+				return terr
+			}
+			return ks.Put(tc.key, tc.val)
+		})
+		_ = db.Close()
+		if uerr != nil {
+			t.Fatalf("corrupt %s row: %v", tc.keyspace, uerr)
+		}
+		errLs := executeForTypedError(t, h.env, "ls", "-w", sDir)
+		if !errors.Is(errLs, ocifs.ErrCorruptBookkeeping) {
+			t.Fatalf("ls corrupt %s err = %v, want ErrCorruptBookkeeping", tc.keyspace, errLs)
+		}
+		if code, _, _ := h.run("ls", "-w", sDir); code != 1 {
+			t.Fatalf("ls corrupt %s exit = %d, want 1", tc.keyspace, code)
+		}
+	}
+
+	// Concurrent non-replacing stageArchiveFile(replace=false) fails with fs.ErrExist via os.Link
+	// without overwriting a concurrently created destination file or leaking temporary staging files.
+	raceDir := filepath.Join(h.rootDir, "archive-link-race")
+	if err := os.MkdirAll(raceDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(corruptIdxStore, "exports"), []byte("not-a-dir"), 0o644); err != nil {
+	raceTarget := filepath.Join(raceDir, "concurrent.tar.gz")
+	linkRaceErr := stageArchiveFile(raceDir, raceTarget, false, func(w io.Writer) error {
+		if _, werr := io.WriteString(w, "loser-archive-stream"); werr != nil {
+			return werr
+		}
+		return os.WriteFile(raceTarget, []byte("winner-file-contents"), 0o644)
+	})
+	if !errors.Is(linkRaceErr, fs.ErrExist) {
+		t.Fatalf("stageArchiveFile(replace=false) concurrent race err = %v, want fs.ErrExist", linkRaceErr)
+	}
+	if gotWinner, rerr := os.ReadFile(raceTarget); rerr != nil || string(gotWinner) != "winner-file-contents" {
+		t.Fatalf("concurrent winner file = (%q, %v), want 'winner-file-contents'", gotWinner, rerr)
+	}
+	raceEntries, err := os.ReadDir(raceDir)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if code, _, _ := h.run("rm", "all", "--gc", "-w", corruptIdxStore); code != 1 {
-		t.Fatalf("rm all --gc onto non-dir exports tier exit = %d, want 1", code)
+	if len(raceEntries) != 1 || raceEntries[0].Name() != "concurrent.tar.gz" {
+		t.Fatalf("stageArchiveFile leaked staging files in %s: %v", raceDir, raceEntries)
+	}
+
+	// Non-ErrExist os.Link error returns *cliOpError{op: "commit archive"} and removes temp file.
+	missingSubTarget := filepath.Join(raceDir, "missing-subdir", "out.tar.gz")
+	otherLinkErr := stageArchiveFile(raceDir, missingSubTarget, false, func(w io.Writer) error {
+		_, werr := io.WriteString(w, "payload")
+		return werr
+	})
+	var linkOpErr *cliOpError
+	if !errors.As(otherLinkErr, &linkOpErr) || linkOpErr.op != "commit archive" {
+		t.Fatalf("non-ErrExist stageArchiveFile(replace=false) err = %v (%T), want *cliOpError(commit archive)", otherLinkErr, otherLinkErr)
+	}
+	if afterEntries, rerr := os.ReadDir(raceDir); rerr != nil || len(afterEntries) != 1 {
+		t.Fatalf("non-ErrExist stageArchiveFile leaked temp file: %v (%v)", afterEntries, rerr)
+	}
+
+	// Replacing stageArchiveFile(replace=true) onto an existing directory fails os.Rename with
+	// *cliOpError{op: "commit archive"} and cleans up the staged temporary file.
+	existingOutDir := filepath.Join(raceDir, "existing-dir-target")
+	if err := os.MkdirAll(existingOutDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	renameDirErr := executeForTypedError(t, h.env, "archive", host+"/fault/collide:v1", "-o", existingOutDir, "-w", storeDir)
+	var renameOpErr *cliOpError
+	if !errors.As(renameDirErr, &renameOpErr) || renameOpErr.op != "commit archive" {
+		t.Fatalf("archive -o existingDir err = %v (%T), want *cliOpError(commit archive)", renameDirErr, renameDirErr)
+	}
+
+	// Overlong non-reference path component triggers non-ErrNotExist OS path failure in auto-detection
+	// on Unix (`ENAMETOOLONG`) and fails closed with exit 1 under both `push` and `build --base`.
+	if runtime.GOOS != "windows" {
+		overlongSeg := strings.Repeat("x", 300)
+		if code, _, _ := h.run("push", overlongSeg, host+"/fault/overlong:v1"); code != 1 {
+			t.Fatalf("push overlong path exit = %d, want 1", code)
+		}
+		if code, _, _ := h.run("build", "--platform", "linux/amd64", "--base", overlongSeg); code != 1 {
+			t.Fatalf("build --base overlong path exit = %d, want 1", code)
+		}
 	}
 
 	// Store-mode push ErrTagTaken refusal when destination tag points to a different digest,
@@ -847,7 +1263,6 @@ func TestOperationalFaultMatrixExit1(t *testing.T) {
 		t.Fatalf("store-mode colliding push err = %v, want ErrTagTaken", errStoreCollide)
 	}
 
-	// Canceled context across ls sections, rm image, rm all, and gc returns exit 1 cleanly.
 	cctx, cancelOps := context.WithCancel(t.Context())
 	cancelOps()
 	for _, cancelArgs := range [][]string{
@@ -873,8 +1288,6 @@ func TestOperationalFaultMatrixExit1(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Attach a malformed Sigstore bundle referrer (2 layers instead of 1 -> ErrRejectedCarrier)
-	// and a valid Sigstore bundle referrer, setting ConfigMediaType so the OCI 1.1 referrers index sets artifactType.
 	const bundleMT = types.MediaType("application/vnd.dev.sigstore.bundle.v0.3+json")
 	badBundleBase := mutate.ConfigMediaType(mutate.MediaType(empty.Image, types.OCIManifestSchema1), bundleMT)
 	badBundleImg, err := mutate.Append(badBundleBase,
@@ -970,7 +1383,6 @@ func TestOperationalFaultMatrixExit1(t *testing.T) {
 	if len(carJSON.Rejected) != 1 || len(carJSON.Carriers) != 2 {
 		t.Fatalf("carriers JSON = %+v, want 1 rejected and 2 valid carriers", carJSON)
 	}
-	// Also exercise human table output and digest-reference / --digest entry modes on carriers.
 	codeHumanCar, outHumanCar, errHumanCar := h.run("carriers", repo.Name()+"@"+subjDigest.String())
 	if codeHumanCar != 0 || !strings.Contains(outHumanCar, "sigstore-bundle") || !strings.Contains(outHumanCar, "simple-signing") || !strings.Contains(errHumanCar, "warning:") {
 		t.Fatalf("carriers human: code=%d out=%q err=%q", codeHumanCar, outHumanCar, errHumanCar)

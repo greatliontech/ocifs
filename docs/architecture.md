@@ -1,19 +1,20 @@
 # `ocifs` Architecture
 
-This document explains how `ocifs` is structured, why it is split into two Go modules, how its local store achieves crash safety and cross-process concurrency, and how OCI layers flow from registries through verification, export, live filesystem projection, and commit.
+This document explains how `ocifs` is structured, why it is split into three Go modules, how its local store achieves crash safety and cross-process concurrency, and how OCI layers flow from registries through verification, export, live filesystem projection, and commit.
 
 Normative behavioral contracts, error semantics, and invariants live under [`docs/specs/`](specs/api.md).
 
 ## Module Boundaries and Package DAG
 
-`ocifs` ships as two Go modules in one repository:
+`ocifs` ships as three Go modules in one repository:
 
 - **`github.com/greatliontech/ocifs`** (root `go.mod`): pure Go OCI store, stateless registry client, acquisition, verification seam, signature carrier discovery, verified export, daemon archiving, deterministic multi-platform image building, OCI layout reading and writing, symmetric local archive/index ingestion and export, read-only store inspection, credential resolution, garbage collection, and upper commit. CI enforces that root `go.mod` and `go.sum` never depend on `go-fuse`, `fskit-go`, `projfs-go`, `purego`, `cobra`, `pflag`, or `go-winio`.
-- **`github.com/greatliontech/ocifs/mount`** (`mount/go.mod`): live filesystem projection backends (`FUSE` on Linux, `FSKit` on macOS, `ProjFS` on Windows `amd64`), mount lifecycle orchestration, and the `ocifs` and `ocifs-fskit` CLI binaries.
+- **`github.com/greatliontech/ocifs/mount`** (`mount/go.mod`): live filesystem projection backends (`FUSE` on Linux, `FSKit` on macOS, `ProjFS` on Windows `amd64`), mount lifecycle orchestration, and the `ocifs-fskit` macOS app-extension binary (`mount/cmd/ocifs-fskit`). CI enforces that `mount/go.mod` and `mount/go.sum` never depend on CLI libraries (`cobra`, `pflag`, `mousetrap`).
+- **`github.com/greatliontech/ocifs/cmd/ocifs`** (`cmd/ocifs/go.mod`): standalone leaf `ocifs` command-line interface consuming only `ocifs` and `ocifs/mount` domain surfaces (`TestLawZeroThirdPartyRegistryClientImportsInProductionCLI` enforces zero `go-containerregistry` imports in non-test CLI code).
 
 ```mermaid
 flowchart TD
-    CLI["mount/cmd/ocifs"] --> MOUNT["github.com/greatliontech/ocifs/mount"]
+    CLI["cmd/ocifs (github.com/greatliontech/ocifs/cmd/ocifs)"] --> MOUNT["github.com/greatliontech/ocifs/mount"]
     CLI --> OCIFS["github.com/greatliontech/ocifs"]
     APPEX["mount/cmd/ocifs-fskit (macOS appex)"] --> FSKIT["mount/internal/fskitfs (macOS FSKit)"]
     MOUNT -. "mount -F -t OcifsFS" .-> APPEX
@@ -63,7 +64,7 @@ flowchart TD
 
 | Package | Role |
 | :--- | :--- |
-| `ocifs` (root) | Public facade: owned OCI domain types (`Digest`, `Platform`, `Reference`, `ConfigFile`, `AuthConfig`, `Keychain`, `LocalRef`, `SourceKind`) and structured error surface (`Error`, `ReferenceError`, `PlatformError`, `StoreError`, `InUseError`, `PolicyError`, `GoneError`, `ArtifactError`, `AuthError`, `TagTakenError`, `CarrierError`, `BuildError`, `RegistryError`, `VerificationError`, `IntegrityError`, `UpperBaseError`, `ExportError`, `LayerError`, `UpperError`, `ProjectionError`, and immutable sentinels), store construction (`New`), stateless `Registry` (`NewRegistry`, `Resolve`, `ListTags`, `Push`, `DiscoverCarriers`), `Pull`, `Resolve`, `Export`, `Hold`, `GC`, `Remove*`, store inspection (`Refs`, `LocalImages`, `Uppers`, `Mounts`, `MountStatus`), `Commit`, `BuildIndex`, `DetectSource` / `ReadSource` / `ReadLayout` / `Index.WriteLayout` / `Index.WriteArchive`, `Load` / `LoadIndex` / `Index` / `Image.Index`, and `NewKeychain` / ambient auth (`authn.go`). |
+| `ocifs` (root) | Public facade: owned OCI domain types (`Digest`, `Platform`, `Reference`, `ConfigFile`, `AuthConfig`, `Keychain`, `LocalRef`, `SourceKind`) and structured error surface (`Error`, `ReferenceError`, `PlatformError`, `StoreError`, `InUseError`, `PolicyError`, `GoneError`, `ArtifactError`, `AuthError`, `TagTakenError`, `CarrierError`, `BuildError`, `RegistryError`, `VerificationError`, `IntegrityError`, `UpperBaseError`, `ExportError`, `LayerError`, `UpperError`, `ProjectionError`, and immutable sentinels), store construction (`New`), stateless `Registry` (`NewRegistry`, `Resolve`, `ListTags`, `Push`, `DiscoverCarriers`), `Pull`, `Resolve`, `Export`, `Hold`, `GC`, `Remove*`, store inspection (`Refs`, `LocalImages`, `Uppers`, `Mounts`, `MountStatus`), `Commit`, `BuildIndex` (`BuildSpec.ValidateConfig`), `DetectSource` / `ReadSource` / `ReadLayout` / `Index.Platforms` / `Index.Manifests` / `Index.ConfigFile` / `Index.WriteLayout` / `Index.WriteArchive`, `Load` / `LoadIndex` / `Index` (`IndexWithPlatform`) / `Image.Index`, and `NewKeychain` / ambient auth (`authn.go`). |
 | `internal/oci` | Leaf OCI domain kernel: value types (`Digest`, `Platform`, `Reference`, `ConfigFile`, `AuthConfig`, `Keychain`), strict reference/repository/digest/platform parsers and `LocalRef`, structured `Error` / `ReferenceError` / `PlatformError` types, and internal `go-containerregistry` conversion and keychain adapters keeping third-party types out of public APIs. |
 | `internal/atomicfile` | Atomic temp-write, `Sync`, and non-replacing publish (`WriteNew`) or atomic replace helpers. |
 | `internal/cas` | Content-addressed blob store keyed by digest (`blobs/<algo>/<hex>`), verifying SHA-256 on ingest. |
@@ -72,11 +73,12 @@ flowchart TD
 | `internal/upper` | Overlayfs-inspired writable upper directory dialect (`.wh.<name>`, `.wh..wh..opq`, xattr overrides for unprivileged ownership, mode, and special bits, and stand-ins for kinds kernels cannot carry user xattrs on). |
 | `internal/projection` | Platform-independent read-only projection (`Projection`) with capability-driven omission/alteration reporting (`Report`), plus the writable merged write engine (`Merged`). |
 | `internal/commit` | Diffs a writable upper against its base `layer.View` and emits a canonical, deterministic OCI diff layer tar stream. |
-| `internal/store` | Crash-safe local store: OCI layout management, `pando` bookkeeping, `oslock` claim locks, structured store/policy/in-use/gone/artifact errors (`StoreError`, `InUseError`, `PolicyError`, `GoneError`, `ArtifactError`) and sanitized `RegistryError` wrapping, per-call `RequestOptions` (`ImageWithOptions`, `ResolveWithOptions`), platform selection, `ReadVerifiedSource` / `Load` / `LoadIndex` / `ReadIndex`, read-only store inspection (`Refs`, `LocalImages`, `Uppers`, `Mounts`, `MountStatus`), `ExportVerified`, `Archive`, `CommitUpper`, and mark/condemn/sweep GC. |
+| `internal/store` | Crash-safe local store: OCI layout management, `pando` bookkeeping, `oslock` claim locks, structured store/policy/in-use/gone/artifact errors (`StoreError`, `InUseError`, `PolicyError`, `GoneError`, `ArtifactError`) and sanitized `RegistryError` wrapping, per-call `RequestOptions` (`ImageWithOptions`, `ResolveWithOptions`), platform selection, `ReadVerifiedSource` / `Load` / `LoadIndex` / `ReadIndex` / `ReadIndexForPlatform`, read-only store inspection (`Refs`, `LocalImages`, `Uppers`, `Mounts`, `MountStatus`), `ExportVerified`, `Archive`, `CommitUpper`, and mark/condemn/sweep GC. |
 | `mount` | Public mount orchestration (`Mount`, `ImageMount`, `ReportOf`), structured mount error surface (`Error`, `MountError`, and immutable sentinels), mount registration, upper arbitration, and platform dispatch (`mount_linux.go`, `mount_darwin.go`, `mount_windows.go`, `mount_other.go`). |
 | `mount/internal/fusefs` | Linux FUSE server (`go-fuse/v2`) for read-only and writable projections, including dynamic path tracking via `go-fuse` parent chains and weak inode registries. |
 | `mount/internal/fskitfs` | macOS FSKit volume and `FileSystem` implementation hosted inside the sandboxed appex (`mount/cmd/ocifs-fskit` and `packaging/darwin/`). |
 | `mount/internal/projfsfs` | Windows `amd64` Projected File System provider (`projfs-go`), NTFS name validation (`ValidName`), and unmount tombstone cleanup. |
+| `cmd/ocifs` | Standalone leaf CLI module (`github.com/greatliontech/ocifs/cmd/ocifs`): persistent per-user workdir resolution, human and `--json` output presentation, exit-code classification (`0` / `1` / `2`), and subcommands across store lifecycle (`pull`, `resolve`, `load`, `save`, `ls`, `rm`, `gc`), filesystem projection (`export`, `archive`, `mount`, `report`, `commit`), and containerless building, layout verification, and remote registries (`build`, `layout verify`, `push`, `tags`, `carriers`, `version`, `completion`). |
 
 ## On-Disk Store Layout
 

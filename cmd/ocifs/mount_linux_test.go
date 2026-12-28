@@ -22,20 +22,52 @@ import (
 const errStdoutClosed cliError = "stdout closed"
 
 type syncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
+	mu       sync.Mutex
+	buf      bytes.Buffer
+	notifyCh chan struct{}
 }
 
 func (s *syncBuffer) Write(p []byte) (int, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.buf.Write(p)
+	n, err := s.buf.Write(p)
+	ch := s.notifyCh
+	s.notifyCh = nil
+	s.mu.Unlock()
+	if ch != nil {
+		close(ch)
+	}
+	return n, err
 }
 
 func (s *syncBuffer) String() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.buf.String()
+}
+
+func (s *syncBuffer) waitContains(t *testing.T, substr string, timeout time.Duration) string {
+	t.Helper()
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	for {
+		s.mu.Lock()
+		cur := s.buf.String()
+		if strings.Contains(cur, substr) {
+			s.mu.Unlock()
+			return cur
+		}
+		if s.notifyCh == nil {
+			s.notifyCh = make(chan struct{})
+		}
+		ch := s.notifyCh
+		s.mu.Unlock()
+		select {
+		case <-ch:
+		case <-deadline.C:
+			t.Fatalf("timed out waiting for %q in stderr (got %q)", substr, s.String())
+			return ""
+		}
+	}
 }
 
 func skipIfMutationCampaign(t *testing.T) {
@@ -418,31 +450,37 @@ func TestLinuxMountInProcessSignalAndBrokenStdout(t *testing.T) {
 		t.Fatalf("in-process report human: code=%d out=%s", code, out)
 	}
 
-	// Hold an open file inside storeMnt while sending the 1st signal so unmountWithRetry hits EBUSY,
-	// stays in the serving loop without exhausting signal handling, and succeeds on the 2nd signal!
+	// Hold an open file inside storeMnt while sending SIGINT (and a second SIGTERM while still busy)
+	// so unmountWithRetry hits EBUSY, emits the busy-unmount warning, keeps serving, and unmounts
+	// automatically once busyFile closes.
 	busyFile, err := os.Open(filepath.Join(storeMnt, "hello.txt"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	sigs <- syscall.SIGINT
+	inprocStderr.waitContains(t, "(retrying until idle)", 10*time.Second)
+	sigs <- syscall.SIGTERM
+	if b, rerr := os.ReadFile(filepath.Join(storeMnt, "hello.txt")); rerr != nil || string(b) != "world" {
+		_ = busyFile.Close()
+		t.Fatalf("mount stopped serving reads while busy: %q, %v", b, rerr)
+	}
 	select {
 	case code := <-doneCh:
 		_ = busyFile.Close()
 		t.Fatalf("mount unexpectedly exited (%d) while busy file was open", code)
-	case <-time.After(3 * time.Second):
+	default:
 	}
 	if err := busyFile.Close(); err != nil {
 		t.Fatal(err)
 	}
 
-	sigs <- syscall.SIGTERM
 	select {
 	case code := <-doneCh:
 		if code != 0 {
 			t.Fatalf("in-process mount exit = %d, want 0 (stderr=%s)", code, inprocStderr.String())
 		}
 	case <-time.After(15 * time.Second):
-		t.Fatal("in-process mount did not exit after 2nd signal")
+		t.Fatal("in-process mount did not exit automatically after busy file closed")
 	}
 	close(sigs)
 
@@ -464,6 +502,7 @@ func TestLinuxMountInProcessSignalAndBrokenStdout(t *testing.T) {
 		doneCh2 <- runCLI(mountCtx2, env2, []string{
 			"mount", refStr,
 			"-w", storeDir,
+			"--policy", "never",
 			"--upper", "named-u1",
 			"--json",
 		})
@@ -711,5 +750,114 @@ func TestLinuxDeadMountInspectPreservesAndGCReclaims(t *testing.T) {
 	}
 	if _, err := os.Stat(deadLockB); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("rm all --gc left lock file %s: %v", deadLockB, err)
+	}
+}
+
+// TestLinuxMountBusyOpenDirAutoRetryOnSIGINTAndCancel holds an open directory
+// file descriptor inside the active FUSE mountpoint while triggering one-shot
+// SIGINT and context cancellation respectively, verifying that `ocifs mount`
+// emits a busy-unmount warning to stderr, keeps serving file and directory
+// reads while busy, and unmounts automatically with exit code 0 as soon as the
+// open directory descriptor is closed.
+func TestLinuxMountBusyOpenDirAutoRetryOnSIGINTAndCancel(t *testing.T) {
+	skipIfMutationCampaign(t)
+
+	srv, host := startLoopbackRegistry(t)
+	refStr := host + "/linux/busy-dir:v1"
+	pushSyntheticImage(t, refStr, "linux", "amd64", []tarEntrySpec{
+		{name: "dir", typeflag: tar.TypeDir, mode: 0o755},
+		{name: "dir/inside.txt", typeflag: tar.TypeReg, mode: 0o644, body: "still-serving"},
+	})
+
+	h := newHarness(t)
+	h.env.transport = srv.Client().Transport
+	storeDir := filepath.Join(h.rootDir, "busy-dir-store")
+
+	for _, trigger := range []string{"sigint", "cancel"} {
+		t.Run(trigger, func(t *testing.T) {
+			mountCtx, cancelMount := context.WithCancel(t.Context())
+			defer cancelMount()
+
+			sigs := make(chan os.Signal, 1)
+			readyR, readyW, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer readyR.Close()
+
+			var stderrBuf syncBuffer
+			env := h.env
+			env.stdout = readyW
+			env.stderr = &stderrBuf
+			env.sigCh = sigs
+
+			doneCh := make(chan int, 1)
+			go func() {
+				doneCh <- runCLI(mountCtx, env, []string{
+					"mount", refStr,
+					"-w", storeDir,
+					"--id", "busy-" + trigger,
+				})
+				_ = readyW.Close()
+			}()
+
+			line, err := bufio.NewReader(readyR).ReadString('\n')
+			if err != nil {
+				t.Fatalf("mount ready read: %v (stderr=%s)", err, stderrBuf.String())
+			}
+			mnt := strings.TrimSuffix(line, "\n")
+			registerUnmountCleanup(t, mnt, nil)
+
+			// Hold an open directory descriptor inside the active FUSE mountpoint.
+			openDir, err := os.Open(filepath.Join(mnt, "dir"))
+			if err != nil {
+				t.Fatalf("open mounted directory: %v", err)
+			}
+			defer openDir.Close()
+
+			if trigger == "sigint" {
+				sigs <- syscall.SIGINT
+			} else {
+				cancelMount()
+			}
+
+			warned := stderrBuf.waitContains(t, "(retrying until idle)", 10*time.Second)
+			if !strings.Contains(warned, "ocifs: warning: unmount "+mnt+": ") {
+				t.Fatalf("unexpected busy unmount warning: %q", warned)
+			}
+
+			// Mount continues serving both directory enumeration and regular file reads while busy!
+			names, err := openDir.Readdirnames(-1)
+			if err != nil || len(names) != 1 || names[0] != "inside.txt" {
+				t.Fatalf("Readdirnames while busy = (%v, %v), want [inside.txt]", names, err)
+			}
+			body, err := os.ReadFile(filepath.Join(mnt, "dir", "inside.txt"))
+			if err != nil || string(body) != "still-serving" {
+				t.Fatalf("ReadFile while busy = (%q, %v), want still-serving", body, err)
+			}
+			select {
+			case code := <-doneCh:
+				t.Fatalf("mount exited early (%d) while open directory fd was held", code)
+			default:
+			}
+
+			// Closing the open directory fd lets the periodic retry ticker unmount cleanly without a 2nd signal.
+			if err := openDir.Close(); err != nil {
+				t.Fatalf("close openDir: %v", err)
+			}
+			select {
+			case code := <-doneCh:
+				if code != 0 {
+					t.Fatalf("mount exit = %d, want 0 (stderr=%s)", code, stderrBuf.String())
+				}
+			case <-time.After(15 * time.Second):
+				t.Fatal("mount did not unmount automatically after open directory fd closed")
+			}
+
+			codeLs, lsOut, _ := h.run("ls", "mounts", "-w", storeDir, "--json")
+			if codeLs != 0 || strings.TrimSpace(lsOut) != "[]" {
+				t.Fatalf("mount row not deregistered after auto-retry unmount: %s", lsOut)
+			}
+		})
 	}
 }

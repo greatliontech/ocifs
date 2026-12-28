@@ -1,12 +1,10 @@
 package main
 
 import (
-	"net"
 	"strconv"
 	"strings"
 
-	"github.com/google/go-containerregistry/pkg/name"
-	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/greatliontech/ocifs"
 	"github.com/spf13/cobra"
 )
 
@@ -175,44 +173,18 @@ func requireNonEmpty(raw, label string) error {
 	return nil
 }
 
-func validPlatformSegment(s string) bool {
-	if s == "" {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		isLower := c >= 'a' && c <= 'z'
-		isDigit := c >= '0' && c <= '9'
-		if !isLower && !isDigit && c != '_' && c != '-' {
-			return false
-		}
-	}
-	return true
-}
-
-func parsePlatformValue(raw, flagName string) (v1.Platform, error) {
+func parsePlatformValue(raw, flagName string) (ocifs.Platform, error) {
 	if strings.TrimSpace(raw) == "" {
-		return v1.Platform{}, &cliUsageError{kind: usageErrEmptyValue, flag: flagName}
+		return ocifs.Platform{}, &cliUsageError{kind: usageErrEmptyValue, flag: flagName}
 	}
-	parts := strings.Split(raw, "/")
-	if len(parts) != 2 && len(parts) != 3 {
-		return v1.Platform{}, &cliUsageError{kind: usageErrInvalidPlatform, flag: flagName, value: raw}
+	p, err := ocifs.ParsePlatform(raw)
+	if err != nil {
+		return ocifs.Platform{}, &cliUsageError{kind: usageErrInvalidPlatform, flag: flagName, value: raw, err: err}
 	}
-	osName, arch := parts[0], parts[1]
-	var variant string
-	if len(parts) == 3 {
-		variant = parts[2]
-		if !validPlatformSegment(variant) {
-			return v1.Platform{}, &cliUsageError{kind: usageErrInvalidPlatform, flag: flagName, value: raw}
-		}
-	}
-	if !validPlatformSegment(osName) || !validPlatformSegment(arch) {
-		return v1.Platform{}, &cliUsageError{kind: usageErrInvalidPlatform, flag: flagName, value: raw}
-	}
-	return v1.Platform{OS: osName, Architecture: arch, Variant: variant}, nil
+	return p, nil
 }
 
-func parseOptionalPlatformFlag(cmd *cobra.Command, raw string) (*v1.Platform, error) {
+func parseOptionalPlatformFlag(cmd *cobra.Command, raw string) (*ocifs.Platform, error) {
 	if !cmd.Flags().Changed("platform") {
 		return nil, nil
 	}
@@ -221,16 +193,6 @@ func parseOptionalPlatformFlag(cmd *cobra.Command, raw string) (*v1.Platform, er
 		return nil, err
 	}
 	return &p, nil
-}
-
-func formatPlatform(p v1.Platform) string {
-	if p.OS == "" && p.Architecture == "" {
-		return ""
-	}
-	if p.Variant != "" {
-		return p.OS + "/" + p.Architecture + "/" + p.Variant
-	}
-	return p.OS + "/" + p.Architecture
 }
 
 func parseKeyValue(raw, flagName string) (string, string, error) {
@@ -249,67 +211,24 @@ func parseEnvKeyValue(raw, flagName string) error {
 	return nil
 }
 
-func isLowerHexLen(s string, wantLen int) bool {
-	if len(s) != wantLen {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-			return false
-		}
-	}
-	return true
-}
-
-func parseSHA256Hash(raw string) (v1.Hash, bool) {
-	const prefix = "sha256:"
-	if !strings.HasPrefix(raw, prefix) {
-		return v1.Hash{}, false
-	}
-	hexPart := raw[len(prefix):]
-	if !isLowerHexLen(hexPart, 64) {
-		return v1.Hash{}, false
-	}
-	return v1.Hash{Algorithm: "sha256", Hex: hexPart}, true
-}
-
-func parseDigestFlag(raw, flagName string) (v1.Hash, error) {
+func parseDigestFlag(raw, flagName string) (ocifs.Digest, error) {
 	if strings.TrimSpace(raw) == "" {
-		return v1.Hash{}, &cliUsageError{kind: usageErrEmptyValue, flag: flagName}
+		return ocifs.Digest{}, &cliUsageError{kind: usageErrEmptyValue, flag: flagName}
 	}
-	h, ok := parseSHA256Hash(raw)
-	if !ok {
-		return v1.Hash{}, &cliUsageError{kind: usageErrInvalidDigest, flag: flagName, value: raw}
+	d, err := ocifs.ParseDigest(raw)
+	if err != nil {
+		return ocifs.Digest{}, &cliUsageError{kind: usageErrInvalidDigest, flag: flagName, value: raw, err: err}
 	}
-	return h, nil
+	return d, nil
 }
 
-func isLocalRegistryHost(registry string) bool {
-	host := strings.TrimSpace(registry)
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		host = h
-	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
-		host = host[1 : len(host)-1]
+func parseBareOrLocalDigest(raw string) (ocifs.Digest, bool) {
+	if d, err := ocifs.ParseDigest(raw); err == nil {
+		return d, true
 	}
-	host = strings.TrimRight(host, ".")
-	return strings.EqualFold(host, "ocifs.local")
-}
-
-func parseBareOrLocalDigest(raw string) (v1.Hash, bool) {
-	if h, ok := parseSHA256Hash(raw); ok {
-		return h, true
+	ref, err := ocifs.ParseDigestReference(raw)
+	if err != nil || !ref.IsLocal() {
+		return ocifs.Digest{}, false
 	}
-	d, err := name.NewDigest(raw, name.StrictValidation)
-	if err != nil || !isLocalRegistryHost(d.Context().RegistryStr()) {
-		return v1.Hash{}, false
-	}
-	return parseSHA256Hash(d.DigestStr())
-}
-
-func hashString(h v1.Hash) string {
-	if h == (v1.Hash{}) {
-		return ""
-	}
-	return h.String()
+	return ref.Digest(), true
 }

@@ -7,10 +7,18 @@ tasks:
     silent: true
 
   test:
-    desc: Run tests in both ocifs and ocifs/mount
+    desc: Run tests across ocifs, ocifs/mount, and ocifs/cmd/ocifs
+    env:
+      RAPID_NOFAILFILE: "1"
     cmds:
       - GOWORK=off go test -cover ./...
       - go -C mount test -cover ./...
+      - go -C cmd/ocifs test -cover ./...
+    silent: true
+
+  install:
+    desc: Install the ocifs CLI binary
+    cmd: go -C cmd/ocifs install -trimpath .
     silent: true
 
   mutate:

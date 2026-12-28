@@ -1,10 +1,13 @@
 package main
 
 import (
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"testing"
 	"unicode"
@@ -22,6 +25,43 @@ func collectCommandPaths(cmd *cobra.Command, prefix []string) [][]string {
 		out = append(out, collectCommandPaths(sub, next)...)
 	}
 	return out
+}
+
+// TestLawZeroThirdPartyRegistryClientImportsInProductionCLI mechanically
+// verifies via go/ast that zero non-test cmd/ocifs/*.go files import
+// github.com/google/go-containerregistry.
+func TestLawZeroThirdPartyRegistryClientImportsInProductionCLI(t *testing.T) {
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatalf("read cmd/ocifs dir: %v", err)
+	}
+	fset := token.NewFileSet()
+	scanned := 0
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		scanned++
+		f, err := parser.ParseFile(fset, name, nil, parser.ImportsOnly)
+		if err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+		for _, imp := range f.Imports {
+			pkgPath, err := strconv.Unquote(imp.Path.Value)
+			if err != nil {
+				t.Fatalf("%s: unquote import %s: %v", name, imp.Path.Value, err)
+			}
+			if pkgPath == "github.com/google/go-containerregistry" ||
+				strings.HasPrefix(pkgPath, "github.com/google/go-containerregistry/") {
+				pos := fset.Position(imp.Pos())
+				t.Fatalf("%s:%d: forbidden go-containerregistry import %q in non-test CLI file", name, pos.Line, pkgPath)
+			}
+		}
+	}
+	if scanned < 7 {
+		t.Fatalf("expected >=7 non-test CLI .go files, scanned %d", scanned)
+	}
 }
 
 // TestLawAllCommandsHelpCompletionAndVersionExitsZero walks every subcommand
@@ -132,10 +172,13 @@ func TestLawAllJSONOutputsParseCleanlyWithZeroNullArrays(t *testing.T) {
 	}
 
 	layoutDir := filepath.Join(h.rootDir, "built-layout")
+	builtArchive := filepath.Join(h.rootDir, "built-layout.tar.gz")
 	savedDir := filepath.Join(h.rootDir, "saved-layout")
+	savedArchive := filepath.Join(h.rootDir, "saved-layout.tar.zst")
 	exportDir := filepath.Join(h.rootDir, "exported")
 	archiveFile := filepath.Join(h.rootDir, "image.tar")
 	tagRef := host + "/laws/app:v1"
+	archiveTagRef := host + "/laws/app:v1-archive"
 
 	// Empty store JSON views must emit [] rather than null for every slice.
 	for _, args := range [][]string{
@@ -156,15 +199,16 @@ func TestLawAllJSONOutputsParseCleanlyWithZeroNullArrays(t *testing.T) {
 		assertValidJSONWithoutNulls(t, strings.Join(args, " "), out)
 	}
 
-	// Stateless build + layout + push + tags + carriers with empty home/env
-	// (proving zero store creation when --load is omitted).
+	// Stateless build + layout + archive + push + tags + carriers with empty
+	// home/env (proving zero store creation when --load is omitted).
 	stateless := h.cloneWithEnv(map[string]string{})
 	stateless.env.transport = srv.Client().Transport
 
 	for _, args := range [][]string{
-		{"build", "--platform", "linux/amd64", "--layer", layerDir, "--entrypoint", "/bin/hello", "--layout", layoutDir, "--push", tagRef, "--json"},
+		{"build", "--platform", "linux/amd64", "--layer", layerDir, "--entrypoint", "/bin/hello", "--layout", layoutDir, "--archive", builtArchive, "--push", tagRef, "--json"},
 		{"layout", "verify", layoutDir, "--json"},
 		{"push", layoutDir, tagRef, "--json"},
+		{"push", builtArchive, archiveTagRef, "--json"},
 		{"tags", host + "/laws/app", "--json"},
 		{"carriers", tagRef, "--json"},
 	} {
@@ -175,8 +219,12 @@ func TestLawAllJSONOutputsParseCleanlyWithZeroNullArrays(t *testing.T) {
 		assertValidJSONWithoutNulls(t, strings.Join(args, " "), out)
 	}
 
-	// Store lifecycle JSON commands.
-	code, loadOut, errOut := h.run("load", layoutDir, "-w", storeDir, "--json")
+	// Store lifecycle JSON commands (including single-manifest resolve so
+	// platforms: [] is verified non-null alongside index resolve).
+	singleRef := host + "/laws/single:v1"
+	pushSyntheticImage(t, singleRef, "linux", "amd64", []tarEntrySpec{{name: "only.txt", body: "1"}})
+
+	code, loadOut, errOut := h.run("load", builtArchive, "-w", storeDir, "--json")
 	if code != 0 || errOut != "" {
 		t.Fatalf("load --json: code=%d stderr=%q", code, errOut)
 	}
@@ -184,13 +232,15 @@ func TestLawAllJSONOutputsParseCleanlyWithZeroNullArrays(t *testing.T) {
 	localRef := loadedMap["local_ref"].(string)
 
 	for _, args := range [][]string{
+		{"resolve", singleRef, "-w", storeDir, "--json"},
 		{"resolve", tagRef, "-w", storeDir, "--json"},
 		{"pull", tagRef, "--platform", "linux/amd64", "-w", storeDir, "--json"},
 		{"save", localRef, savedDir, "-w", storeDir, "--json"},
+		{"save", "--archive", "--compression", "zstd", localRef, savedArchive, "-w", storeDir, "--json"},
 		{"export", "--verify", tagRef, exportDir, "--platform", "linux/amd64", "-w", storeDir, "--json"},
 		{"archive", tagRef, "--platform", "linux/amd64", "--format", "oci", "-o", archiveFile, "-w", storeDir, "--json"},
 		{"ls", "-w", storeDir, "--json"},
-		{"rm", "ref", tagRef, "-w", storeDir, "--json"},
+		{"rm", "ref", singleRef, tagRef, "-w", storeDir, "--json"},
 		{"rm", "image", localRef, "-w", storeDir, "--json"},
 		{"gc", "--ignore-grace", "-w", storeDir, "--json"},
 	} {
