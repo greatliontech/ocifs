@@ -12,9 +12,8 @@ import (
 	"testing"
 	"time"
 
-	v1 "github.com/google/go-containerregistry/pkg/v1"
-
 	"github.com/greatliontech/ocifs/internal/layer"
+	"github.com/greatliontech/ocifs/internal/oci"
 	"github.com/greatliontech/ocifs/internal/projection"
 )
 
@@ -39,7 +38,7 @@ func FuzzDecodeLayer(f *testing.F) {
 				PAXRecords: map[string]string{"SCHILY.xattr.user.k": "v"},
 				Xattrs:     map[string]string{"user.old": "val"}, //nolint:staticcheck // legacy round-trip seed
 			},
-			Digest: v1.Hash{Algorithm: "sha256", Hex: "deadbeef"},
+			Digest: oci.Digest{Algorithm: "sha256", Hex: "deadbeef"},
 		},
 		{
 			Header: tar.Header{
@@ -106,7 +105,7 @@ func FuzzDecodeMountRecord(f *testing.F) {
 	f.Add(encodeMountRecord(MountRecord{}))
 	f.Add(encodeMountRecord(MountRecord{
 		Owner:      LivenessIdentity{Pid: 42, StartTime: 999, PidNS: "ns1", BootID: "boot1"},
-		Image:      v1.Hash{Algorithm: "sha256", Hex: "abcd"},
+		Image:      oci.Digest{Algorithm: "sha256", Hex: "abcd"},
 		UpperName:  "up-1",
 		Mountpoint: "/mnt/img",
 		Published:  true,
@@ -148,7 +147,7 @@ func FuzzDecodeOpRecord(f *testing.F) {
 	f.Add(encodeOpRecord(OpRecord{
 		Kind:  opKindExport,
 		Owner: LivenessIdentity{Pid: 123, StartTime: 456, PidNS: "p", BootID: "b"},
-		Pins:  []v1.Hash{{Algorithm: "sha256", Hex: "0123"}},
+		Pins:  []oci.Digest{{Algorithm: "sha256", Hex: "0123"}},
 		Temps: []string{"exports/sha256/.export-1"},
 	}))
 
@@ -256,7 +255,7 @@ func TestBinEncVarintBoundariesAndInterning(t *testing.T) {
 				PAXRecords: map[string]string{"SCHILY.xattr.user.a": "val-a"},
 				Xattrs:     map[string]string{"user.legacy": "val-b"}, //nolint:staticcheck // legacy round-trip
 			},
-			Digest: v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("a", 64)},
+			Digest: oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("a", 64)},
 		},
 	}
 	raw := encodeLayer(in)

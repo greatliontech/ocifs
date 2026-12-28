@@ -11,8 +11,7 @@ import (
 	"strings"
 	"time"
 
-	v1 "github.com/google/go-containerregistry/pkg/v1"
-
+	"github.com/greatliontech/ocifs/internal/oci"
 	"github.com/greatliontech/ocifs/internal/upper"
 )
 
@@ -30,12 +29,12 @@ type writeState struct {
 	w *upper.Writer
 	// content resolves a base entry's digest to its CAS bytes for
 	// copy-up.
-	content func(v1.Hash) (io.ReadCloser, error)
+	content func(oci.Digest) (io.ReadCloser, error)
 }
 
 // NewMergedWritable composes a writable merge: the read kernel plus
 // the dialect writer and the copy-up content source.
-func NewMergedWritable(inner *Projection, upperRoot string, content func(v1.Hash) (io.ReadCloser, error)) (*Merged, error) {
+func NewMergedWritable(inner *Projection, upperRoot string, content func(oci.Digest) (io.ReadCloser, error)) (*Merged, error) {
 	m, err := NewMerged(inner, upperRoot)
 	if err != nil {
 		return nil, err
@@ -256,14 +255,14 @@ func (m *Merged) ensureSpine(p string) ([]string, error) {
 		if ok {
 			if e.Kind != upper.KindDir {
 				m.syncTouchedOnErr(made)
-				return nil, fmt.Errorf("ancestor %q: %w", a, ErrNotDir)
+				return nil, ErrNotDir
 			}
 			continue
 		}
 		ve, ok := m.viewAt(a)
 		if !ok || ve.Kind() != KindDir {
 			m.syncTouchedOnErr(made)
-			return nil, fmt.Errorf("ancestor %q not a presented directory: %w", a, ErrNotFound)
+			return nil, ErrNotFound
 		}
 		h := ve.Header()
 		// Fully formed before the rename — a crashed spine step
@@ -365,7 +364,7 @@ func (m *Merged) copyUpEntry(p string, ve *Entry, limit int64) error {
 	case KindBlockDevice:
 		return w.MakeStandIn(p, upper.KindBlockDev, "", upper.Rdev{Major: uint32(h.Devmajor), Minor: uint32(h.Devminor)}, uint32(h.Mode)&0o7777, h.Uid, h.Gid, mtime, xattrs)
 	}
-	return fmt.Errorf("copy-up of kind %v: %w", ve.Kind(), ErrNotSupported)
+	return ErrNotSupported
 }
 
 // ensureUpper copies a presented entry up if the upper does not
@@ -436,7 +435,7 @@ func (m *Merged) Create(dir *Node, name string, mode uint32) (*Node, *os.File, e
 	}
 	n, ok, err := m.Lookup(dir, name)
 	if err != nil || !ok {
-		return nil, nil, fmt.Errorf("created %q not presented: %w", p, ErrIO)
+		return nil, nil, ErrIO
 	}
 	f, err := os.OpenFile(n.HostPath(), os.O_RDWR, 0)
 	if err != nil {
@@ -477,7 +476,7 @@ func (m *Merged) Mkdir(dir *Node, name string, mode uint32) (*Node, error) {
 	}
 	n, ok, err := m.Lookup(dir, name)
 	if err != nil || !ok {
-		return nil, fmt.Errorf("created %q not presented: %w", p, ErrIO)
+		return nil, ErrIO
 	}
 	return n, nil
 }
@@ -512,7 +511,7 @@ func (m *Merged) Symlink(dir *Node, name, target string) (*Node, error) {
 	}
 	n, ok, err := m.Lookup(dir, name)
 	if err != nil || !ok {
-		return nil, fmt.Errorf("created %q not presented: %w", p, ErrIO)
+		return nil, ErrIO
 	}
 	return n, nil
 }
@@ -685,7 +684,7 @@ func (m *Merged) openWrite(n *Node, limit int64) (*Node, *os.File, error) {
 		e, ok, err := upper.Stat(m.upperRoot, p)
 		if err != nil || !ok {
 			m.syncTouchedOnErr(made, p, path.Dir(p))
-			return nil, nil, fmt.Errorf("truncate %q: %w", p, ErrIO)
+			return nil, nil, ErrIO
 		}
 		// Unconditional os.Truncate matches Truncate(n, 0) and POSIX O_TRUNC,
 		// updating mtime even when an already-upper file is 0 bytes.
@@ -731,7 +730,7 @@ func (m *Merged) Truncate(n *Node, size int64) error {
 	e, ok, err := upper.Stat(m.upperRoot, p)
 	if err != nil || !ok {
 		m.syncTouchedOnErr(made, p, path.Dir(p))
-		return fmt.Errorf("truncate %q: %w", p, ErrIO)
+		return ErrIO
 	}
 	if !copied || e.Size != size {
 		if err := os.Truncate(e.HostPath, size); err != nil {

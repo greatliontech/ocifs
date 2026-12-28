@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"golang.org/x/sys/unix"
 
+	"github.com/greatliontech/ocifs/internal/oci"
 	"github.com/greatliontech/ocifs/internal/upper"
 )
 
@@ -439,7 +439,7 @@ func TestProjectionErrorSentinelsStaleRemoveXattrAndOpenWriteTruncate(t *testing
 	inner, cas := baseFixture(t)
 	root, _ := newUpperFor(t)
 	var casReads int
-	countingCAS := func(h v1.Hash) (io.ReadCloser, error) {
+	countingCAS := func(h oci.Digest) (io.ReadCloser, error) {
 		rc, err := cas.open(h)
 		if err != nil {
 			return nil, err

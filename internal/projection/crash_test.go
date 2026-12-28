@@ -5,8 +5,6 @@ package projection
 import (
 	"archive/tar"
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -18,10 +16,9 @@ import (
 	"testing"
 	"time"
 
-	v1 "github.com/google/go-containerregistry/pkg/v1"
-
 	"github.com/greatliontech/ocifs/internal/commit"
 	"github.com/greatliontech/ocifs/internal/layer"
+	"github.com/greatliontech/ocifs/internal/oci"
 	"github.com/greatliontech/ocifs/internal/scratchtest"
 	"github.com/greatliontech/ocifs/internal/upper"
 )
@@ -679,9 +676,8 @@ func verifyCommitMatchesPresentation(t testing.TB, root string, cas contentStore
 	}
 }
 
-func fakeContentDigest(b []byte) v1.Hash {
-	sum := sha256.Sum256(b)
-	return v1.Hash{Algorithm: "sha256", Hex: hex.EncodeToString(sum[:])}
+func fakeContentDigest(b []byte) oci.Digest {
+	return oci.SHA256Bytes(b)
 }
 
 // TestCrashStorm SIGKILLs a child hammering the write engine at

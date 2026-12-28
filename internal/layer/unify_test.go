@@ -2,8 +2,6 @@ package layer
 
 import (
 	"archive/tar"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"path"
 	"strings"
@@ -11,26 +9,21 @@ import (
 	"time"
 
 	"pgregory.net/rapid"
+
+	"github.com/greatliontech/ocifs/internal/oci"
 )
 
 // --- entry construction helpers ---
 
-func digestOf(content string) (d struct {
-	Algorithm string
-	Hex       string
-}) {
-	sum := sha256.Sum256([]byte(content))
-	d.Algorithm = "sha256"
-	d.Hex = hex.EncodeToString(sum[:])
-	return
+func digestOf(content string) oci.Digest {
+	return oci.SHA256Bytes([]byte(content))
 }
 
 func file(name, content string) Entry {
-	e := Entry{Header: tar.Header{Name: name, Typeflag: tar.TypeReg, Size: int64(len(content)), Mode: 0o644}}
-	d := digestOf(content)
-	e.Digest.Algorithm = d.Algorithm
-	e.Digest.Hex = d.Hex
-	return e
+	return Entry{
+		Header: tar.Header{Name: name, Typeflag: tar.TypeReg, Size: int64(len(content)), Mode: 0o644},
+		Digest: digestOf(content),
+	}
 }
 
 func dir(name string) Entry {
@@ -342,16 +335,18 @@ func TestSpellingsUnify(t *testing.T) {
 func TestEscapeFailsUnification(t *testing.T) {
 	for _, name := range []string{"../evil", "a/../../evil", ".."} {
 		_, err := Unify([]Layer{{{Header: tar.Header{Name: name, Typeflag: tar.TypeReg}}}})
-		if !errors.Is(err, ErrPathEscape) {
-			t.Errorf("name %q: err = %v, want ErrPathEscape", name, err)
+		var le *LayerError
+		if !errors.Is(err, ErrPathEscape) || !errors.As(err, &le) || le.Kind != LayerPathEscape || le.Layer != 0 || le.Path != name {
+			t.Errorf("name %q: err = %v, want LayerPathEscape LayerError", name, err)
 		}
 	}
 }
 
 func TestNonDirAtRootFails(t *testing.T) {
 	_, err := Unify([]Layer{{file(".", "x")}})
-	if !errors.Is(err, ErrPathEscape) {
-		t.Errorf("err = %v, want ErrPathEscape", err)
+	var le *LayerError
+	if !errors.Is(err, ErrPathEscape) || !errors.As(err, &le) || le.Kind != LayerRootNotDir || le.Layer != 0 || le.Path != "." {
+		t.Errorf("err = %v, want LayerRootNotDir LayerError", err)
 	}
 }
 

@@ -6,9 +6,8 @@ import (
 	"testing"
 	"time"
 
-	v1 "github.com/google/go-containerregistry/pkg/v1"
-
 	"github.com/greatliontech/ocifs/internal/layer"
+	"github.com/greatliontech/ocifs/internal/oci"
 )
 
 func makeBenchLayerIdx(n int, withPAX bool) layer.Layer {
@@ -34,7 +33,7 @@ func makeBenchLayerIdx(n int, withPAX bool) layer.Layer {
 				ModTime:    ts,
 				PAXRecords: pax,
 			},
-			Digest: v1.Hash{
+			Digest: oci.Digest{
 				Algorithm: "sha256",
 				Hex:       fmt.Sprintf("%064x", i+1),
 			},

@@ -24,7 +24,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/registry"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
@@ -36,9 +35,9 @@ import (
 	"github.com/greatliontech/oslock"
 	"github.com/greatliontech/pando"
 
-	"github.com/greatliontech/ocifs/internal/projection"
-
 	"github.com/greatliontech/ocifs/internal/layer"
+	"github.com/greatliontech/ocifs/internal/oci"
+	"github.com/greatliontech/ocifs/internal/projection"
 	"github.com/greatliontech/ocifs/internal/scratchtest"
 )
 
@@ -188,19 +187,10 @@ func push(t *testing.T, rt http.RoundTripper, refStr string, img v1.Image) {
 	}
 }
 
-// anonKeychain resolves everything anonymously: the in-process
-// registry needs no credentials, and the ambient default keychain
-// would read machine-local files (~/.docker/config.json).
-type anonKeychain struct{}
-
-func (anonKeychain) Resolve(authn.Resource) (authn.Authenticator, error) {
-	return authn.Anonymous, nil
-}
-
 func newTestStore(t *testing.T, policy PullPolicy, rt http.RoundTripper) (*Store, string) {
 	t.Helper()
 	dir := scratchDir(t)
-	s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: policy, Transport: rt})
+	s, err := NewStore(Config{Path: dir, PullPolicy: policy, Transport: rt})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -282,7 +272,7 @@ func refFiles(t *testing.T, storeDir string) []string {
 
 // deleteLayerIdxRow removes one layeridx row through a second
 // read-write database handle — the damage self-heal recovers from.
-func deleteLayerIdxRow(t testing.TB, storeDir string, ld v1.Hash) {
+func deleteLayerIdxRow(t testing.TB, storeDir string, ld oci.Digest) {
 	t.Helper()
 	db, err := pando.Open(filepath.Join(storeDir, "bookkeeping", "db"), bkOptions())
 	if err != nil {
@@ -303,7 +293,7 @@ func deleteLayerIdxRow(t testing.TB, storeDir string, ld v1.Hash) {
 
 // writeLayerIdxRow plants raw bytes at a layeridx key — the damaged
 // or foreign-format state self-heal must not serve.
-func writeLayerIdxRow(t testing.TB, storeDir string, ld v1.Hash, raw []byte) {
+func writeLayerIdxRow(t testing.TB, storeDir string, ld oci.Digest, raw []byte) {
 	t.Helper()
 	db, err := pando.Open(filepath.Join(storeDir, "bookkeeping", "db"), bkOptions())
 	if err != nil {
@@ -397,7 +387,7 @@ func TestIngestRoundtrip(t *testing.T) {
 	// Layer indexes are keyed by the digests the manifest lists.
 	for _, l := range []*rawLayer{l1, l2} {
 		ld, _ := l.Digest()
-		if _, err := s.bk.LayerIdxGet(context.Background(), ld); err != nil {
+		if _, err := s.bk.LayerIdxGet(context.Background(), oci.FromV1Hash(ld)); err != nil {
 			t.Fatalf("missing layer index for %s: %v", ld, err)
 		}
 	}
@@ -408,7 +398,7 @@ func TestIngestRoundtrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, e := range view.Entries() {
-		if e.Digest == (v1.Hash{}) {
+		if e.Digest.IsZero() {
 			continue
 		}
 		data, err := os.ReadFile(s.BlobPath(e.Digest))
@@ -470,7 +460,7 @@ func TestLayerIndexAndContentKeyspacesDisjoint(t *testing.T) {
 	}
 
 	ld, _ := l1.Digest() // == sha256 of embedded.tgz's content
-	idx, err := s.bk.LayerIdxGet(context.Background(), ld)
+	idx, err := s.bk.LayerIdxGet(context.Background(), oci.FromV1Hash(ld))
 	if err != nil || len(idx) == 0 {
 		t.Fatalf("layer index missing at colliding key: %v", err)
 	}
@@ -542,7 +532,7 @@ func TestSelfHeal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	blobKey := func() v1.Hash {
+	blobKey := func() oci.Digest {
 		view, err := img.Unify()
 		if err != nil {
 			t.Fatal(err)
@@ -553,7 +543,8 @@ func TestSelfHeal(t *testing.T) {
 		}
 		return e.Digest
 	}()
-	ld, _ := l.Digest()
+	rawLD, _ := l.Digest()
+	ld := oci.FromV1Hash(rawLD)
 
 	// Every heal below must be network-free: cut the transport so
 	// any registry round trip fails loudly.
@@ -609,7 +600,7 @@ func TestRelocatedStoreServesFully(t *testing.T) {
 	if err := os.MkdirAll(oldDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	s1, err := NewStore(Config{Path: oldDir, Auth: anonKeychain{}, PullPolicy: PullIfNotPresent, Transport: rt})
+	s1, err := NewStore(Config{Path: oldDir, PullPolicy: PullIfNotPresent, Transport: rt})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -630,7 +621,7 @@ func TestRelocatedStoreServesFully(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	s2, err := NewStore(Config{Path: newDir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	s2, err := NewStore(Config{Path: newDir, PullPolicy: PullNever})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -777,7 +768,7 @@ func TestConcurrentInstancesOneRoot(t *testing.T) {
 	dir := scratchDir(t)
 	stores := make([]*Store, 2)
 	for i := range stores {
-		s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullIfNotPresent, Transport: rt})
+		s, err := NewStore(Config{Path: dir, PullPolicy: PullIfNotPresent, Transport: rt})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -878,7 +869,7 @@ func TestNewStoreRefusesUnnamedPullPolicy(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := tc.cfg
-			cfg.Path, cfg.Auth = scratchDir(t), anonKeychain{}
+			cfg.Path = scratchDir(t)
 			s, err := NewStore(cfg)
 			if err == nil {
 				s.Close()
@@ -923,7 +914,7 @@ func TestCrashedFirstCreationHeals(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "oci", "oci-layout"), []byte(`{"imageLayoutVersion": "1.0.0"}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullIfNotPresent})
+	s, err := NewStore(Config{Path: dir, PullPolicy: PullIfNotPresent})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -951,7 +942,7 @@ func TestPreLayoutStoreRejected(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "oci", "index.json"), []byte("{}"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	_, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullIfNotPresent})
+	_, err := NewStore(Config{Path: dir, PullPolicy: PullIfNotPresent})
 	if !errors.Is(err, ErrPreLayoutStore) {
 		t.Fatalf("err = %v, want ErrPreLayoutStore", err)
 	}
@@ -1013,9 +1004,9 @@ func TestLayerIndexBinaryRoundTrip(t *testing.T) {
 				"SCHILY.xattr.user.\xf0odd":        "v\x00v",
 			},
 			Xattrs: map[string]string{"security.capability": capBlob}, //nolint:staticcheck
-		}, Digest: v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("ab", 32)}},
+		}, Digest: oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("ab", 32)}},
 	}
-	ld := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("cd", 32)}
+	ld := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("cd", 32)}
 	if err := bk.LayerIdxPut(t.Context(), ld, in); err != nil {
 		t.Fatal(err)
 	}
@@ -1194,7 +1185,7 @@ func TestPrePandoStoreRejected(t *testing.T) {
 
 	t.Run("valid-pando-heals-torn-slot0-and-mid-init-zero-lock", func(t *testing.T) {
 		dir := scratchDir(t)
-		s1, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+		s1, err := NewStore(Config{Path: dir, PullPolicy: PullNever})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1203,7 +1194,7 @@ func TestPrePandoStoreRejected(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("ab", 32)}
+		want := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("ab", 32)}
 		if err := s1.bk.RefPut(context.Background(), ref, want); err != nil {
 			t.Fatal(err)
 		}
@@ -1229,7 +1220,7 @@ func TestPrePandoStoreRejected(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		s2, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+		s2, err := NewStore(Config{Path: dir, PullPolicy: PullNever})
 		if err != nil {
 			t.Fatalf("NewStore rejected valid pando store with torn slot 0 + mid-init db.lock: %v", err)
 		}
@@ -1353,7 +1344,7 @@ func TestPrePandoStoreRejected(t *testing.T) {
 			for _, tornVer := range []uint32{1, 2} {
 				t.Run("slot0-torn-to-v"+strconv.Itoa(int(tornVer)), func(t *testing.T) {
 					dir := scratchDir(t)
-					s1, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+					s1, err := NewStore(Config{Path: dir, PullPolicy: PullNever})
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -1361,7 +1352,7 @@ func TestPrePandoStoreRejected(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					want := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("cd", 32)}
+					want := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("cd", 32)}
 					if err := s1.bk.RefPut(context.Background(), ref, want); err != nil {
 						t.Fatal(err)
 					}
@@ -1382,7 +1373,7 @@ func TestPrePandoStoreRejected(t *testing.T) {
 					}
 					_ = f.Close()
 
-					s2, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+					s2, err := NewStore(Config{Path: dir, PullPolicy: PullNever})
 					if err != nil {
 						t.Fatalf("NewStore rejected valid v3 store with slot 0 version torn to v%d: %v", tornVer, err)
 					}
@@ -1419,7 +1410,7 @@ func TestPrePandoStoreRejected(t *testing.T) {
 
 		// All 1 reader slots in db.lock are now pinned by snap; NewStore
 		// must fall back from db.View(ErrReadersFull) to Update.
-		s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+		s, err := NewStore(Config{Path: dir, PullPolicy: PullNever})
 		if err != nil {
 			t.Fatalf("NewStore failed when cross-process reader slots were full: %v", err)
 		}
@@ -1432,7 +1423,7 @@ func TestPrePandoStoreRejected(t *testing.T) {
 // operations after Close fail rather than hang or corrupt.
 func TestCloseLifecycle(t *testing.T) {
 	dir := scratchDir(t)
-	s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	s, err := NewStore(Config{Path: dir, PullPolicy: PullNever})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1475,7 +1466,7 @@ func TestAdoptRefusalOrder(t *testing.T) {
 func TestMountRecordRoundTrip(t *testing.T) {
 	in := MountRecord{
 		Owner:      LivenessIdentity{Pid: 42, StartTime: 987654, PidNS: "pid:[4026531836]", BootID: "boot-uuid"},
-		Image:      v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("ef", 32)},
+		Image:      oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("ef", 32)},
 		UpperName:  "scratch-upper",
 		Mountpoint: "/mnt/with\xffbyte",
 		Report: projection.Report{Entries: []projection.ReportEntry{{
@@ -1527,7 +1518,7 @@ func TestMountRecordRoundTrip(t *testing.T) {
 func TestMountReportPublicationLifecycle(t *testing.T) {
 	s, _ := newTestStore(t, PullNever, nil)
 	ctx := context.Background()
-	img := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("ab", 32)}
+	img := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("ab", 32)}
 	if err := s.bk.MountPut(ctx, "pub", newMountRecord(img, "", "/mp")); err != nil {
 		t.Fatal(err)
 	}
@@ -1571,7 +1562,7 @@ func TestMountReportPublicationLifecycle(t *testing.T) {
 func TestArbitratedRegistrationOverDeadRowStartsUnpublished(t *testing.T) {
 	s, _ := newTestStore(t, PullNever, nil)
 	ctx := context.Background()
-	img := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("cd", 32)}
+	img := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("cd", 32)}
 	stale := MountRecord{
 		Owner: deadIdentity(),
 		Image: img,
@@ -1667,7 +1658,7 @@ func TestCorruptCountRowsHealNotPanic(t *testing.T) {
 		t.Fatal(err)
 	}
 	ld, _ := l.Digest()
-	writeLayerIdxRow(t, dir, ld, huge)
+	writeLayerIdxRow(t, dir, oci.FromV1Hash(ld), huge)
 	img, err := s.Image(context.Background(), refStr, nil)
 	if err != nil {
 		t.Fatalf("heal of count-corrupt index: %v", err)
@@ -1686,12 +1677,12 @@ func TestSelfIdentityCollected(t *testing.T) {
 		t.Skip("identity discriminators are linux-collected; other platforms record pid only")
 	}
 	dir := scratchDir(t)
-	s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	s, err := NewStore(Config{Path: dir, PullPolicy: PullNever})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { s.Close() })
-	h := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("aa", 32)}
+	h := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("aa", 32)}
 	if err := s.bk.MountPut(context.Background(), "ident", newMountRecord(h, "", "/mnt/x")); err != nil {
 		t.Fatal(err)
 	}
@@ -1736,12 +1727,12 @@ func deadIdentity() LivenessIdentity {
 // state directories; a row whose claim is held stays untouched.
 func TestReclaimDeadMounts(t *testing.T) {
 	dir := scratchDir(t)
-	s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	s, err := NewStore(Config{Path: dir, PullPolicy: PullNever})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { s.Close() })
-	h := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("aa", 32)}
+	h := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("aa", 32)}
 
 	// Dead row with state directory: a row with no held lock IS the
 	// corpse — SIGKILL leaves exactly this.
@@ -1799,12 +1790,12 @@ func TestReclaimDeadMounts(t *testing.T) {
 // mount; the live holder's lock refuses a second one.
 func TestUpperArbitrationIgnoresDeadHolder(t *testing.T) {
 	dir := scratchDir(t)
-	s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	s, err := NewStore(Config{Path: dir, PullPolicy: PullNever})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { s.Close() })
-	h := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("bb", 32)}
+	h := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("bb", 32)}
 	if err := s.bk.MountPut(context.Background(), "crashed", MountRecord{
 		Owner: deadIdentity(), Image: h, UpperName: "shared-upper",
 	}); err != nil {
@@ -1832,12 +1823,12 @@ func TestUpperArbitrationIgnoresDeadHolder(t *testing.T) {
 // no held lock — is overwritten.
 func TestSameIDLiveRowRefusedAtRegistration(t *testing.T) {
 	dir := scratchDir(t)
-	s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	s, err := NewStore(Config{Path: dir, PullPolicy: PullNever})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { s.Close() })
-	h := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("cc", 32)}
+	h := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("cc", 32)}
 	claim, err := s.RegisterMountRecordArbitrated(context.Background(), "dup", h, "", "/a", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -1864,12 +1855,12 @@ func TestSameIDLiveRowRefusedAtRegistration(t *testing.T) {
 // a holder refuses as in-use (REQ-store-mount-registry).
 func TestReclaimNeverTouchesHeldClaims(t *testing.T) {
 	dir := scratchDir(t)
-	s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	s, err := NewStore(Config{Path: dir, PullPolicy: PullNever})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { s.Close() })
-	h := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("dd", 32)}
+	h := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("dd", 32)}
 	// A dead-looking row whose claim a concurrent actor holds — the
 	// exact state a mid-reclamation sweep or revived id presents.
 	if err := s.bk.MountPut(context.Background(), "held", MountRecord{Owner: deadIdentity(), Image: h}); err != nil {
@@ -1919,13 +1910,13 @@ func TestReclaimNeverTouchesHeldClaims(t *testing.T) {
 // would mask a mark that trusts rows over locks.
 func TestRootSetJudgesByLock(t *testing.T) {
 	dir := scratchDir(t)
-	s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	s, err := NewStore(Config{Path: dir, PullPolicy: PullNever})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { s.Close() })
-	deadImg := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("0a", 32)}
-	liveImg := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("0b", 32)}
+	deadImg := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("0a", 32)}
+	liveImg := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("0b", 32)}
 	if err := s.bk.MountPut(context.Background(), "deadrow", MountRecord{Owner: deadIdentity(), Image: deadImg}); err != nil {
 		t.Fatal(err)
 	}
@@ -1947,12 +1938,12 @@ func TestRootSetJudgesByLock(t *testing.T) {
 
 	// Ops rows, same treatment: a live op's pins root, a dead op
 	// row (no held lock) pins nothing, a LIVE foreign op row halts.
-	deadPin := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("0c", 32)}
-	livePin := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("0d", 32)}
-	if err := writeOpRow(t, dir, "export-deadop", OpRecord{Kind: opKindExport, Owner: deadIdentity(), Pins: []v1.Hash{deadPin}}); err != nil {
+	deadPin := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("0c", 32)}
+	livePin := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("0d", 32)}
+	if err := writeOpRow(t, dir, "export-deadop", OpRecord{Kind: opKindExport, Owner: deadIdentity(), Pins: []oci.Digest{deadPin}}); err != nil {
 		t.Fatal(err)
 	}
-	opClaim, err := s.BeginOp(context.Background(), opKindExport, []v1.Hash{livePin}, nil)
+	opClaim, err := s.BeginOp(context.Background(), opKindExport, []oci.Digest{livePin}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1965,7 +1956,7 @@ func TestRootSetJudgesByLock(t *testing.T) {
 	if len(foreignRows) != 0 {
 		t.Fatalf("dead foreign row halted the mark: %v", foreignRows)
 	}
-	seen := map[v1.Hash]bool{}
+	seen := map[oci.Digest]bool{}
 	for _, r := range roots {
 		seen[r] = true
 	}
@@ -2069,12 +2060,12 @@ func opsRows(t testing.TB, storeDir string) map[string]OpRecord {
 // next acquisition (it is recreated-in-place by the acquire).
 func TestIngestLease(t *testing.T) {
 	dir := scratchDir(t)
-	s1, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	s1, err := NewStore(Config{Path: dir, PullPolicy: PullNever})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { s1.Close() })
-	s2, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	s2, err := NewStore(Config{Path: dir, PullPolicy: PullNever})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2166,7 +2157,7 @@ func TestOpRowLifecycle(t *testing.T) {
 	in := OpRecord{
 		Kind:  opKindExport,
 		Owner: LivenessIdentity{Pid: 7, StartTime: 9, PidNS: "pid:[1]", BootID: "b"},
-		Pins:  []v1.Hash{{Algorithm: "sha256", Hex: strings.Repeat("ab", 32)}},
+		Pins:  []oci.Digest{{Algorithm: "sha256", Hex: strings.Repeat("ab", 32)}},
 		Temps: []string{"/some/.export-x", "/other/with\xffbyte"},
 	}
 	out, err := decodeOpRecord(encodeOpRecord(in))
@@ -2184,7 +2175,7 @@ func TestOpRowLifecycle(t *testing.T) {
 	}
 
 	dir := scratchDir(t)
-	s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	s, err := NewStore(Config{Path: dir, PullPolicy: PullNever})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2318,13 +2309,13 @@ func TestLeaseWaitIsCancelable(t *testing.T) {
 // written once and never replaced (a replace a platform may refuse
 // while the target is held).
 func TestConcurrentBlobWritesPublishOnce(t *testing.T) {
-	s, err := NewStore(Config{Path: scratchDir(t), Auth: anonKeychain{}, PullPolicy: PullNever})
+	s, err := NewStore(Config{Path: scratchDir(t), PullPolicy: PullNever})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer s.Close()
 	content := []byte("the same bytes")
-	h := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("ab", 32)}
+	h := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("ab", 32)}
 	errs := make([]error, 8)
 	var wg sync.WaitGroup
 	for i := range errs {
@@ -2351,11 +2342,11 @@ func TestConcurrentBlobWritesPublishOnce(t *testing.T) {
 
 func TestIngestLockRefcountAndAssembleErrorPropagation(t *testing.T) {
 	dir := scratchDir(t)
-	s1, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	s1, err := NewStore(Config{Path: dir, PullPolicy: PullNever})
 	if err != nil {
 		t.Fatal(err)
 	}
-	s2, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	s2, err := NewStore(Config{Path: dir, PullPolicy: PullNever})
 	if err != nil {
 		s1.Close()
 		t.Fatal(err)

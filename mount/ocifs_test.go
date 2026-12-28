@@ -15,7 +15,6 @@ import (
 
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/registry"
-	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/empty"
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
@@ -122,8 +121,12 @@ func TestMountLocalImage(t *testing.T) {
 		t.Fatal("config file not accessible")
 	}
 
-	var hash v1.Hash = im.Digest()
-	if hash == (v1.Hash{}) {
+	if im.ID() == "" {
+		t.Fatal("empty mount ID")
+	}
+
+	var digest ocifs.Digest = im.Digest()
+	if digest.IsZero() {
 		t.Fatal("empty image hash")
 	}
 }

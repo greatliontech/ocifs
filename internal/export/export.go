@@ -14,48 +14,141 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"hash"
 	"io"
 	"io/fs"
 	"os"
 	"path"
 	"sort"
+	"strconv"
 	"strings"
 
-	v1 "github.com/google/go-containerregistry/pkg/v1"
-
 	"github.com/greatliontech/ocifs/internal/layer"
+	"github.com/greatliontech/ocifs/internal/oci"
 )
 
 // Error is an immutable sentinel error returned by package export.
-type Error string
-
-// Error implements error.
-func (e Error) Error() string { return string(e) }
+type Error = oci.Error
 
 // ErrIntegrity reports unrecoverable corruption in content-addressed
 // store blobs detected during verified export.
 const ErrIntegrity Error = "ocifs: store content integrity failure"
 
-// IntegrityError identifies the corrupted content digest and on-disk
-// path when a content-CAS blob fails SHA-256 verification.
+// IntegrityError identifies the expected and actual content digests and
+// on-disk path when a content-CAS blob fails SHA-256 verification.
 type IntegrityError struct {
-	Digest v1.Hash
-	Actual string
+	Digest oci.Digest
+	Actual oci.Digest
 	Path   string
-	Detail string
 }
 
+// Error formats the integrity failure deterministically from Digest,
+// Actual, and Path.
 func (e *IntegrityError) Error() string {
-	if e.Detail != "" {
-		return fmt.Sprintf("ocifs: integrity check failed for %s (%s): %s", e.Digest, e.Path, e.Detail)
+	if e == nil {
+		return string(ErrIntegrity)
 	}
-	return fmt.Sprintf("ocifs: integrity check failed for %s (%s): got sha256:%s", e.Digest, e.Path, e.Actual)
+	if e.Actual.IsZero() {
+		return "ocifs: integrity check failed for " + strconv.Quote(e.Digest.String()) + " (" + e.Path + "): missing or unsupported sha256 digest"
+	}
+	return "ocifs: integrity check failed for " + e.Digest.String() + " (" + e.Path + "): got " + e.Actual.String() + ", want " + e.Digest.String()
 }
 
+// Is matches ErrIntegrity for every non-nil IntegrityError.
 func (e *IntegrityError) Is(target error) bool {
+	if e == nil {
+		return false
+	}
 	return target == ErrIntegrity
+}
+
+// ExportErrorKind classifies an export materialization failure.
+type ExportErrorKind uint8
+
+const (
+	// ExportUnsupportedType reports a view entry carrying an unsupported tar typeflag.
+	ExportUnsupportedType ExportErrorKind = iota
+	// ExportFIFOUnsupported reports a FIFO node on a target platform that cannot materialize FIFOs.
+	ExportFIFOUnsupported
+	// ExportCaseCollision reports two distinct view paths that collide on a case-folding target filesystem.
+	ExportCaseCollision
+	// ExportCopy reports a failure opening, reading, writing, or canceling a content-CAS blob copy.
+	ExportCopy
+)
+
+// String returns a stable symbolic name for k.
+func (k ExportErrorKind) String() string {
+	switch k {
+	case ExportUnsupportedType:
+		return "unsupported_type"
+	case ExportFIFOUnsupported:
+		return "fifo_unsupported"
+	case ExportCaseCollision:
+		return "case_collision"
+	case ExportCopy:
+		return "copy"
+	default:
+		return "export_error_kind(" + strconv.FormatUint(uint64(k), 10) + ")"
+	}
+}
+
+// ExportError reports a structured export materialization refusal or blob-copy failure.
+type ExportError struct {
+	Kind      ExportErrorKind
+	Path      string
+	OtherPath string
+	Digest    oci.Digest
+	Typeflag  byte
+	Err       error
+}
+
+// Error formats the export failure deterministically from Kind and typed fields.
+func (e *ExportError) Error() string {
+	if e == nil {
+		return "export: materialization failure"
+	}
+	switch e.Kind {
+	case ExportUnsupportedType:
+		return "export: entry " + strconv.Quote(e.Path) + " has unsupported type " + strconv.QuoteRuneToASCII(rune(e.Typeflag))
+	case ExportFIFOUnsupported:
+		return "export: entry " + strconv.Quote(e.Path) + ": FIFO nodes cannot be materialized on windows"
+	case ExportCaseCollision:
+		return "export: target filesystem cannot hold both " + strconv.Quote(e.OtherPath) + " and " + strconv.Quote(e.Path) + " as distinct entries"
+	case ExportCopy:
+		var b strings.Builder
+		b.WriteString("export: entry ")
+		b.WriteString(strconv.Quote(e.Path))
+		if !e.Digest.IsZero() {
+			b.WriteString(": content ")
+			b.WriteString(e.Digest.String())
+		}
+		if e.Err != nil {
+			b.WriteString(": ")
+			b.WriteString(e.Err.Error())
+		}
+		return b.String()
+	default:
+		var b strings.Builder
+		b.WriteString("export: ")
+		b.WriteString(e.Kind.String())
+		if e.Path != "" {
+			b.WriteString(": ")
+			b.WriteString(strconv.Quote(e.Path))
+		}
+		if e.Err != nil {
+			b.WriteString(": ")
+			b.WriteString(e.Err.Error())
+		}
+		return b.String()
+	}
+}
+
+// Unwrap returns the underlying causal error, if any.
+func (e *ExportError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
 }
 
 // Materialize writes view into root. blobPath resolves a
@@ -75,7 +168,7 @@ func (e *IntegrityError) Is(target error) bool {
 // per chunk inside blob copies, so cancellation aborts promptly even
 // mid-way through a single large file (REQ-export-cancel). The
 // caller's temporary-cleanup error path covers the abort.
-func Materialize(ctx context.Context, root *os.Root, view *layer.View, blobPath func(v1.Hash) string) error {
+func Materialize(ctx context.Context, root *os.Root, view *layer.View, blobPath func(oci.Digest) string) error {
 	return materialize(ctx, root, view, blobPath, false)
 }
 
@@ -83,7 +176,7 @@ func Materialize(ctx context.Context, root *os.Root, view *layer.View, blobPath 
 // verification over the exact CAS bytes copied into each exported
 // regular file in a single pass, returning *IntegrityError if any
 // content-CAS blob fails verification.
-func MaterializeVerified(ctx context.Context, root *os.Root, view *layer.View, blobPath func(v1.Hash) string) error {
+func MaterializeVerified(ctx context.Context, root *os.Root, view *layer.View, blobPath func(oci.Digest) string) error {
 	return materialize(ctx, root, view, blobPath, true)
 }
 
@@ -94,7 +187,7 @@ type copyScratch struct {
 	hexBuf [sha256.Size * 2]byte
 }
 
-func materialize(ctx context.Context, root *os.Root, view *layer.View, blobPath func(v1.Hash) string, verify bool) error {
+func materialize(ctx context.Context, root *os.Root, view *layer.View, blobPath func(oci.Digest) string, verify bool) error {
 	// euid 0 includes user-namespace root: recorded ownership is
 	// applied natively there too, and a recorded id outside the
 	// namespace's mapping fails the chown (EINVAL) — surfaced, never
@@ -170,7 +263,7 @@ func materialize(ctx context.Context, root *os.Root, view *layer.View, blobPath 
 			// consumers provide their own /dev (REQ-export-fidelity).
 			continue
 		default:
-			return fmt.Errorf("entry %q has unsupported type %q", name, e.Header.Typeflag)
+			return &ExportError{Kind: ExportUnsupportedType, Path: name, Typeflag: e.Header.Typeflag}
 		}
 	}
 
@@ -270,13 +363,13 @@ func collisionError(entries, links []layer.Entry, name string, err error) error 
 			continue
 		}
 		if strings.ToLower(prior) == want {
-			return fmt.Errorf("target filesystem cannot hold both %q and %q as distinct entries", prior, name)
+			return &ExportError{Kind: ExportCaseCollision, Path: name, OtherPath: prior}
 		}
 	}
 	for i := range links {
 		prior := links[i].Header.Name
 		if prior != name && strings.ToLower(prior) == want {
-			return fmt.Errorf("target filesystem cannot hold both %q and %q as distinct entries", prior, name)
+			return &ExportError{Kind: ExportCaseCollision, Path: name, OtherPath: prior}
 		}
 	}
 	return err
@@ -293,15 +386,15 @@ func modeSpecial(e *layer.Entry) fs.FileMode {
 // (REQ-export-copy). The CAS entry itself is never opened for
 // writing (REQ-export-immutable). A non-nil scratch enables single-pass
 // SHA-256 verification reusing its hasher and copy buffer across files.
-func copyBlob(ctx context.Context, root *os.Root, name string, e *layer.Entry, blobPath func(v1.Hash) string, scratch *copyScratch) error {
+func copyBlob(ctx context.Context, root *os.Root, name string, e *layer.Entry, blobPath func(oci.Digest) string, scratch *copyScratch) error {
 	verify := scratch != nil
 	srcPath := blobPath(e.Digest)
-	if verify && (e.Digest.Algorithm != "sha256" || e.Digest.Hex == "") {
-		return &IntegrityError{Digest: e.Digest, Path: srcPath, Detail: fmt.Sprintf("missing or unsupported digest %q", e.Digest)}
+	if verify && !e.Digest.Valid() {
+		return &IntegrityError{Digest: e.Digest, Path: srcPath}
 	}
 	src, err := os.Open(srcPath)
 	if err != nil {
-		return fmt.Errorf("entry %q: content %s: %w", name, e.Digest, err)
+		return &ExportError{Kind: ExportCopy, Path: name, Digest: e.Digest, Err: err}
 	}
 	defer src.Close()
 	dst, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
@@ -318,14 +411,14 @@ func copyBlob(ctx context.Context, root *os.Root, name string, e *layer.Entry, b
 		for {
 			if err := ctx.Err(); err != nil {
 				dst.Close()
-				return fmt.Errorf("entry %q: %w", name, err)
+				return &ExportError{Kind: ExportCopy, Path: name, Digest: e.Digest, Err: err}
 			}
 			if _, err := io.CopyN(dst, src, copyChunk); err != nil {
 				if err == io.EOF {
 					break
 				}
 				dst.Close()
-				return fmt.Errorf("entry %q: %w", name, err)
+				return &ExportError{Kind: ExportCopy, Path: name, Digest: e.Digest, Err: err}
 			}
 		}
 		return dst.Close()
@@ -341,7 +434,7 @@ func copyBlob(ctx context.Context, root *os.Root, name string, e *layer.Entry, b
 		if sinceCheck == 0 || sinceCheck >= copyChunk {
 			if err := ctx.Err(); err != nil {
 				dst.Close()
-				return fmt.Errorf("entry %q: %w", name, err)
+				return &ExportError{Kind: ExportCopy, Path: name, Digest: e.Digest, Err: err}
 			}
 			sinceCheck = 0
 		}
@@ -350,7 +443,7 @@ func copyBlob(ctx context.Context, root *os.Root, name string, e *layer.Entry, b
 			_, _ = h.Write(buf[:nr])
 			if _, werr := dst.Write(buf[:nr]); werr != nil {
 				dst.Close()
-				return fmt.Errorf("entry %q: %w", name, werr)
+				return &ExportError{Kind: ExportCopy, Path: name, Digest: e.Digest, Err: werr}
 			}
 			sinceCheck += int64(nr)
 		}
@@ -359,7 +452,7 @@ func copyBlob(ctx context.Context, root *os.Root, name string, e *layer.Entry, b
 				break
 			}
 			dst.Close()
-			return fmt.Errorf("entry %q: %w", name, rerr)
+			return &ExportError{Kind: ExportCopy, Path: name, Digest: e.Digest, Err: rerr}
 		}
 	}
 	if err := dst.Close(); err != nil {
@@ -367,7 +460,11 @@ func copyBlob(ctx context.Context, root *os.Root, name string, e *layer.Entry, b
 	}
 	hex.Encode(scratch.hexBuf[:], h.Sum(scratch.sum[:0]))
 	if string(scratch.hexBuf[:]) != e.Digest.Hex {
-		return &IntegrityError{Digest: e.Digest, Actual: string(scratch.hexBuf[:]), Path: srcPath}
+		return &IntegrityError{
+			Digest: e.Digest,
+			Actual: oci.Digest{Algorithm: "sha256", Hex: string(scratch.hexBuf[:])},
+			Path:   srcPath,
+		}
 	}
 	return nil
 }
@@ -398,7 +495,7 @@ func applyFileAttrs(root *os.Root, name string, e *layer.Entry, privileged bool)
 // captured, an independent copy of the captured content otherwise —
 // fidelity within the tree, never a link into the CAS
 // (REQ-export-copy).
-func materializeLink(ctx context.Context, root *os.Root, view *layer.View, e *layer.Entry, blobPath func(v1.Hash) string, privileged bool, scratch *copyScratch, collide func(string, error) error) error {
+func materializeLink(ctx context.Context, root *os.Root, view *layer.View, e *layer.Entry, blobPath func(oci.Digest) string, privileged bool, scratch *copyScratch, collide func(string, error) error) error {
 	name := e.Header.Name
 	target := e.Header.Linkname
 	// Linking requires more than equal content identity: the two

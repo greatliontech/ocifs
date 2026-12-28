@@ -21,12 +21,13 @@ import (
 	"github.com/greatliontech/pando"
 	"pgregory.net/rapid"
 
+	"github.com/greatliontech/ocifs/internal/oci"
 	"github.com/greatliontech/ocifs/internal/projection"
 	"github.com/greatliontech/ocifs/internal/scratchtest"
 	"github.com/greatliontech/ocifs/internal/store"
 )
 
-// Pillar 1: Compile-time type identity between ocifs.Report* and projection.Report*
+// Compile-time type identity between ocifs.Report* and projection.Report*
 // (matching mount.Report*), empty-store non-nil slice guarantees, and read-only
 // purity on a fresh OCIFS store.
 func TestInspectEmptyStoreAndReportTypeIdentity(t *testing.T) {
@@ -83,7 +84,7 @@ func TestInspectEmptyStoreAndReportTypeIdentity(t *testing.T) {
 	}
 }
 
-func seedNamedUpperForTest(t *testing.T, ctx context.Context, ofs *OCIFS, name string, base v1.Hash) string {
+func seedNamedUpperForTest(t *testing.T, ctx context.Context, ofs *OCIFS, name string, base Digest) string {
 	t.Helper()
 	st, _, _ := ofs.MountState(store.Internal{})
 	dir, err := st.NewUpper(ctx, name, base)
@@ -101,19 +102,19 @@ type inspectRefFixture struct {
 type inspectLocalFixture struct {
 	idx       *Index
 	archive   string // non-empty for docker-save single-manifest fixture
-	digest    v1.Hash
+	digest    Digest
 	platforms []PlatformImage
 }
 
 type inspectUpperSpec struct {
 	name   string
-	base   v1.Hash
+	base   Digest
 	active bool
 }
 
 type inspectMountSpec struct {
 	id         string
-	image      v1.Hash
+	image      Digest
 	upperName  string
 	mountPoint string
 	live       bool
@@ -121,7 +122,7 @@ type inspectMountSpec struct {
 	entries    []ReportEntry
 }
 
-// Pillar 2: Shrink-monotonic constructive rapid property test verifying exact
+// Shrink-monotonic constructive rapid property test verifying exact
 // `<==>` field-by-field ground-truth equality across Refs, LocalImages, Uppers,
 // Mounts, and MountStatus with zero manual draw loops and zero switch-IntRange.
 func TestPropertyInspectExactGroundTruth(t *testing.T) {
@@ -139,9 +140,9 @@ func TestPropertyInspectExactGroundTruth(t *testing.T) {
 
 	idxMulti1, err := BuildIndex(ctx, BuildSpec{
 		Config: ImageConfig{Entrypoint: []string{"/bin/a"}},
-		Platforms: map[string]PlatformSpec{
-			"linux/amd64":    {Layers: []LayerSource{{Dir: treeA}}},
-			"linux/arm64/v8": {Layers: []LayerSource{{Dir: treeB}}},
+		Platforms: map[Platform]PlatformSpec{
+			{OS: "linux", Architecture: "amd64"}:                {Layers: []LayerSource{{Dir: treeA}}},
+			{OS: "linux", Architecture: "arm64", Variant: "v8"}: {Layers: []LayerSource{{Dir: treeB}}},
 		},
 	})
 	if err != nil {
@@ -149,10 +150,10 @@ func TestPropertyInspectExactGroundTruth(t *testing.T) {
 	}
 	idxMulti2, err := BuildIndex(ctx, BuildSpec{
 		Config: ImageConfig{Entrypoint: []string{"/bin/b"}},
-		Platforms: map[string]PlatformSpec{
-			"darwin/arm64": {Layers: []LayerSource{{Dir: treeB}}},
-			"linux/amd64":  {Layers: []LayerSource{{Dir: treeC}}},
-			"linux/arm/v7": {Layers: []LayerSource{{Dir: treeA}}},
+		Platforms: map[Platform]PlatformSpec{
+			{OS: "darwin", Architecture: "arm64"}:             {Layers: []LayerSource{{Dir: treeB}}},
+			{OS: "linux", Architecture: "amd64"}:              {Layers: []LayerSource{{Dir: treeC}}},
+			{OS: "linux", Architecture: "arm", Variant: "v7"}: {Layers: []LayerSource{{Dir: treeA}}},
 		},
 	})
 	if err != nil {
@@ -160,8 +161,8 @@ func TestPropertyInspectExactGroundTruth(t *testing.T) {
 	}
 	idxSingle, err := BuildIndex(ctx, BuildSpec{
 		Config: ImageConfig{Entrypoint: []string{"/bin/c"}},
-		Platforms: map[string]PlatformSpec{
-			"linux/amd64": {Layers: []LayerSource{{Dir: treeC}}},
+		Platforms: map[Platform]PlatformSpec{
+			{OS: "linux", Architecture: "amd64"}: {Layers: []LayerSource{{Dir: treeC}}},
 		},
 	})
 	if err != nil {
@@ -169,10 +170,11 @@ func TestPropertyInspectExactGroundTruth(t *testing.T) {
 	}
 
 	singleManifestImg := testPlatformImage(t, v1.Platform{OS: "linux", Architecture: "amd64"}, "single.txt", "single-manifest")
-	singleManifestDigest, err := singleManifestImg.Digest()
+	rawSingleManifestDigest, err := singleManifestImg.Digest()
 	if err != nil {
 		t.Fatal(err)
 	}
+	singleManifestDigest := oci.FromV1Hash(rawSingleManifestDigest)
 
 	regHandler := registry.New(registry.Logger(log.New(io.Discard, "", 0)))
 	regRT := handlerRoundTripper{h: regHandler}
@@ -202,7 +204,7 @@ func TestPropertyInspectExactGroundTruth(t *testing.T) {
 	setupStore, err := New(
 		WithWorkDir(filepath.Join(scratch, "setup-store")),
 		WithTransport(regRT),
-		WithDefaultPlatform(v1.Platform{OS: "linux", Architecture: "amd64"}),
+		WithDefaultPlatform(Platform{OS: "linux", Architecture: "amd64"}),
 		WithAutoGC(false),
 		WithGetenv(func(string) string { return "" }),
 	)
@@ -302,7 +304,7 @@ func TestPropertyInspectExactGroundTruth(t *testing.T) {
 		{archive: dockerSavePath, digest: dockerSaveDigest, platforms: dockerSaveIdx.Platforms()},
 	}
 
-	allDigests := []v1.Hash{
+	allDigests := []Digest{
 		idxMulti1.Digest(),
 		idxMulti2.Digest(),
 		idxSingle.Digest(),
@@ -368,7 +370,7 @@ func TestPropertyInspectExactGroundTruth(t *testing.T) {
 		loaded := rapid.SliceOfNDistinct(
 			rapid.SampledFrom(localPool),
 			0, len(localPool),
-			func(f inspectLocalFixture) v1.Hash { return f.digest },
+			func(f inspectLocalFixture) Digest { return f.digest },
 		).Draw(rt, "loaded")
 
 		uppers := rapid.SliceOfNDistinct(
@@ -386,7 +388,7 @@ func TestPropertyInspectExactGroundTruth(t *testing.T) {
 		ofs, err := New(
 			WithWorkDir(workDir),
 			WithTransport(regRT),
-			WithDefaultPlatform(v1.Platform{OS: "linux", Architecture: "amd64"}),
+			WithDefaultPlatform(Platform{OS: "linux", Architecture: "amd64"}),
 			WithAutoGC(false),
 			WithGetenv(func(string) string { return "" }),
 		)
@@ -427,7 +429,7 @@ func TestPropertyInspectExactGroundTruth(t *testing.T) {
 		beforeLoadUnix := time.Now().UTC().Unix() - 1
 		wantLocals := make([]LocalImageRecord, 0, len(loaded))
 		for _, lf := range loaded {
-			var gotHash v1.Hash
+			var gotHash Digest
 			if lf.archive != "" {
 				var lerr error
 				gotHash, _, lerr = ofs.Load(ctx, lf.archive)
@@ -646,7 +648,7 @@ func assertMountStatusEqual(tb interface {
 	}
 }
 
-// Pillar 3: Public OCIFS fault matrix across nil/zero handles, nil/canceled
+// Public OCIFS fault matrix across nil/zero handles, nil/canceled
 // contexts, invalid/missing mount IDs, closed handles, and corrupt bookkeeping
 // surfacing through root OCIFS methods.
 func TestInspectPublicFaultMatrix(t *testing.T) {
@@ -680,7 +682,7 @@ func TestInspectPublicFaultMatrix(t *testing.T) {
 		if _, _, err := bad.Load(ctx, "absent"); !errors.Is(err, ErrNilStore) {
 			t.Fatalf("Load on nil/zero OCIFS = %v, want ErrNilStore", err)
 		}
-		if _, err := bad.Index(ctx, v1.Hash{}); !errors.Is(err, ErrNilStore) {
+		if _, err := bad.Index(ctx, Digest{}); !errors.Is(err, ErrNilStore) {
 			t.Fatalf("Index on nil/zero OCIFS = %v, want ErrNilStore", err)
 		}
 		if _, err := bad.GC(ctx); !errors.Is(err, ErrNilStore) {
@@ -689,7 +691,7 @@ func TestInspectPublicFaultMatrix(t *testing.T) {
 		if err := bad.RemoveRef(ctx, "ok.io/team/app:v1"); !errors.Is(err, ErrNilStore) {
 			t.Fatalf("RemoveRef on nil/zero OCIFS = %v, want ErrNilStore", err)
 		}
-		if err := bad.RemoveImage(ctx, "not-a-digest"); !errors.Is(err, ErrNilStore) {
+		if err := bad.RemoveImage(ctx, Digest{}); !errors.Is(err, ErrNilStore) {
 			t.Fatalf("RemoveImage on nil/zero OCIFS = %v, want ErrNilStore", err)
 		}
 		if err := bad.RemoveUpper(ctx, "up"); !errors.Is(err, ErrNilStore) {
@@ -705,7 +707,7 @@ func TestInspectPublicFaultMatrix(t *testing.T) {
 			t.Fatalf("BuildIndex on nil/zero OCIFS = %v, want ErrNilStore", err)
 		}
 		var carrierErrs []error
-		for _, cerr := range bad.DiscoverCarriers(ctx, "ok.io/team/app:v1", v1.Hash{}) {
+		for _, cerr := range bad.DiscoverCarriers(ctx, "ok.io/team/app:v1", Digest{}) {
 			carrierErrs = append(carrierErrs, cerr)
 		}
 		if len(carrierErrs) != 1 || !errors.Is(carrierErrs[0], ErrNilStore) {
@@ -787,10 +789,13 @@ func TestInspectPublicFaultMatrix(t *testing.T) {
 	if ErrCommitUnsupported.Error() == "" || ErrInvalidUpperName.Error() != "ocifs: upper name is not a single path element" {
 		t.Fatalf("unexpected exported sentinel strings: %q / %q", ErrCommitUnsupported, ErrInvalidUpperName)
 	}
+	if err := ofs.RemoveImage(ctx, Digest{Algorithm: "sha256", Hex: "not-a-digest"}); !errors.Is(err, ErrInvalidDigest) {
+		t.Fatalf("RemoveImage(invalid digest) = %v, want ErrInvalidDigest", err)
+	}
 	ube := &UpperBaseError{
 		Name:     "u1",
-		Recorded: v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("aa", 32)},
-		Base:     v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("bb", 32)},
+		Recorded: Digest{Algorithm: "sha256", Hex: strings.Repeat("aa", 32)},
+		Base:     Digest{Algorithm: "sha256", Hex: strings.Repeat("bb", 32)},
 	}
 	var targetUBE *UpperBaseError
 	if !errors.As(ube, &targetUBE) || targetUBE.Name != "u1" {
@@ -911,28 +916,28 @@ func TestOCIFSCanonicalDockerHubAndLocalRefsRoundTrip(t *testing.T) {
 	}
 	idxApp, err := BuildIndex(ctx, BuildSpec{
 		Config:    ImageConfig{Entrypoint: []string{"/app"}},
-		Platforms: map[string]PlatformSpec{"linux/amd64": {Layers: []LayerSource{{Dir: srcDir}}}},
+		Platforms: map[Platform]PlatformSpec{{OS: "linux", Architecture: "amd64"}: {Layers: []LayerSource{{Dir: srcDir}}}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	idxAlp, err := BuildIndex(ctx, BuildSpec{
 		Config:    ImageConfig{Entrypoint: []string{"/alp"}},
-		Platforms: map[string]PlatformSpec{"linux/amd64": {Layers: []LayerSource{{Dir: srcDir}}}},
+		Platforms: map[Platform]PlatformSpec{{OS: "linux", Architecture: "amd64"}: {Layers: []LayerSource{{Dir: srcDir}}}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	idxBusy, err := BuildIndex(ctx, BuildSpec{
 		Config:    ImageConfig{Entrypoint: []string{"/busy"}},
-		Platforms: map[string]PlatformSpec{"linux/amd64": {Layers: []LayerSource{{Dir: srcDir}}}},
+		Platforms: map[Platform]PlatformSpec{{OS: "linux", Architecture: "amd64"}: {Layers: []LayerSource{{Dir: srcDir}}}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	idxLocal, err := BuildIndex(ctx, BuildSpec{
 		Config:    ImageConfig{Entrypoint: []string{"/local"}},
-		Platforms: map[string]PlatformSpec{"linux/amd64": {Layers: []LayerSource{{Dir: srcDir}}}},
+		Platforms: map[Platform]PlatformSpec{{OS: "linux", Architecture: "amd64"}: {Layers: []LayerSource{{Dir: srcDir}}}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -956,7 +961,7 @@ func TestOCIFSCanonicalDockerHubAndLocalRefsRoundTrip(t *testing.T) {
 	ofs, err := New(
 		WithWorkDir(workDir),
 		WithTransport(regRT),
-		WithDefaultPlatform(v1.Platform{OS: "linux", Architecture: "amd64"}),
+		WithDefaultPlatform(Platform{OS: "linux", Architecture: "amd64"}),
 		WithAutoGC(false),
 		WithGetenv(func(string) string { return "" }),
 		WithVerifier(func(_ context.Context, id ResolvedIdentity) error {
@@ -1040,7 +1045,7 @@ func TestOCIFSCanonicalDockerHubAndLocalRefsRoundTrip(t *testing.T) {
 	offline, err := New(
 		WithWorkDir(workDir),
 		WithPullPolicy(PullNever),
-		WithDefaultPlatform(v1.Platform{OS: "linux", Architecture: "amd64"}),
+		WithDefaultPlatform(Platform{OS: "linux", Architecture: "amd64"}),
 		WithAutoGC(false),
 		WithGetenv(func(string) string { return "" }),
 	)

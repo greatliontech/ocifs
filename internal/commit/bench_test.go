@@ -5,8 +5,6 @@ package commit
 import (
 	"archive/tar"
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
@@ -14,9 +12,8 @@ import (
 	"testing"
 	"time"
 
-	v1 "github.com/google/go-containerregistry/pkg/v1"
-
 	"github.com/greatliontech/ocifs/internal/layer"
+	"github.com/greatliontech/ocifs/internal/oci"
 	"github.com/greatliontech/ocifs/internal/upper"
 )
 
@@ -29,8 +26,7 @@ func BenchmarkCommitLayer(b *testing.B) {
 	ts := time.Unix(1_700_000_000, 0).UTC()
 	uid, gid := os.Getuid(), os.Getgid()
 	baseContent := bytes.Repeat([]byte("b"), fileSize)
-	baseSum := sha256.Sum256(baseContent)
-	baseDigest := v1.Hash{Algorithm: "sha256", Hex: hex.EncodeToString(baseSum[:])}
+	baseDigest := oci.SHA256Bytes(baseContent)
 
 	l := make(layer.Layer, 0, 1+5+baseFiles)
 	l = append(l, layer.Entry{Header: tar.Header{Name: ".", Typeflag: tar.TypeDir, Mode: 0o755, Uid: uid, Gid: gid, ModTime: ts}})

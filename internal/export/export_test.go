@@ -5,8 +5,6 @@ package export
 import (
 	"archive/tar"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"io/fs"
 	"os"
@@ -15,12 +13,14 @@ import (
 	"testing"
 	"time"
 
-	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"pgregory.net/rapid"
 
 	"github.com/greatliontech/ocifs/internal/layer"
+	"github.com/greatliontech/ocifs/internal/oci"
 	"github.com/greatliontech/ocifs/internal/scratchtest"
 )
+
+const errTestIOBroken Error = "io broke"
 
 // The materializer is pinned against the unified view directly:
 // REQ-export-fidelity's contract is "every unified entry at its
@@ -29,14 +29,13 @@ import (
 
 var baseTime = time.Date(2024, 3, 1, 12, 0, 0, 0, time.UTC)
 
-func digestOf(content []byte) v1.Hash {
-	sum := sha256.Sum256(content)
-	return v1.Hash{Algorithm: "sha256", Hex: hex.EncodeToString(sum[:])}
+func digestOf(content []byte) oci.Digest {
+	return oci.SHA256Bytes(content)
 }
 
 // blobDir writes every registered content into a flat fake CAS and
 // returns the resolver the materializer uses.
-func blobDir(t testing.TB, dir string, contents map[string][]byte) func(v1.Hash) string {
+func blobDir(t testing.TB, dir string, contents map[string][]byte) func(oci.Digest) string {
 	t.Helper()
 	casDir := filepath.Join(dir, "cas")
 	if err := os.MkdirAll(casDir, 0o755); err != nil {
@@ -47,7 +46,7 @@ func blobDir(t testing.TB, dir string, contents map[string][]byte) func(v1.Hash)
 			t.Fatal(err)
 		}
 	}
-	return func(h v1.Hash) string { return filepath.Join(casDir, h.Hex) }
+	return func(h oci.Digest) string { return filepath.Join(casDir, h.Hex) }
 }
 
 func entryFile(name string, content []byte, mode int64, mt time.Time) layer.Entry {
@@ -495,25 +494,29 @@ func TestCollisionErrorNamesBothPaths(t *testing.T) {
 		{Header: tar.Header{Name: "etc/LinkedFile", Typeflag: tar.TypeLink}},
 	}
 	err := collisionError(entries, nil, "etc/config", fs.ErrExist)
-	if err == nil || !strings.Contains(err.Error(), `"etc/Config"`) || !strings.Contains(err.Error(), `"etc/config"`) {
-		t.Fatalf("collision diagnosis = %v, want both spellings named", err)
+	var ee *ExportError
+	if !errors.As(err, &ee) || ee.Kind != ExportCaseCollision || ee.OtherPath != "etc/Config" || ee.Path != "etc/config" {
+		t.Fatalf("collision diagnosis = %v, want ExportCaseCollision naming both spellings", err)
 	}
 	// Deferred links and omitted device entries in entries must not report false collisions.
-	if err := collisionError(entries, nil, "etc/ignoredchar", fs.ErrExist); !errors.Is(err, fs.ErrExist) || strings.Contains(err.Error(), "distinct") {
+	ee = nil
+	if err := collisionError(entries, nil, "etc/ignoredchar", fs.ErrExist); !errors.Is(err, fs.ErrExist) || errors.As(err, &ee) {
 		t.Fatalf("omitted device reported collision: %v", err)
 	}
-	if err := collisionError(entries, nil, "etc/deferredlink", fs.ErrExist); !errors.Is(err, fs.ErrExist) || strings.Contains(err.Error(), "distinct") {
+	ee = nil
+	if err := collisionError(entries, nil, "etc/deferredlink", fs.ErrExist); !errors.Is(err, fs.ErrExist) || errors.As(err, &ee) {
 		t.Fatalf("uncreated deferred link reported collision: %v", err)
 	}
 	// Once created in the links pass, a deferred link collides with a later case-folded link.
-	if err := collisionError(entries, links, "etc/linkedfile", fs.ErrExist); err == nil || !strings.Contains(err.Error(), `"etc/LinkedFile"`) || !strings.Contains(err.Error(), `"etc/linkedfile"`) {
-		t.Fatalf("deferred link collision diagnosis = %v, want both spellings named", err)
+	ee = nil
+	if err := collisionError(entries, links, "etc/linkedfile", fs.ErrExist); !errors.As(err, &ee) || ee.Kind != ExportCaseCollision || ee.OtherPath != "etc/LinkedFile" || ee.Path != "etc/linkedfile" {
+		t.Fatalf("deferred link collision diagnosis = %v, want ExportCaseCollision naming both spellings", err)
 	}
-	if err := collisionError(entries, links, "etc/other", fs.ErrExist); !errors.Is(err, fs.ErrExist) || strings.Contains(err.Error(), "distinct") {
+	ee = nil
+	if err := collisionError(entries, links, "etc/other", fs.ErrExist); !errors.Is(err, fs.ErrExist) || errors.As(err, &ee) {
 		t.Fatalf("non-colliding EEXIST rewritten: %v", err)
 	}
-	sentinel := errors.New("io broke")
-	if err := collisionError(entries, links, "etc/config", sentinel); !errors.Is(err, sentinel) || errors.Is(err, fs.ErrExist) {
+	if err := collisionError(entries, links, "etc/config", errTestIOBroken); !errors.Is(err, errTestIOBroken) || errors.Is(err, fs.ErrExist) {
 		t.Fatalf("unrelated error rewritten: %v", err)
 	}
 }
@@ -543,8 +546,9 @@ func TestMissingBlobFailsNamingEntry(t *testing.T) {
 	if err == nil {
 		t.Fatal("export succeeded with a missing blob")
 	}
-	if !strings.Contains(err.Error(), `"gone"`) || !strings.Contains(err.Error(), digestOf([]byte("absent")).Hex) {
-		t.Fatalf("error %v does not identify the entry and digest", err)
+	var ee *ExportError
+	if !errors.As(err, &ee) || ee.Kind != ExportCopy || ee.Path != "gone" || ee.Digest != digestOf([]byte("absent")) || !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("error %v does not identify ExportCopy for gone and digest", err)
 	}
 }
 
@@ -639,7 +643,7 @@ func TestCancellationAborts(t *testing.T) {
 	// later entry appears.
 	ctx2, cancel2 := context.WithCancel(t.Context())
 	defer cancel2()
-	tripping := func(h v1.Hash) string {
+	tripping := func(h oci.Digest) string {
 		cancel2()
 		return blobPath(h)
 	}
@@ -676,7 +680,7 @@ func TestCancellationAborts(t *testing.T) {
 	ctx3, cancel3 := context.WithCancel(t.Context())
 	defer cancel3()
 	calls := 0
-	tripSecond := func(h v1.Hash) string {
+	tripSecond := func(h oci.Digest) string {
 		calls++
 		if calls == 2 {
 			cancel3()
@@ -691,5 +695,93 @@ func TestCancellationAborts(t *testing.T) {
 	}
 	if b, readErr := os.ReadFile(filepath.Join(rootDir3, "l")); readErr == nil && len(b) != 0 {
 		t.Fatalf("canceled stale-capture copy completed anyway: %q", b)
+	}
+}
+
+func TestMaterializeStructuredErrorEmitters(t *testing.T) {
+	dir := scratchtest.Dir(t, "export-emitters")
+	newRoot := func(name string) *os.Root {
+		rd := filepath.Join(dir, name)
+		if err := os.Mkdir(rd, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		r, err := os.OpenRoot(rd)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = r.Close() })
+		return r
+	}
+
+	// 1. Materialize with unsupported tar Typeflag -> ExportUnsupportedType.
+	unsupportedView, err := layer.Unify([]layer.Layer{{
+		{Header: tar.Header{Name: "dev", Typeflag: tar.TypeDir, Mode: 0o755}},
+		{Header: tar.Header{Name: "dev/sock", Typeflag: 'S', Mode: 0o600}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = Materialize(t.Context(), newRoot("unsupported"), unsupportedView, blobDir(t, dir, nil))
+	var ee *ExportError
+	if !errors.As(err, &ee) || ee.Kind != ExportUnsupportedType || ee.Path != "dev/sock" || ee.Typeflag != 'S' {
+		t.Fatalf("Materialize(unsupported type) = %v, want ExportUnsupportedType(dev/sock, 'S')", err)
+	}
+
+	// 2. MaterializeVerified with zero/invalid Digest -> IntegrityError (zero Actual).
+	zeroDigestView, err := layer.Unify([]layer.Layer{{
+		{Header: tar.Header{Name: "etc", Typeflag: tar.TypeDir, Mode: 0o755}},
+		{Header: tar.Header{Name: "etc/bad", Typeflag: tar.TypeReg, Mode: 0o644, Size: 3}, Digest: oci.Digest{}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	blobs := blobDir(t, dir, nil)
+	err = MaterializeVerified(t.Context(), newRoot("zero-digest"), zeroDigestView, blobs)
+	var ie *IntegrityError
+	if !errors.Is(err, ErrIntegrity) || !errors.As(err, &ie) || !ie.Digest.IsZero() || !ie.Actual.IsZero() || ie.Path != blobs(oci.Digest{}) {
+		t.Fatalf("MaterializeVerified(zero digest) = %v (%+v), want ErrIntegrity with zero Actual", err, ie)
+	}
+
+	// 3. MaterializeVerified with pre-canceled and mid-copy canceled ctx -> context.Canceled / ExportCopy.
+	payload := []byte("verified-copy-payload")
+	dig := digestOf(payload)
+	copyBlobs := blobDir(t, dir, map[string][]byte{dig.Hex: payload})
+	regView, err := layer.Unify([]layer.Layer{{
+		entryFile("bin/app", payload, 0o755, baseTime),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	preCtx, preCancel := context.WithCancel(t.Context())
+	preCancel()
+	if err := MaterializeVerified(preCtx, newRoot("pre-cancel"), regView, copyBlobs); !errors.Is(err, context.Canceled) {
+		t.Fatalf("MaterializeVerified(pre-canceled) = %v, want context.Canceled", err)
+	}
+
+	midCtx, midCancel := context.WithCancel(t.Context())
+	defer midCancel()
+	err = MaterializeVerified(midCtx, newRoot("mid-cancel"), regView, func(h oci.Digest) string {
+		midCancel()
+		return copyBlobs(h)
+	})
+	ee = nil
+	if !errors.Is(err, context.Canceled) || !errors.As(err, &ee) || ee.Kind != ExportCopy || ee.Path != "bin/app" || ee.Digest != dig {
+		t.Fatalf("MaterializeVerified(mid-copy cancel) = %v (%+v), want ExportCopy wrapping context.Canceled", err, ee)
+	}
+
+	// 4. CAS blob read error (directory instead of regular file in CAS) in both Materialize and MaterializeVerified.
+	dirBlob := filepath.Join(dir, "cas-dir-blob")
+	if err := os.Mkdir(dirBlob, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dirBlobFn := func(oci.Digest) string { return dirBlob }
+	ee = nil
+	if err := Materialize(t.Context(), newRoot("read-err-unverified"), regView, dirBlobFn); !errors.As(err, &ee) || ee.Kind != ExportCopy || ee.Path != "bin/app" || ee.Digest != dig {
+		t.Fatalf("Materialize(CAS read error) = %v (%+v), want ExportCopy", err, ee)
+	}
+	ee = nil
+	if err := MaterializeVerified(t.Context(), newRoot("read-err-verified"), regView, dirBlobFn); !errors.As(err, &ee) || ee.Kind != ExportCopy || ee.Path != "bin/app" || ee.Digest != dig {
+		t.Fatalf("MaterializeVerified(CAS read error) = %v (%+v), want ExportCopy", err, ee)
 	}
 }

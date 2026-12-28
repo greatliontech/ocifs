@@ -16,9 +16,7 @@ import (
 	"runtime"
 	"strings"
 	"time"
-
-	"github.com/google/go-containerregistry/pkg/authn"
-	"github.com/google/go-containerregistry/pkg/name"
+	"unicode"
 )
 
 const (
@@ -34,18 +32,17 @@ const (
 	authHelperWaitDelay      = 250 * time.Millisecond
 	tokenUsername            = "<token>"
 	credsNotFoundMsg         = "credentials not found in native keychain"
+	defaultRegistryHost      = "index.docker.io"
+	defaultDockerHubAuthKey  = "https://index.docker.io/v1/"
 )
 
 type ocifsKeychain struct {
-	creds                  map[string]authn.AuthConfig
+	creds                  map[string]AuthConfig
 	includeDefaultKeychain bool
 	getenv                 func(string) string
 }
 
-var (
-	_ authn.Keychain        = (*ocifsKeychain)(nil)
-	_ authn.ContextKeychain = (*ocifsKeychain)(nil)
-)
+var _ Keychain = (*ocifsKeychain)(nil)
 
 func (o *ocifsKeychain) env(key string) string {
 	if o != nil && o.getenv != nil {
@@ -65,38 +62,39 @@ func (o *ocifsKeychain) homeDir() string {
 	return h
 }
 
-// Resolve implements authn.Keychain by delegating to ResolveContext
-// with context.Background() (REQ-api-keychain).
-func (o *ocifsKeychain) Resolve(res authn.Resource) (authn.Authenticator, error) {
-	return o.ResolveContext(context.Background(), res)
-}
-
-// ResolveContext picks the credential whose configured registry or
-// registry/repository prefix is the longest match for the target.
-// With no match, the ambient default keychain applies when enabled —
-// honoring ctx cancellation and output bounds across credential
-// helper subprocesses — else anonymous (REQ-api-keychain).
-func (o *ocifsKeychain) ResolveContext(ctx context.Context, res authn.Resource) (authn.Authenticator, error) {
+// ResolveAuth picks the credential whose configured registry or
+// registry/repository prefix is the longest match for target. With no
+// match, the ambient default keychain applies when enabled — honoring
+// ctx cancellation and output bounds across credential helper
+// subprocesses — else a zero AuthConfig for anonymous access
+// (REQ-api-keychain).
+func (o *ocifsKeychain) ResolveAuth(ctx context.Context, target string) (AuthConfig, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	target := res.String()
+	if err := ctx.Err(); err != nil {
+		return AuthConfig{}, err
+	}
+	if o == nil {
+		return AuthConfig{}, nil
+	}
+	normTarget := normalizeAuthKey(target)
+	if normTarget == "" {
+		return AuthConfig{}, nil
+	}
 	best, found := "", false
 	for k := range o.creds {
-		if prefixMatches(target, k) && (!found || len(k) > len(best)) {
+		if prefixMatches(normTarget, k) && (!found || len(k) > len(best)) {
 			best, found = k, true
 		}
 	}
 	if found {
-		return authn.FromConfig(o.creds[best]), nil
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
+		return o.creds[best], nil
 	}
 	if o.includeDefaultKeychain {
-		return o.resolveAmbientKeychain(ctx, res)
+		return o.resolveAmbientKeychain(ctx, normTarget)
 	}
-	return authn.Anonymous, nil
+	return AuthConfig{}, nil
 }
 
 // prefixMatches reports whether prefix matches target at a
@@ -105,6 +103,9 @@ func (o *ocifsKeychain) ResolveContext(ctx context.Context, res authn.Resource) 
 // credentials scoped to r.io/team must not reach r.io/teammate
 // (REQ-api-keychain).
 func prefixMatches(target, prefix string) bool {
+	if target == "" || prefix == "" {
+		return false
+	}
 	if !strings.HasPrefix(target, prefix) {
 		return false
 	}
@@ -131,27 +132,27 @@ type helperResponse struct {
 	Secret    string `json:"Secret"`
 }
 
-func (o *ocifsKeychain) resolveAmbientKeychain(ctx context.Context, target authn.Resource) (authn.Authenticator, error) {
+func (o *ocifsKeychain) resolveAmbientKeychain(ctx context.Context, target string) (AuthConfig, error) {
 	if envRaw := o.env("DOCKER_AUTH_CONFIG"); envRaw != "" {
 		if len(envRaw) > MaxAuthConfigBytes {
-			return nil, fmt.Errorf("ocifs: DOCKER_AUTH_CONFIG exceeds %d bytes", MaxAuthConfigBytes)
+			return AuthConfig{}, fmt.Errorf("ocifs: DOCKER_AUTH_CONFIG exceeds %d bytes", MaxAuthConfigBytes)
 		}
 		var envCfg dockerConfigFile
 		if err := json.Unmarshal([]byte(envRaw), &envCfg); err != nil {
-			return nil, fmt.Errorf("ocifs: parsing DOCKER_AUTH_CONFIG: %w", err)
+			return AuthConfig{}, fmt.Errorf("ocifs: parsing DOCKER_AUTH_CONFIG: %w", err)
 		}
 		auth, err := o.resolveFromConfig(ctx, &envCfg, target)
 		if err != nil {
-			return nil, err
+			return AuthConfig{}, err
 		}
-		if auth != authn.Anonymous {
+		if !auth.IsZero() {
 			return auth, nil
 		}
 	}
 
 	for _, cfgPath := range o.ambientConfigPaths() {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return AuthConfig{}, err
 		}
 		cfg, err := loadDockerConfigFile(cfgPath)
 		if err != nil {
@@ -159,17 +160,17 @@ func (o *ocifsKeychain) resolveAmbientKeychain(ctx context.Context, target authn
 				// Ambient config disappeared between Stat and Open. Skip it.
 				continue
 			}
-			return nil, err
+			return AuthConfig{}, err
 		}
 		auth, err := o.resolveFromConfig(ctx, cfg, target)
 		if err != nil {
-			return nil, err
+			return AuthConfig{}, err
 		}
-		if auth != authn.Anonymous {
+		if !auth.IsZero() {
 			return auth, nil
 		}
 	}
-	return authn.Anonymous, nil
+	return AuthConfig{}, nil
 }
 
 func (o *ocifsKeychain) ambientConfigPaths() []string {
@@ -243,31 +244,36 @@ func loadDockerConfigFile(path string) (*dockerConfigFile, error) {
 	return &cfg, nil
 }
 
-func (o *ocifsKeychain) resolveFromConfig(ctx context.Context, cfg *dockerConfigFile, target authn.Resource) (authn.Authenticator, error) {
-	prefixes := targetSegmentPrefixes(target)
+func (o *ocifsKeychain) resolveFromConfig(ctx context.Context, cfg *dockerConfigFile, target string) (AuthConfig, error) {
+	normTarget := normalizeAuthKey(target)
+	if normTarget == "" {
+		return AuthConfig{}, nil
+	}
+	prefixes := targetSegmentPrefixes(normTarget)
+	reg, _, _ := strings.Cut(normTarget, "/")
 
 	// 1. Per-registry / per-repository credHelpers (longest segment prefix wins).
 	for _, pfx := range prefixes {
 		if helper, serverKey := matchCredHelper(cfg.CredHelpers, pfx); helper != "" {
 			ac, found, err := o.execCredentialHelper(ctx, helper, serverKey)
 			if err != nil {
-				return nil, err
+				return AuthConfig{}, err
 			}
 			if found {
-				return authn.FromConfig(ac), nil
+				return ac, nil
 			}
 		}
 	}
 
 	// 2. Global credsStore queried once at the registry level.
-	if cfg.CredsStore != "" && target.RegistryStr() != "" {
-		serverKey := registryServerKey(target.RegistryStr())
+	if cfg.CredsStore != "" {
+		serverKey := registryServerKey(reg)
 		ac, found, err := o.execCredentialHelper(ctx, cfg.CredsStore, serverKey)
 		if err != nil {
-			return nil, err
+			return AuthConfig{}, err
 		}
 		if found {
-			return authn.FromConfig(ac), nil
+			return ac, nil
 		}
 	}
 
@@ -276,61 +282,44 @@ func (o *ocifsKeychain) resolveFromConfig(ctx context.Context, cfg *dockerConfig
 	for _, pfx := range prefixes {
 		ac, err := matchFileAuth(cfg.Auths, pfx)
 		if err != nil {
-			return nil, err
+			return AuthConfig{}, err
 		}
-		if ac != (authn.AuthConfig{}) {
-			return authn.FromConfig(ac), nil
+		if !ac.IsZero() {
+			return ac, nil
 		}
 	}
-	return authn.Anonymous, nil
+	return AuthConfig{}, nil
 }
 
-func targetSegmentPrefixes(target authn.Resource) []string {
-	full := strings.Trim(target.String(), "/")
+func targetSegmentPrefixes(target string) []string {
+	full := normalizeAuthKey(target)
+	if full == "" {
+		return nil
+	}
 	var out []string
-	seen := map[string]bool{}
-	for cur := full; cur != ""; {
-		norm := normalizeTargetPrefix(cur)
-		if !seen[norm] {
-			seen[norm] = true
-			out = append(out, norm)
-		}
+	for cur := full; ; {
+		out = append(out, cur)
 		idx := strings.LastIndexByte(cur, '/')
 		if idx < 0 {
 			break
 		}
 		cur = cur[:idx]
 	}
-	if reg := strings.Trim(target.RegistryStr(), "/"); reg != "" {
-		normReg := normalizeTargetPrefix(reg)
-		if !seen[normReg] {
-			out = append(out, normReg)
-		}
-	}
 	return out
-}
-
-func normalizeTargetPrefix(s string) string {
-	host, rest, hasPath := strings.Cut(s, "/")
-	host = canonicalRegistryHost(host)
-	if hasPath && rest != "" {
-		return host + "/" + rest
-	}
-	return host
 }
 
 func canonicalRegistryHost(host string) string {
 	h := strings.ToLower(strings.TrimSpace(host))
 	switch h {
-	case "docker.io", "registry-1.docker.io", name.DefaultRegistry:
-		return name.DefaultRegistry
+	case "docker.io", "registry-1.docker.io", defaultRegistryHost:
+		return defaultRegistryHost
 	}
 	return h
 }
 
 func registryServerKey(reg string) string {
-	if canonicalRegistryHost(reg) == name.DefaultRegistry {
-		return authn.DefaultAuthKey
+	if canonicalRegistryHost(reg) == defaultRegistryHost {
+		return defaultDockerHubAuthKey
 	}
 	return strings.ToLower(strings.TrimSpace(reg))
 }
@@ -356,9 +345,9 @@ func matchCredHelper(helpers map[string]string, normTarget string) (helper, serv
 	return helpers[bestRaw], bestRaw
 }
 
-func matchFileAuth(auths map[string]dockerAuthEntry, normTarget string) (authn.AuthConfig, error) {
+func matchFileAuth(auths map[string]dockerAuthEntry, normTarget string) (AuthConfig, error) {
 	if len(auths) == 0 {
-		return authn.AuthConfig{}, nil
+		return AuthConfig{}, nil
 	}
 	bestRaw := ""
 	found := false
@@ -372,20 +361,35 @@ func matchFileAuth(auths map[string]dockerAuthEntry, normTarget string) (authn.A
 		}
 	}
 	if !found {
-		return authn.AuthConfig{}, nil
+		return AuthConfig{}, nil
 	}
 	return decodeAuthEntry(auths[bestRaw])
 }
 
-// normalizeAuthKey canonicalizes Docker/Podman config keys:
-//   - strips http(s):// schemes (case-insensitively) and trailing slashes.
-//   - strips legacy /v1 or /v2 API suffixes ONLY when the key carried an
-//     http(s):// scheme or trailing slash (so a scheme-less repository key
-//     such as "r.io/v2" never widens to registry-wide "r.io").
-//   - lowercases the registry hostname while preserving repository path case.
-//   - unifies Docker Hub's historical hostnames onto index.docker.io.
+// normalizeAuthKey canonicalizes registry/repository prefixes and
+// Docker/Podman config keys as a total idempotent projection:
+//   - strips outer whitespace and rejects interior whitespace, ASCII
+//     control characters, or backslashes.
+//   - strips http(s):// schemes (case-insensitively), rejecting empty
+//     URL authorities (such as "https://" or "https:///v1/") and
+//     invalid authorities (".", "..", "http:", "https:").
+//   - strips leading/trailing slashes, collapses interior "//", and
+//     rejects "." or ".." path segments rather than cleaning/widening.
+//   - strips legacy top-level /v1 or /v2 API suffixes ONLY when the key
+//     carried an http(s):// scheme or trailing slash (so a scheme-less
+//     repository key such as "r.io/v2" never widens to registry-wide "r.io").
+//   - lowercases the registry hostname while preserving repository path case,
+//     and unifies Docker Hub's historical hostnames onto index.docker.io.
 func normalizeAuthKey(k string) string {
 	s := strings.TrimSpace(k)
+	if s == "" {
+		return ""
+	}
+	for _, r := range s {
+		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f || r == '\\' {
+			return ""
+		}
+	}
 	lower := strings.ToLower(s)
 	hadScheme := false
 	switch {
@@ -396,40 +400,59 @@ func normalizeAuthKey(k string) string {
 		s = s[len("http://"):]
 		hadScheme = true
 	}
+	if hadScheme && (s == "" || s[0] == '/') {
+		return ""
+	}
 	hadTrailingSlash := strings.HasSuffix(s, "/")
-	s = strings.TrimSuffix(s, "/")
-	if hadScheme || hadTrailingSlash {
-		for _, apiSuffix := range []string{"/v1", "/v2"} {
-			if host, ok := strings.CutSuffix(s, apiSuffix); ok && !strings.Contains(host, "/") {
-				s = host
-				break
+	if !hadScheme {
+		s = strings.TrimLeft(s, "/")
+	}
+	s = strings.TrimRight(s, "/")
+	if s == "" {
+		return ""
+	}
+	rawHost, rawRest, _ := strings.Cut(s, "/")
+	host := canonicalRegistryHost(rawHost)
+	if host == "." || host == ".." || host == "http:" || host == "https:" {
+		return ""
+	}
+	var segs []string
+	if rawRest != "" {
+		for seg := range strings.SplitSeq(rawRest, "/") {
+			if seg == "" {
+				continue
 			}
+			if seg == "." || seg == ".." {
+				return ""
+			}
+			segs = append(segs, seg)
 		}
 	}
-	host, rest, hasPath := strings.Cut(s, "/")
-	host = canonicalRegistryHost(host)
-	if hasPath && rest != "" {
-		return host + "/" + rest
+	if (hadScheme || hadTrailingSlash) && len(segs) == 1 && (segs[0] == "v1" || segs[0] == "v2") {
+		segs = nil
 	}
-	return host
+	if len(segs) == 0 {
+		return host
+	}
+	return host + "/" + strings.Join(segs, "/")
 }
 
-func decodeAuthEntry(e dockerAuthEntry) (authn.AuthConfig, error) {
+func decodeAuthEntry(e dockerAuthEntry) (AuthConfig, error) {
 	username := e.Username
 	password := e.Password
 	if e.Auth != "" {
 		raw, err := base64.StdEncoding.DecodeString(e.Auth)
 		if err != nil {
-			return authn.AuthConfig{}, fmt.Errorf("ocifs: decoding base64 auth entry: %w", err)
+			return AuthConfig{}, fmt.Errorf("ocifs: decoding base64 auth entry: %w", err)
 		}
 		u, p, ok := strings.Cut(string(raw), ":")
 		if !ok {
-			return authn.AuthConfig{}, errors.New("ocifs: invalid base64 auth entry (missing ':')")
+			return AuthConfig{}, errors.New("ocifs: invalid base64 auth entry (missing ':')")
 		}
 		username = u
 		password = strings.Trim(p, "\x00")
 	}
-	return authn.AuthConfig{
+	return AuthConfig{
 		Username:      username,
 		Password:      password,
 		IdentityToken: e.IdentityToken,
@@ -593,12 +616,12 @@ func lookPathInEnv(prog, pathEnv, pathExtEnv string) (string, error) {
 	return "", &exec.Error{Name: prog, Err: exec.ErrNotFound}
 }
 
-func (o *ocifsKeychain) execCredentialHelper(ctx context.Context, helper, serverKey string) (authn.AuthConfig, bool, error) {
+func (o *ocifsKeychain) execCredentialHelper(ctx context.Context, helper, serverKey string) (AuthConfig, bool, error) {
 	if helper == "" || strings.ContainsAny(helper, `/\:`+"\x00") || helper == "." || helper == ".." {
-		return authn.AuthConfig{}, false, fmt.Errorf("ocifs: invalid credential helper name %q", helper)
+		return AuthConfig{}, false, fmt.Errorf("ocifs: invalid credential helper name %q", helper)
 	}
 	if err := ctx.Err(); err != nil {
-		return authn.AuthConfig{}, false, err
+		return AuthConfig{}, false, err
 	}
 
 	prog := "docker-credential-" + helper
@@ -607,7 +630,7 @@ func (o *ocifsKeychain) execCredentialHelper(ctx context.Context, helper, server
 	if o != nil && o.getenv != nil {
 		resolved, lErr := lookPathInEnv(prog, o.getenv("PATH"), o.getenv("PATHEXT"))
 		if lErr != nil {
-			return authn.AuthConfig{}, false, fmt.Errorf("ocifs: credential helper %s: %w", prog, lErr)
+			return AuthConfig{}, false, fmt.Errorf("ocifs: credential helper %s: %w", prog, lErr)
 		}
 		execPath = resolved
 		childEnv = buildHelperEnv(o.getenv)
@@ -628,42 +651,42 @@ func (o *ocifsKeychain) execCredentialHelper(ctx context.Context, helper, server
 	err := cmd.Run()
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return authn.AuthConfig{}, false, fmt.Errorf("ocifs: credential helper %s: %w", prog, ctxErr)
+			return AuthConfig{}, false, fmt.Errorf("ocifs: credential helper %s: %w", prog, ctxErr)
 		}
 		if stdout.exceeded {
-			return authn.AuthConfig{}, false, fmt.Errorf("ocifs: credential helper %s output exceeded %d bytes", prog, MaxAuthHelperBytes)
+			return AuthConfig{}, false, fmt.Errorf("ocifs: credential helper %s output exceeded %d bytes", prog, MaxAuthHelperBytes)
 		}
 		msg := strings.TrimSpace(stdout.buf.String())
 		if msg == "" {
 			msg = strings.TrimSpace(stderr.buf.String())
 		}
 		if msg == credsNotFoundMsg {
-			return authn.AuthConfig{}, false, nil
+			return AuthConfig{}, false, nil
 		}
 		if msg != "" {
-			return authn.AuthConfig{}, false, fmt.Errorf("ocifs: credential helper %s: %w: %s", prog, err, msg)
+			return AuthConfig{}, false, fmt.Errorf("ocifs: credential helper %s: %w: %s", prog, err, msg)
 		}
-		return authn.AuthConfig{}, false, fmt.Errorf("ocifs: credential helper %s: %w", prog, err)
+		return AuthConfig{}, false, fmt.Errorf("ocifs: credential helper %s: %w", prog, err)
 	}
 	if stdout.exceeded {
-		return authn.AuthConfig{}, false, fmt.Errorf("ocifs: credential helper %s output exceeded %d bytes", prog, MaxAuthHelperBytes)
+		return AuthConfig{}, false, fmt.Errorf("ocifs: credential helper %s output exceeded %d bytes", prog, MaxAuthHelperBytes)
 	}
 
 	raw := bytes.TrimSpace(stdout.buf.Bytes())
 	if len(raw) == 0 || string(raw) == credsNotFoundMsg {
-		return authn.AuthConfig{}, false, nil
+		return AuthConfig{}, false, nil
 	}
 	var resp helperResponse
 	if err := json.Unmarshal(raw, &resp); err != nil {
-		return authn.AuthConfig{}, false, fmt.Errorf("ocifs: parsing credential helper %s output: %w", prog, err)
+		return AuthConfig{}, false, fmt.Errorf("ocifs: parsing credential helper %s output: %w", prog, err)
 	}
 	if resp.Username == "" && resp.Secret == "" {
-		return authn.AuthConfig{}, false, nil
+		return AuthConfig{}, false, nil
 	}
 	if resp.Username == tokenUsername {
-		return authn.AuthConfig{IdentityToken: resp.Secret}, true, nil
+		return AuthConfig{IdentityToken: resp.Secret}, true, nil
 	}
-	return authn.AuthConfig{Username: resp.Username, Password: resp.Secret}, true, nil
+	return AuthConfig{Username: resp.Username, Password: resp.Secret}, true, nil
 }
 
 type limitedBuffer struct {

@@ -27,6 +27,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 
 	"github.com/greatliontech/ocifs/internal/atomicfile"
+	"github.com/greatliontech/ocifs/internal/oci"
 )
 
 const (
@@ -37,31 +38,6 @@ const (
 	maxLoadHeaderBytes        int64 = 64 << 20
 	maxUncompressedLayerBytes int64 = 4 << 30
 )
-
-// FormatPlatform renders `<os>/<arch>` or `<os>/<arch>/<variant>`.
-func FormatPlatform(osName, arch, variant string) string {
-	if variant != "" {
-		return osName + "/" + arch + "/" + variant
-	}
-	return osName + "/" + arch
-}
-
-// ValidPlatformToken reports whether s is a non-empty canonical OCI
-// platform segment (`[a-z0-9_-]+`).
-func ValidPlatformToken(s string) bool {
-	if s == "" {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		isLower := c >= 'a' && c <= 'z'
-		isDigit := c >= '0' && c <= '9'
-		if !isLower && !isDigit && c != '_' && c != '-' {
-			return false
-		}
-	}
-	return true
-}
 
 // ValidateContainerSymlinkTarget checks that target (for a symlink at
 // clean relative slash path entrySlash inside container `/`) contains
@@ -102,31 +78,6 @@ func ValidateContainerSymlinkTarget(entrySlash, target string) (string, error) {
 	return path.Clean(target), nil
 }
 
-func sha256Bytes(b []byte) v1.Hash {
-	sum := sha256.Sum256(b)
-	return v1.Hash{Algorithm: "sha256", Hex: hex.EncodeToString(sum[:])}
-}
-
-// ValidSHA256Hash reports whether h is a canonical lowercase 64-nybble
-// SHA-256 digest.
-func ValidSHA256Hash(h v1.Hash) bool {
-	if h.Algorithm != "sha256" || len(h.Hex) != 64 {
-		return false
-	}
-	for i := 0; i < len(h.Hex); i++ {
-		c := h.Hex[i]
-		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
-		if !isHex {
-			return false
-		}
-	}
-	return true
-}
-
-func validSHA256Hash(h v1.Hash) bool {
-	return ValidSHA256Hash(h)
-}
-
 // VerifiedLayer is an immutable, digest- and DiffID-verified in-memory
 // OCI layer implementing v1.Layer.
 type VerifiedLayer struct {
@@ -139,11 +90,11 @@ type VerifiedLayer struct {
 // NewVerifiedLayer constructs an immutable VerifiedLayer from
 // pre-verified compressed bytes, compressed digest, uncompressed
 // DiffID, and media type.
-func NewVerifiedLayer(comp []byte, digest, diffID v1.Hash, mt types.MediaType) *VerifiedLayer {
+func NewVerifiedLayer(comp []byte, digest, diffID oci.Digest, mt types.MediaType) *VerifiedLayer {
 	return &VerifiedLayer{
 		comp:      comp,
-		digest:    digest,
-		diffID:    diffID,
+		digest:    oci.ToV1Hash(digest),
+		diffID:    oci.ToV1Hash(diffID),
 		mediaType: mt,
 	}
 }
@@ -204,8 +155,8 @@ func (img *VerifiedImage) LayerByDiffID(h v1.Hash) (v1.Layer, error) {
 // PlatformEntry pairs a resolved platform with its child manifest
 // digest inside a VerifiedIndex.
 type PlatformEntry struct {
-	Platform v1.Platform
-	Digest   v1.Hash
+	Platform oci.Platform
+	Digest   oci.Digest
 }
 
 // VerifiedIndex is an immutable, cryptographically verified in-memory
@@ -221,7 +172,7 @@ type VerifiedIndex struct {
 
 func (idx *VerifiedIndex) MediaType() (types.MediaType, error) { return idx.mediaType, nil }
 func (idx *VerifiedIndex) Digest() (v1.Hash, error)            { return idx.digest, nil }
-func (idx *VerifiedIndex) Hash() v1.Hash                       { return idx.digest }
+func (idx *VerifiedIndex) Hash() oci.Digest                    { return oci.FromV1Hash(idx.digest) }
 func (idx *VerifiedIndex) Size() (int64, error)                { return int64(len(idx.rawIndex)), nil }
 func (idx *VerifiedIndex) IndexManifest() (*v1.IndexManifest, error) {
 	return idx.index.DeepCopy(), nil
@@ -246,8 +197,8 @@ func (idx *VerifiedIndex) Entries() []PlatformEntry {
 }
 
 // Platforms returns the index's platforms in canonical sorted order.
-func (idx *VerifiedIndex) Platforms() []v1.Platform {
-	out := make([]v1.Platform, len(idx.entries))
+func (idx *VerifiedIndex) Platforms() []oci.Platform {
+	out := make([]oci.Platform, len(idx.entries))
 	for i, e := range idx.entries {
 		out[i] = e.Platform
 	}
@@ -255,14 +206,14 @@ func (idx *VerifiedIndex) Platforms() []v1.Platform {
 }
 
 func openDecompressedBytes(comp []byte) (io.ReadCloser, types.MediaType, error) {
-	if len(comp) >= 2 && comp[0] == 0x1f && comp[1] == 0x8b {
+	if oci.IsGzipMagic(comp) {
 		gr, err := gzip.NewReader(bytes.NewReader(comp))
 		if err != nil {
 			return nil, "", fmt.Errorf("invalid gzip layer stream: %w", err)
 		}
 		return gr, types.OCILayer, nil
 	}
-	if len(comp) >= 4 && comp[0] == 0x28 && comp[1] == 0xb5 && comp[2] == 0x2f && comp[3] == 0xfd {
+	if oci.IsZstdMagic(comp) {
 		zr, err := zstd.NewReader(bytes.NewReader(comp), zstd.WithDecoderConcurrency(1))
 		if err != nil {
 			return nil, "", fmt.Errorf("invalid zstd layer stream: %w", err)
@@ -424,8 +375,8 @@ func readBoundedRegularFromRoot(ctx context.Context, root *os.Root, relSlash str
 	return raw, nil
 }
 
-func readVerifiedBlobFromRoot(ctx context.Context, root *os.Root, want v1.Hash, wantSize, maxBytes int64) ([]byte, error) {
-	if !validSHA256Hash(want) {
+func readVerifiedBlobFromRoot(ctx context.Context, root *os.Root, want oci.Digest, wantSize, maxBytes int64) ([]byte, error) {
+	if !want.Valid() {
 		return nil, fmt.Errorf("unsupported or invalid sha256 digest %q", want)
 	}
 	if wantSize < 0 || wantSize > maxBytes {
@@ -436,7 +387,7 @@ func readVerifiedBlobFromRoot(ctx context.Context, root *os.Root, want v1.Hash, 
 	if err != nil {
 		return nil, fmt.Errorf("blob %s: %w", want, err)
 	}
-	if got := sha256Bytes(raw); got != want {
+	if got := oci.SHA256Bytes(raw); got != want {
 		return nil, fmt.Errorf("blob %s digest mismatch: got %s", want, got)
 	}
 	return raw, nil
@@ -513,7 +464,7 @@ func readVerifiedLayoutRoot(ctx context.Context, root *os.Root, normalize bool) 
 	// Unwrap a single-entry top-level wrapper index when present.
 	if len(im.Manifests) == 1 && im.Manifests[0].MediaType.IsIndex() {
 		wd := im.Manifests[0]
-		innerRaw, err := readVerifiedBlobFromRoot(ctx, root, wd.Digest, wd.Size, maxLayoutMetadataBytes)
+		innerRaw, err := readVerifiedBlobFromRoot(ctx, root, oci.FromV1Hash(wd.Digest), wd.Size, maxLayoutMetadataBytes)
 		if err != nil {
 			return nil, fmt.Errorf("layout wrapper index: %w", err)
 		}
@@ -531,21 +482,21 @@ func readVerifiedLayoutRoot(ctx context.Context, root *os.Root, normalize bool) 
 		im = innerIM
 	}
 
-	return verifyIndexManifest(ctx, "layout index", rawIdx, im, im.MediaType, normalize, func(ctx context.Context, want v1.Hash, wantSize, maxBytes int64) ([]byte, error) {
+	return verifyIndexManifest(ctx, "layout index", rawIdx, im, im.MediaType, normalize, func(ctx context.Context, want oci.Digest, wantSize, maxBytes int64) ([]byte, error) {
 		return readVerifiedBlobFromRoot(ctx, root, want, wantSize, maxBytes)
 	})
 }
 
-type verifiedBlobReader func(ctx context.Context, want v1.Hash, wantSize, maxBytes int64) ([]byte, error)
+type verifiedBlobReader func(ctx context.Context, want oci.Digest, wantSize, maxBytes int64) ([]byte, error)
 
 func verifyChildImage(
 	ctx context.Context,
 	readBlob verifiedBlobReader,
-	manDigest v1.Hash,
+	manDigest oci.Digest,
 	rawMan []byte,
 	descMT types.MediaType,
 	allowUnknownConfig bool,
-	verifiedLayers map[v1.Hash]*VerifiedLayer,
+	verifiedLayers map[oci.Digest]*VerifiedLayer,
 ) (*VerifiedImage, bool, error) {
 	kind, manMT, err := manifestKind(rawMan)
 	if err != nil {
@@ -567,7 +518,7 @@ func verifyChildImage(
 	if m.Config.Size < 0 {
 		return nil, false, fmt.Errorf("config %s has negative size %d", m.Config.Digest, m.Config.Size)
 	}
-	rawCfg, err := readBlob(ctx, m.Config.Digest, m.Config.Size, maxLayoutMetadataBytes)
+	rawCfg, err := readBlob(ctx, oci.FromV1Hash(m.Config.Digest), m.Config.Size, maxLayoutMetadataBytes)
 	if err != nil {
 		return nil, false, fmt.Errorf("config %s: %w", m.Config.Digest, err)
 	}
@@ -578,7 +529,7 @@ func verifyChildImage(
 	if allowUnknownConfig && isUnknownAttestationPlatform(&v1.Platform{OS: cfg.OS, Architecture: cfg.Architecture}) {
 		return nil, true, nil
 	}
-	if !ValidPlatformToken(cfg.OS) || !ValidPlatformToken(cfg.Architecture) || (cfg.Variant != "" && !ValidPlatformToken(cfg.Variant)) {
+	if !oci.ValidPlatformToken(cfg.OS) || !oci.ValidPlatformToken(cfg.Architecture) || (cfg.Variant != "" && !oci.ValidPlatformToken(cfg.Variant)) {
 		return nil, false, fmt.Errorf("config %s carries invalid platform %q/%q/%q", m.Config.Digest, cfg.OS, cfg.Architecture, cfg.Variant)
 	}
 	if len(cfg.RootFS.DiffIDs) != len(m.Layers) {
@@ -595,12 +546,13 @@ func verifyChildImage(
 		if ld.Size < 0 {
 			return nil, false, fmt.Errorf("layer %d (%s) has negative size %d", k, ld.Digest, ld.Size)
 		}
-		if !validSHA256Hash(cfg.RootFS.DiffIDs[k]) {
+		if !oci.FromV1Hash(cfg.RootFS.DiffIDs[k]).Valid() {
 			return nil, false, fmt.Errorf("layer %d has invalid diff_id %q", k, cfg.RootFS.DiffIDs[k])
 		}
-		vl, ok := verifiedLayers[ld.Digest]
+		layerDig := oci.FromV1Hash(ld.Digest)
+		vl, ok := verifiedLayers[layerDig]
 		if !ok {
-			compBytes, err := readBlob(ctx, ld.Digest, ld.Size, maxLoadEntryBytes)
+			compBytes, err := readBlob(ctx, layerDig, ld.Size, maxLoadEntryBytes)
 			if err != nil {
 				return nil, false, fmt.Errorf("layer %d (%s): %w", k, ld.Digest, err)
 			}
@@ -621,7 +573,7 @@ func verifyChildImage(
 				diffID:    gotDiffID,
 				mediaType: mt,
 			}
-			verifiedLayers[ld.Digest] = vl
+			verifiedLayers[layerDig] = vl
 		} else {
 			if int64(len(vl.comp)) != ld.Size {
 				return nil, false, fmt.Errorf("layer %d (%s) size %d, want %d", k, ld.Digest, len(vl.comp), ld.Size)
@@ -641,7 +593,7 @@ func verifyChildImage(
 	return &VerifiedImage{
 		rawManifest: rawMan,
 		manifest:    m,
-		digest:      manDigest,
+		digest:      oci.ToV1Hash(manDigest),
 		mediaType:   manMT,
 		rawConfig:   rawCfg,
 		config:      cfg,
@@ -664,7 +616,7 @@ func verifyIndexManifest(
 		return nil, fmt.Errorf("%s lists no manifests", scope)
 	}
 
-	verifiedLayers := make(map[v1.Hash]*VerifiedLayer)
+	verifiedLayers := make(map[oci.Digest]*VerifiedLayer)
 	images := make(map[v1.Hash]v1.Image, len(im.Manifests))
 	seenPlatforms := make(map[string]bool, len(im.Manifests))
 	var keptManifests []v1.Descriptor
@@ -685,11 +637,12 @@ func verifyIndexManifest(
 		if md.Size < 0 {
 			return nil, fmt.Errorf("%s child %s has negative size %d", scope, md.Digest, md.Size)
 		}
-		rawMan, err := readBlob(ctx, md.Digest, md.Size, maxLayoutMetadataBytes)
+		mdDigest := oci.FromV1Hash(md.Digest)
+		rawMan, err := readBlob(ctx, mdDigest, md.Size, maxLayoutMetadataBytes)
 		if err != nil {
 			return nil, fmt.Errorf("%s child %s: %w", scope, md.Digest, err)
 		}
-		vImg, skipUnknown, err := verifyChildImage(ctx, readBlob, md.Digest, rawMan, md.MediaType, normalize && isEmptyPlatform(md.Platform), verifiedLayers)
+		vImg, skipUnknown, err := verifyChildImage(ctx, readBlob, mdDigest, rawMan, md.MediaType, normalize && isEmptyPlatform(md.Platform), verifiedLayers)
 		if err != nil {
 			return nil, fmt.Errorf("%s child %s: %w", scope, md.Digest, err)
 		}
@@ -711,7 +664,7 @@ func verifyIndexManifest(
 			needsRewrite = true
 		}
 
-		platKey := FormatPlatform(resolvedPl.OS, resolvedPl.Architecture, resolvedPl.Variant)
+		platKey := oci.FormatPlatform(resolvedPl.OS, resolvedPl.Architecture, resolvedPl.Variant)
 		if seenPlatforms[platKey] {
 			return nil, fmt.Errorf("%s carries duplicate platform %s", scope, platKey)
 		}
@@ -720,8 +673,8 @@ func verifyIndexManifest(
 		images[md.Digest] = vImg
 		keptManifests = append(keptManifests, md)
 		entries = append(entries, PlatformEntry{
-			Platform: resolvedPl,
-			Digest:   md.Digest,
+			Platform: oci.FromV1Platform(resolvedPl),
+			Digest:   mdDigest,
 		})
 	}
 
@@ -752,15 +705,15 @@ func verifyIndexManifest(
 	}
 
 	sort.Slice(entries, func(i, j int) bool {
-		pi := FormatPlatform(entries[i].Platform.OS, entries[i].Platform.Architecture, entries[i].Platform.Variant)
-		pj := FormatPlatform(entries[j].Platform.OS, entries[j].Platform.Architecture, entries[j].Platform.Variant)
+		pi := oci.FormatPlatform(entries[i].Platform.OS, entries[i].Platform.Architecture, entries[i].Platform.Variant)
+		pj := oci.FormatPlatform(entries[j].Platform.OS, entries[j].Platform.Architecture, entries[j].Platform.Variant)
 		return pi < pj
 	})
 
 	return &VerifiedIndex{
 		rawIndex:  rawIdx,
 		index:     im,
-		digest:    sha256Bytes(rawIdx),
+		digest:    oci.ToV1Hash(oci.SHA256Bytes(rawIdx)),
 		mediaType: topMT,
 		images:    images,
 		entries:   entries,
@@ -787,7 +740,7 @@ func verifyOrNormalizePlatform(descPl *v1.Platform, cfg *v1.ConfigFile, normaliz
 			OSVersion:    cfg.OSVersion,
 		}, true, nil
 	}
-	if !ValidPlatformToken(descPl.OS) || !ValidPlatformToken(descPl.Architecture) || (descPl.Variant != "" && !ValidPlatformToken(descPl.Variant)) {
+	if !oci.ValidPlatformToken(descPl.OS) || !oci.ValidPlatformToken(descPl.Architecture) || (descPl.Variant != "" && !oci.ValidPlatformToken(descPl.Variant)) {
 		return v1.Platform{}, false, fmt.Errorf("descriptor carries invalid platform %q/%q/%q", descPl.OS, descPl.Architecture, descPl.Variant)
 	}
 	if descPl.OS != cfg.OS || descPl.Architecture != cfg.Architecture {
@@ -913,14 +866,14 @@ func ExtractBoundedArchiveStream(ctx context.Context, r io.Reader, dstRoot *os.R
 	}
 	br := bufio.NewReader(r)
 	var stream io.Reader = br
-	if hdr, err := br.Peek(4); err == nil && hdr[0] == 0x28 && hdr[1] == 0xb5 && hdr[2] == 0x2f && hdr[3] == 0xfd {
+	if hdr, err := br.Peek(4); err == nil && oci.IsZstdMagic(hdr) {
 		zr, zerr := zstd.NewReader(br, zstd.WithDecoderConcurrency(1))
 		if zerr != nil {
 			return fmt.Errorf("archive zstd stream: %w", zerr)
 		}
 		defer zr.Close()
 		stream = zr
-	} else if hdr2, err2 := br.Peek(2); err2 == nil && hdr2[0] == 0x1f && hdr2[1] == 0x8b {
+	} else if hdr2, err2 := br.Peek(2); err2 == nil && oci.IsGzipMagic(hdr2) {
 		gr, gerr := gzip.NewReader(br)
 		if gerr != nil {
 			return fmt.Errorf("archive gzip stream: %w", gerr)
@@ -1116,10 +1069,10 @@ func readVerifiedDockerSaveRoot(ctx context.Context, root *os.Root) (*VerifiedIn
 		if err != nil {
 			return nil, fmt.Errorf("docker archive entry %d config %q: %w", idx, cfgRel, err)
 		}
-		if !ValidPlatformToken(cfg.OS) || !ValidPlatformToken(cfg.Architecture) || (cfg.Variant != "" && !ValidPlatformToken(cfg.Variant)) {
+		if !oci.ValidPlatformToken(cfg.OS) || !oci.ValidPlatformToken(cfg.Architecture) || (cfg.Variant != "" && !oci.ValidPlatformToken(cfg.Variant)) {
 			return nil, fmt.Errorf("docker archive entry %d config carries invalid platform %q/%q/%q", idx, cfg.OS, cfg.Architecture, cfg.Variant)
 		}
-		platKey := FormatPlatform(cfg.OS, cfg.Architecture, cfg.Variant)
+		platKey := oci.FormatPlatform(cfg.OS, cfg.Architecture, cfg.Variant)
 		if seenPlatforms[platKey] {
 			return nil, fmt.Errorf("docker archive carries duplicate platform %s", platKey)
 		}
@@ -1135,7 +1088,7 @@ func readVerifiedDockerSaveRoot(ctx context.Context, root *os.Root) (*VerifiedIn
 		byDiffID := make(map[v1.Hash]v1.Layer, len(entry.Layers))
 
 		for k, rawLayerRel := range entry.Layers {
-			if !validSHA256Hash(cfg.RootFS.DiffIDs[k]) {
+			if !oci.FromV1Hash(cfg.RootFS.DiffIDs[k]).Valid() {
 				return nil, fmt.Errorf("docker archive entry %d layer %d invalid diff_id %q", idx, k, cfg.RootFS.DiffIDs[k])
 			}
 			layerRel, err := cleanArchiveRelPath(rawLayerRel)
@@ -1146,7 +1099,7 @@ func readVerifiedDockerSaveRoot(ctx context.Context, root *os.Root) (*VerifiedIn
 			if err != nil {
 				return nil, fmt.Errorf("docker archive entry %d layer %q: %w", idx, layerRel, err)
 			}
-			compDigest := sha256Bytes(compBytes)
+			compDigest := oci.ToV1Hash(oci.SHA256Bytes(compBytes))
 			vl, ok := verifiedLayers[compDigest]
 			if !ok {
 				gotDiffID, detectedMT, err := computeUncompressedDiffID(ctx, compBytes)
@@ -1177,7 +1130,7 @@ func readVerifiedDockerSaveRoot(ctx context.Context, root *os.Root) (*VerifiedIn
 			byDiffID[vl.diffID] = vl
 		}
 
-		cfgDigest := sha256Bytes(rawCfg)
+		cfgDigest := oci.ToV1Hash(oci.SHA256Bytes(rawCfg))
 		man := &v1.Manifest{
 			SchemaVersion: 2,
 			MediaType:     types.OCIManifestSchema1,
@@ -1192,7 +1145,7 @@ func readVerifiedDockerSaveRoot(ctx context.Context, root *os.Root) (*VerifiedIn
 		if err != nil {
 			return nil, err
 		}
-		manDigest := sha256Bytes(rawMan)
+		manDigest := oci.ToV1Hash(oci.SHA256Bytes(rawMan))
 		pl := v1.Platform{
 			OS:           cfg.OS,
 			Architecture: cfg.Architecture,
@@ -1234,8 +1187,8 @@ func readVerifiedDockerSaveRoot(ctx context.Context, root *os.Root) (*VerifiedIn
 		manifests[i] = c.desc
 		images[c.desc.Digest] = c.img
 		platEntries[i] = PlatformEntry{
-			Platform: c.pl,
-			Digest:   c.desc.Digest,
+			Platform: oci.FromV1Platform(c.pl),
+			Digest:   oci.FromV1Hash(c.desc.Digest),
 		}
 	}
 	im := &v1.IndexManifest{
@@ -1250,15 +1203,15 @@ func readVerifiedDockerSaveRoot(ctx context.Context, root *os.Root) (*VerifiedIn
 	return &VerifiedIndex{
 		rawIndex:  rawIdx,
 		index:     im,
-		digest:    sha256Bytes(rawIdx),
+		digest:    oci.ToV1Hash(oci.SHA256Bytes(rawIdx)),
 		mediaType: types.OCIImageIndex,
 		images:    images,
 		entries:   platEntries,
 	}, nil
 }
 
-func (s *Store) writeVerifiedOCIBlob(ctx context.Context, want v1.Hash, wantSize int64, open func() (io.ReadCloser, error)) error {
-	if !validSHA256Hash(want) {
+func (s *Store) writeVerifiedOCIBlob(ctx context.Context, want oci.Digest, wantSize int64, open func() (io.ReadCloser, error)) error {
+	if !want.Valid() {
 		return fmt.Errorf("invalid sha256 digest %q", want)
 	}
 	if wantSize < 0 {
@@ -1321,7 +1274,7 @@ func (s *Store) writeVerifiedOCIBlob(ctx context.Context, want v1.Hash, wantSize
 		w.Abort()
 		return fmt.Errorf("blob %s stream length %d, want %d", want, written, wantSize)
 	}
-	got := v1.Hash{Algorithm: "sha256", Hex: hex.EncodeToString(h.Sum(nil))}
+	got := oci.Digest{Algorithm: "sha256", Hex: hex.EncodeToString(h.Sum(nil))}
 	if got != want {
 		w.Abort()
 		return fmt.Errorf("blob %s digest mismatch: got %s", want, got)
@@ -1335,33 +1288,33 @@ func (s *Store) writeVerifiedOCIBlob(ctx context.Context, want v1.Hash, wantSize
 // LoadIndex ingests a verified v1.ImageIndex into the store's
 // localimages namespace under the ingest lease, verifying all child
 // manifest, config, and layer digests before publishing the root row.
-func (s *Store) LoadIndex(ctx context.Context, ii v1.ImageIndex) (v1.Hash, error) {
+func (s *Store) LoadIndex(ctx context.Context, ii v1.ImageIndex) (oci.Digest, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return v1.Hash{}, err
+		return oci.Digest{}, err
 	}
 	if ii == nil {
-		return v1.Hash{}, errors.New("load: nil image index")
+		return oci.Digest{}, errors.New("load: nil image index")
 	}
 
 	rawIdx, err := ii.RawManifest()
 	if err != nil {
-		return v1.Hash{}, err
+		return oci.Digest{}, err
 	}
-	topDigest := sha256Bytes(rawIdx)
+	topDigest := oci.SHA256Bytes(rawIdx)
 	if claimed, err := ii.Digest(); err != nil {
-		return v1.Hash{}, err
-	} else if claimed != topDigest {
-		return v1.Hash{}, fmt.Errorf("load: index digest %s mismatches raw bytes %s", claimed, topDigest)
+		return oci.Digest{}, err
+	} else if oci.FromV1Hash(claimed) != topDigest {
+		return oci.Digest{}, fmt.Errorf("load: index digest %s mismatches raw bytes %s", claimed, topDigest)
 	}
 	im, err := v1.ParseIndexManifest(bytes.NewReader(rawIdx))
 	if err != nil {
-		return v1.Hash{}, fmt.Errorf("load: index %s: %w", topDigest, err)
+		return oci.Digest{}, fmt.Errorf("load: index %s: %w", topDigest, err)
 	}
 	if len(im.Manifests) == 0 {
-		return v1.Hash{}, errors.New("load: index lists no manifests")
+		return oci.Digest{}, errors.New("load: index lists no manifests")
 	}
 	topMT, err := ii.MediaType()
 	if err != nil || topMT == "" {
@@ -1384,94 +1337,94 @@ func (s *Store) LoadIndex(ctx context.Context, ii v1.ImageIndex) (v1.Hash, error
 	children := make([]verifiedChild, 0, len(im.Manifests))
 	for _, md := range im.Manifests {
 		if err := ctx.Err(); err != nil {
-			return v1.Hash{}, err
+			return oci.Digest{}, err
 		}
 		if md.MediaType.IsIndex() {
-			return v1.Hash{}, fmt.Errorf("load: child %s is a nested index", md.Digest)
+			return oci.Digest{}, fmt.Errorf("load: child %s is a nested index", md.Digest)
 		}
-		if !validSHA256Hash(md.Digest) {
-			return v1.Hash{}, fmt.Errorf("load: child descriptor has invalid digest %q", md.Digest)
+		if !oci.FromV1Hash(md.Digest).Valid() {
+			return oci.Digest{}, fmt.Errorf("load: child descriptor has invalid digest %q", md.Digest)
 		}
 		if md.Size < 0 {
-			return v1.Hash{}, fmt.Errorf("load: child %s has negative size %d", md.Digest, md.Size)
+			return oci.Digest{}, fmt.Errorf("load: child %s has negative size %d", md.Digest, md.Size)
 		}
 		img, err := ii.Image(md.Digest)
 		if err != nil {
-			return v1.Hash{}, fmt.Errorf("load: child %s: %w", md.Digest, err)
+			return oci.Digest{}, fmt.Errorf("load: child %s: %w", md.Digest, err)
 		}
 		rawMan, err := img.RawManifest()
 		if err != nil {
-			return v1.Hash{}, fmt.Errorf("load: child %s: %w", md.Digest, err)
+			return oci.Digest{}, fmt.Errorf("load: child %s: %w", md.Digest, err)
 		}
-		if got := sha256Bytes(rawMan); got != md.Digest || int64(len(rawMan)) != md.Size {
-			return v1.Hash{}, fmt.Errorf("load: child %s hash/size %s/%d, want %s/%d", md.Digest, got, len(rawMan), md.Digest, md.Size)
+		if got := oci.SHA256Bytes(rawMan); got != oci.FromV1Hash(md.Digest) || int64(len(rawMan)) != md.Size {
+			return oci.Digest{}, fmt.Errorf("load: child %s hash/size %s/%d, want %s/%d", md.Digest, got, len(rawMan), md.Digest, md.Size)
 		}
 		kind, _, err := manifestKind(rawMan)
 		if err != nil {
-			return v1.Hash{}, fmt.Errorf("load: child %s: %w", md.Digest, err)
+			return oci.Digest{}, fmt.Errorf("load: child %s: %w", md.Digest, err)
 		}
 		if kind != kindManifest {
-			return v1.Hash{}, fmt.Errorf("load: child %s is not an image manifest", md.Digest)
+			return oci.Digest{}, fmt.Errorf("load: child %s is not an image manifest", md.Digest)
 		}
 		m, err := v1.ParseManifest(bytes.NewReader(rawMan))
 		if err != nil {
-			return v1.Hash{}, fmt.Errorf("load: child %s: %w", md.Digest, err)
+			return oci.Digest{}, fmt.Errorf("load: child %s: %w", md.Digest, err)
 		}
-		if !validSHA256Hash(m.Config.Digest) {
-			return v1.Hash{}, fmt.Errorf("load: child %s config has invalid digest %q", md.Digest, m.Config.Digest)
+		if !oci.FromV1Hash(m.Config.Digest).Valid() {
+			return oci.Digest{}, fmt.Errorf("load: child %s config has invalid digest %q", md.Digest, m.Config.Digest)
 		}
 		if m.Config.Size < 0 {
-			return v1.Hash{}, fmt.Errorf("load: child %s config %s has negative size %d", md.Digest, m.Config.Digest, m.Config.Size)
+			return oci.Digest{}, fmt.Errorf("load: child %s config %s has negative size %d", md.Digest, m.Config.Digest, m.Config.Size)
 		}
 		rawCfg, err := img.RawConfigFile()
 		if err != nil {
-			return v1.Hash{}, fmt.Errorf("load: child %s config: %w", md.Digest, err)
+			return oci.Digest{}, fmt.Errorf("load: child %s config: %w", md.Digest, err)
 		}
-		if got := sha256Bytes(rawCfg); got != m.Config.Digest || int64(len(rawCfg)) != m.Config.Size {
-			return v1.Hash{}, fmt.Errorf("load: child %s config hash/size %s/%d, want %s/%d", md.Digest, got, len(rawCfg), m.Config.Digest, m.Config.Size)
+		if got := oci.SHA256Bytes(rawCfg); got != oci.FromV1Hash(m.Config.Digest) || int64(len(rawCfg)) != m.Config.Size {
+			return oci.Digest{}, fmt.Errorf("load: child %s config hash/size %s/%d, want %s/%d", md.Digest, got, len(rawCfg), m.Config.Digest, m.Config.Size)
 		}
 		cfg, err := v1.ParseConfigFile(bytes.NewReader(rawCfg))
 		if err != nil {
-			return v1.Hash{}, fmt.Errorf("load: child %s config: %w", md.Digest, err)
+			return oci.Digest{}, fmt.Errorf("load: child %s config: %w", md.Digest, err)
 		}
 		resolvedPl, _, err := verifyOrNormalizePlatform(md.Platform, cfg, false)
 		if err != nil {
-			return v1.Hash{}, fmt.Errorf("load: child %s: %w", md.Digest, err)
+			return oci.Digest{}, fmt.Errorf("load: child %s: %w", md.Digest, err)
 		}
-		platKey := FormatPlatform(resolvedPl.OS, resolvedPl.Architecture, resolvedPl.Variant)
+		platKey := oci.FormatPlatform(resolvedPl.OS, resolvedPl.Architecture, resolvedPl.Variant)
 		if seenPlatforms[platKey] {
-			return v1.Hash{}, fmt.Errorf("load: index carries duplicate platform %s", platKey)
+			return oci.Digest{}, fmt.Errorf("load: index carries duplicate platform %s", platKey)
 		}
 		seenPlatforms[platKey] = true
 		if len(cfg.RootFS.DiffIDs) != len(m.Layers) {
-			return v1.Hash{}, fmt.Errorf("load: child %s has %d layers and %d diff_ids", md.Digest, len(m.Layers), len(cfg.RootFS.DiffIDs))
+			return oci.Digest{}, fmt.Errorf("load: child %s has %d layers and %d diff_ids", md.Digest, len(m.Layers), len(cfg.RootFS.DiffIDs))
 		}
 		layers, err := img.Layers()
 		if err != nil {
-			return v1.Hash{}, fmt.Errorf("load: child %s layers: %w", md.Digest, err)
+			return oci.Digest{}, fmt.Errorf("load: child %s layers: %w", md.Digest, err)
 		}
 		if len(layers) != len(m.Layers) {
-			return v1.Hash{}, fmt.Errorf("load: child %s returned %d layers for %d descriptors", md.Digest, len(layers), len(m.Layers))
+			return oci.Digest{}, fmt.Errorf("load: child %s returned %d layers for %d descriptors", md.Digest, len(layers), len(m.Layers))
 		}
 		for k, ld := range m.Layers {
 			if ld.MediaType.IsIndex() {
-				return v1.Hash{}, fmt.Errorf("load: child %s layer %d carries index mediaType %q", md.Digest, k, ld.MediaType)
+				return oci.Digest{}, fmt.Errorf("load: child %s layer %d carries index mediaType %q", md.Digest, k, ld.MediaType)
 			}
-			if !validSHA256Hash(ld.Digest) {
-				return v1.Hash{}, fmt.Errorf("load: child %s layer %d has invalid digest %q", md.Digest, k, ld.Digest)
+			if !oci.FromV1Hash(ld.Digest).Valid() {
+				return oci.Digest{}, fmt.Errorf("load: child %s layer %d has invalid digest %q", md.Digest, k, ld.Digest)
 			}
 			if ld.Size < 0 {
-				return v1.Hash{}, fmt.Errorf("load: child %s layer %d (%s) has negative size %d", md.Digest, k, ld.Digest, ld.Size)
+				return oci.Digest{}, fmt.Errorf("load: child %s layer %d (%s) has negative size %d", md.Digest, k, ld.Digest, ld.Size)
 			}
-			if !validSHA256Hash(cfg.RootFS.DiffIDs[k]) {
-				return v1.Hash{}, fmt.Errorf("load: child %s layer %d has invalid diff_id %q", md.Digest, k, cfg.RootFS.DiffIDs[k])
+			if !oci.FromV1Hash(cfg.RootFS.DiffIDs[k]).Valid() {
+				return oci.Digest{}, fmt.Errorf("load: child %s layer %d has invalid diff_id %q", md.Digest, k, cfg.RootFS.DiffIDs[k])
 			}
 			gotDiffID, err := layers[k].DiffID()
 			if err != nil {
-				return v1.Hash{}, fmt.Errorf("load: child %s layer %d diffID: %w", md.Digest, k, err)
+				return oci.Digest{}, fmt.Errorf("load: child %s layer %d diffID: %w", md.Digest, k, err)
 			}
 			if gotDiffID != cfg.RootFS.DiffIDs[k] {
-				return v1.Hash{}, fmt.Errorf("load: child %s layer %d diffID %s, want %s", md.Digest, k, gotDiffID, cfg.RootFS.DiffIDs[k])
+				return oci.Digest{}, fmt.Errorf("load: child %s layer %d diffID %s, want %s", md.Digest, k, gotDiffID, cfg.RootFS.DiffIDs[k])
 			}
 		}
 		children = append(children, verifiedChild{
@@ -1486,7 +1439,7 @@ func (s *Store) LoadIndex(ctx context.Context, ii v1.ImageIndex) (v1.Hash, error
 
 	tok, err := s.AcquireIngestLease(ctx)
 	if err != nil {
-		return v1.Hash{}, err
+		return oci.Digest{}, err
 	}
 	defer func() { _ = s.ReleaseIngestLease(context.WithoutCancel(ctx), tok) }()
 	s.ingestMu.Lock()
@@ -1494,42 +1447,42 @@ func (s *Store) LoadIndex(ctx context.Context, ii v1.ImageIndex) (v1.Hash, error
 
 	for _, c := range children {
 		if err := ctx.Err(); err != nil {
-			return v1.Hash{}, err
+			return oci.Digest{}, err
 		}
 		for k, ld := range c.man.Layers {
 			lyr := c.layers[k]
-			if err := s.writeVerifiedOCIBlob(ctx, ld.Digest, ld.Size, func() (io.ReadCloser, error) {
+			if err := s.writeVerifiedOCIBlob(ctx, oci.FromV1Hash(ld.Digest), ld.Size, func() (io.ReadCloser, error) {
 				return lyr.Compressed()
 			}); err != nil {
-				return v1.Hash{}, fmt.Errorf("load: child %s layer %s: %w", c.desc.Digest, ld.Digest, err)
+				return oci.Digest{}, fmt.Errorf("load: child %s layer %s: %w", c.desc.Digest, ld.Digest, err)
 			}
 		}
-		if err := s.writeVerifiedOCIBlob(ctx, c.man.Config.Digest, c.man.Config.Size, func() (io.ReadCloser, error) {
+		if err := s.writeVerifiedOCIBlob(ctx, oci.FromV1Hash(c.man.Config.Digest), c.man.Config.Size, func() (io.ReadCloser, error) {
 			return io.NopCloser(bytes.NewReader(c.rawCfg)), nil
 		}); err != nil {
-			return v1.Hash{}, err
+			return oci.Digest{}, err
 		}
-		if err := s.writeVerifiedOCIBlob(ctx, c.desc.Digest, c.desc.Size, func() (io.ReadCloser, error) {
+		if err := s.writeVerifiedOCIBlob(ctx, oci.FromV1Hash(c.desc.Digest), c.desc.Size, func() (io.ReadCloser, error) {
 			return io.NopCloser(bytes.NewReader(c.rawMan)), nil
 		}); err != nil {
-			return v1.Hash{}, err
+			return oci.Digest{}, err
 		}
 	}
 
 	if err := s.writeVerifiedOCIBlob(ctx, topDigest, int64(len(rawIdx)), func() (io.ReadCloser, error) {
 		return io.NopCloser(bytes.NewReader(rawIdx)), nil
 	}); err != nil {
-		return v1.Hash{}, err
+		return oci.Digest{}, err
 	}
 	if err := s.appendDescriptor(v1.Descriptor{
 		MediaType: topMT,
 		Size:      int64(len(rawIdx)),
-		Digest:    topDigest,
+		Digest:    oci.ToV1Hash(topDigest),
 	}); err != nil {
-		return v1.Hash{}, err
+		return oci.Digest{}, err
 	}
 	if err := s.bk.LocalImagePut(ctx, topDigest, time.Now().Unix()); err != nil {
-		return v1.Hash{}, err
+		return oci.Digest{}, err
 	}
 	return topDigest, nil
 }
@@ -1538,43 +1491,43 @@ func (s *Store) LoadIndex(ctx context.Context, ii v1.ImageIndex) (v1.Hash, error
 // Layout tar/tar.gz/tar.zst archive, or a docker save archive into
 // localimages and returns the local top-level digest and available
 // platforms.
-func (s *Store) Load(ctx context.Context, srcPath string) (v1.Hash, []v1.Platform, error) {
+func (s *Store) Load(ctx context.Context, srcPath string) (oci.Digest, []oci.Platform, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return v1.Hash{}, nil, err
+		return oci.Digest{}, nil, err
 	}
 	if strings.TrimSpace(srcPath) == "" {
-		return v1.Hash{}, nil, errors.New("load: empty path")
+		return oci.Digest{}, nil, errors.New("load: empty path")
 	}
 	cleanPath := filepath.Clean(srcPath)
 	lfi, err := os.Lstat(cleanPath)
 	if err != nil {
-		return v1.Hash{}, nil, err
+		return oci.Digest{}, nil, err
 	}
 	if lfi.Mode()&fs.ModeSymlink != 0 {
-		return v1.Hash{}, nil, fmt.Errorf("load: %s is a symbolic link", srcPath)
+		return oci.Digest{}, nil, fmt.Errorf("load: %s is a symbolic link", srcPath)
 	}
 
 	var vIdx *VerifiedIndex
 	if lfi.IsDir() {
 		vIdx, err = ReadVerifiedLayoutDir(ctx, cleanPath, true)
 		if err != nil {
-			return v1.Hash{}, nil, err
+			return oci.Digest{}, nil, err
 		}
 	} else if lfi.Mode().IsRegular() {
 		vIdx, err = s.readVerifiedArchive(ctx, cleanPath, srcPath)
 		if err != nil {
-			return v1.Hash{}, nil, err
+			return oci.Digest{}, nil, err
 		}
 	} else {
-		return v1.Hash{}, nil, fmt.Errorf("load: %s is neither a directory nor a regular file", srcPath)
+		return oci.Digest{}, nil, fmt.Errorf("load: %s is neither a directory nor a regular file", srcPath)
 	}
 
 	topDigest, err := s.LoadIndex(ctx, vIdx)
 	if err != nil {
-		return v1.Hash{}, nil, err
+		return oci.Digest{}, nil, err
 	}
 	return topDigest, vIdx.Platforms(), nil
 }
@@ -1621,18 +1574,18 @@ func (s *Store) readVerifiedArchive(ctx context.Context, cleanPath, displayPath 
 // in-memory VerifiedIndex from the store's retained OCI blobs, wrapping
 // a single manifest in a single-entry OCI Image Index carrying its
 // configuration platform.
-func (s *Store) ReadIndex(ctx context.Context, digest v1.Hash) (*VerifiedIndex, error) {
+func (s *Store) ReadIndex(ctx context.Context, digest oci.Digest) (*VerifiedIndex, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if !validSHA256Hash(digest) {
-		return nil, fmt.Errorf("index: invalid sha256 digest %q", digest)
+	if !digest.Valid() {
+		return nil, oci.NewReferenceError(oci.RefInvalidDigest, digest.String(), "")
 	}
 
-	opClaim, err := s.BeginOp(ctx, opKindIndex, []v1.Hash{digest}, nil)
+	opClaim, err := s.BeginOp(ctx, opKindIndex, []oci.Digest{digest}, nil)
 	if err != nil {
 		if errors.Is(err, ErrCondemned) {
 			return nil, fmt.Errorf("index %s: %w", digest, ErrGone)
@@ -1641,7 +1594,7 @@ func (s *Store) ReadIndex(ctx context.Context, digest v1.Hash) (*VerifiedIndex, 
 	}
 	defer func() { _ = s.EndOp(context.WithoutCancel(ctx), opClaim) }()
 
-	readStoreBlob := func(ctx context.Context, want v1.Hash, wantSize, maxBytes int64) ([]byte, error) {
+	readStoreBlob := func(ctx context.Context, want oci.Digest, wantSize, maxBytes int64) ([]byte, error) {
 		return s.readRetainedVerifiedBlob(ctx, want, wantSize, maxBytes)
 	}
 
@@ -1655,7 +1608,7 @@ func (s *Store) ReadIndex(ctx context.Context, digest v1.Hash) (*VerifiedIndex, 
 	}
 
 	if topKind == kindManifest {
-		vImg, _, err := verifyChildImage(ctx, readStoreBlob, digest, topRaw, topMT, false, make(map[v1.Hash]*VerifiedLayer))
+		vImg, _, err := verifyChildImage(ctx, readStoreBlob, digest, topRaw, topMT, false, make(map[oci.Digest]*VerifiedLayer))
 		if err != nil {
 			return nil, fmt.Errorf("index %s: %w", digest, err)
 		}
@@ -1663,21 +1616,22 @@ func (s *Store) ReadIndex(ctx context.Context, digest v1.Hash) (*VerifiedIndex, 
 		if childMT == "" {
 			childMT = types.OCIManifestSchema1
 		}
-		pl := v1.Platform{
+		pl := oci.Platform{
 			OS:           vImg.config.OS,
 			Architecture: vImg.config.Architecture,
 			Variant:      vImg.config.Variant,
 			OSVersion:    vImg.config.OSVersion,
 		}
-		pCopy := pl
+		vpl := oci.ToV1Platform(pl)
+		vDigest := oci.ToV1Hash(digest)
 		im := &v1.IndexManifest{
 			SchemaVersion: 2,
 			MediaType:     types.OCIImageIndex,
 			Manifests: []v1.Descriptor{{
 				MediaType: childMT,
 				Size:      int64(len(topRaw)),
-				Digest:    digest,
-				Platform:  &pCopy,
+				Digest:    vDigest,
+				Platform:  &vpl,
 			}},
 		}
 		rawIdx, err := json.Marshal(im)
@@ -1687,9 +1641,9 @@ func (s *Store) ReadIndex(ctx context.Context, digest v1.Hash) (*VerifiedIndex, 
 		return &VerifiedIndex{
 			rawIndex:  rawIdx,
 			index:     im,
-			digest:    sha256Bytes(rawIdx),
+			digest:    oci.ToV1Hash(oci.SHA256Bytes(rawIdx)),
 			mediaType: types.OCIImageIndex,
-			images:    map[v1.Hash]v1.Image{digest: vImg},
+			images:    map[v1.Hash]v1.Image{vDigest: vImg},
 			entries: []PlatformEntry{{
 				Platform: pl,
 				Digest:   digest,
@@ -1704,12 +1658,12 @@ func (s *Store) ReadIndex(ctx context.Context, digest v1.Hash) (*VerifiedIndex, 
 	return verifyIndexManifest(ctx, "index "+digest.String(), topRaw, im, topMT, true, readStoreBlob)
 }
 
-func (s *Store) readRetainedVerifiedBlob(ctx context.Context, want v1.Hash, wantSize, maxBytes int64) ([]byte, error) {
+func (s *Store) readRetainedVerifiedBlob(ctx context.Context, want oci.Digest, wantSize, maxBytes int64) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if !validSHA256Hash(want) {
-		return nil, fmt.Errorf("invalid sha256 digest %q", want)
+	if !want.Valid() {
+		return nil, oci.NewReferenceError(oci.RefInvalidDigest, want.String(), "")
 	}
 	if wantSize > maxBytes {
 		return nil, fmt.Errorf("blob %s declared size %d exceeds limit %d", want, wantSize, maxBytes)
@@ -1746,7 +1700,7 @@ func (s *Store) readRetainedVerifiedBlob(ctx context.Context, want v1.Hash, want
 	if wantSize >= 0 && int64(len(raw)) != wantSize {
 		return nil, fmt.Errorf("blob %s size %d, want %d", want, len(raw), wantSize)
 	}
-	if got := sha256Bytes(raw); got != want {
+	if got := oci.SHA256Bytes(raw); got != want {
 		return nil, fmt.Errorf("blob %s digest mismatch: got %s", want, got)
 	}
 	return raw, nil

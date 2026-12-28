@@ -3,10 +3,9 @@ package ocifs
 import (
 	"archive/tar"
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -30,6 +29,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/klauspost/compress/zstd"
 
+	"github.com/greatliontech/ocifs/internal/oci"
 	"github.com/greatliontech/ocifs/internal/store"
 )
 
@@ -39,15 +39,15 @@ type Compression uint8
 
 const (
 	// CompressionGzip compresses layers with deterministic gzip
-	// (zeroed modification time and unknown OS byte 255) and media
-	// type application/vnd.oci.image.layer.v1.tar+gzip.
+	// (zeroed modification time and unknown OS byte 255) using the
+	// standard OCI gzipped tar layer media type.
 	CompressionGzip Compression = iota
 	// CompressionZstd compresses layers with deterministic
-	// single-threaded zstd and media type
-	// application/vnd.oci.image.layer.v1.tar+zstd.
+	// single-threaded zstd using the standard OCI zstd-compressed tar
+	// layer media type.
 	CompressionZstd
-	// CompressionNone emits uncompressed PAX tar layers with media
-	// type application/vnd.oci.image.layer.v1.tar.
+	// CompressionNone emits uncompressed PAX tar layers using the
+	// standard OCI uncompressed tar layer media type.
 	CompressionNone
 )
 
@@ -115,7 +115,7 @@ type BuildSpec struct {
 	Config      ImageConfig
 	Compression Compression
 	Annotations map[string]string
-	Platforms   map[string]PlatformSpec
+	Platforms   map[Platform]PlatformSpec
 }
 
 // BuildOption configures a single BuildIndex call.
@@ -141,15 +141,15 @@ type PlatformImage = store.PlatformImage
 // for WriteLayout, Registry.Push, OCIFS.LoadIndex, or BaseSource.Index.
 type Index struct {
 	idx       v1.ImageIndex
-	digest    v1.Hash
+	digest    Digest
 	platforms []PlatformImage
 }
 
 // Digest returns the SHA-256 digest of the top-level OCI image index
 // manifest.
-func (i *Index) Digest() v1.Hash {
+func (i *Index) Digest() Digest {
 	if i == nil {
-		return v1.Hash{}
+		return Digest{}
 	}
 	return i.digest
 }
@@ -163,8 +163,38 @@ func (i *Index) Platforms() []PlatformImage {
 	return slices.Clone(i.platforms)
 }
 
-// ImageIndex returns the underlying v1.ImageIndex.
-func (i *Index) ImageIndex() v1.ImageIndex {
+// ConfigFile returns a deep copy of the OCI image configuration for the
+// platform child manifest matching digest in this index (api.md
+// REQ-api-build, REQ-api-layout).
+func (i *Index) ConfigFile(digest Digest) (*ConfigFile, error) {
+	if i == nil || i.idx == nil {
+		return nil, errors.New("ocifs: nil Index")
+	}
+	if !digest.Valid() {
+		return nil, oci.NewReferenceError(RefInvalidDigest, digest.String(), "")
+	}
+	found := false
+	for _, p := range i.platforms {
+		if p.Digest == digest {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return nil, fmt.Errorf("ocifs: manifest %s not found in index %s", digest, i.digest)
+	}
+	img, err := i.idx.Image(oci.ToV1Hash(digest))
+	if err != nil {
+		return nil, err
+	}
+	vcfg, err := img.ConfigFile()
+	if err != nil {
+		return nil, err
+	}
+	return oci.FromV1ConfigFile(vcfg), nil
+}
+
+func (i *Index) imageIndex() v1.ImageIndex {
 	if i == nil {
 		return nil
 	}
@@ -176,11 +206,12 @@ func indexFromVerified(vIdx *store.VerifiedIndex) *Index {
 	platforms := make([]PlatformImage, len(entries))
 	for k, e := range entries {
 		platforms[k] = PlatformImage{
-			Platform:     store.FormatPlatform(e.Platform.OS, e.Platform.Architecture, e.Platform.Variant),
-			OS:           e.Platform.OS,
-			Architecture: e.Platform.Architecture,
-			Variant:      e.Platform.Variant,
-			Digest:       e.Digest,
+			Platform: Platform{
+				OS:           e.Platform.OS,
+				Architecture: e.Platform.Architecture,
+				Variant:      e.Platform.Variant,
+			},
+			Digest: e.Digest,
 		}
 	}
 	return &Index{
@@ -237,17 +268,20 @@ func BuildIndex(ctx context.Context, spec BuildSpec, opts ...BuildOption) (*Inde
 		return nil, errors.New("build: at least one platform is required")
 	}
 
-	rawKeys := make([]string, 0, len(spec.Platforms))
-	parsedPlatforms := make(map[string]v1.Platform, len(spec.Platforms))
+	rawKeys := make([]Platform, 0, len(spec.Platforms))
 	for p := range spec.Platforms {
-		pl, err := parsePlatformKey(p)
-		if err != nil {
-			return nil, fmt.Errorf("build: platform %q: %w", p, err)
-		}
 		rawKeys = append(rawKeys, p)
+	}
+	slices.SortFunc(rawKeys, comparePlatform)
+
+	parsedPlatforms := make(map[Platform]v1.Platform, len(rawKeys))
+	for _, p := range rawKeys {
+		pl, err := validateBuildPlatformKey(p)
+		if err != nil {
+			return nil, fmt.Errorf("build: platform %q: %w", p.String(), err)
+		}
 		parsedPlatforms[p] = pl
 	}
-	sort.Strings(rawKeys)
 
 	remoteOpts := reg.remoteOpts(ctx)
 	layerCache := make(map[string]cachedLayerResult)
@@ -256,7 +290,7 @@ func BuildIndex(ctx context.Context, spec BuildSpec, opts ...BuildOption) (*Inde
 		canonicalKey string
 		platform     v1.Platform
 		img          v1.Image
-		digest       v1.Hash
+		digest       Digest
 	}
 	assembled := make([]assembledPlatform, 0, len(rawKeys))
 	seenResolved := make(map[string]bool, len(rawKeys))
@@ -265,23 +299,24 @@ func BuildIndex(ctx context.Context, spec BuildSpec, opts ...BuildOption) (*Inde
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		keyStr := rawKey.String()
 		ps := spec.Platforms[rawKey]
 		pl := parsedPlatforms[rawKey]
 		if err := validateImageConfig(ps.Config); err != nil {
-			return nil, fmt.Errorf("build: platform %s config: %w", rawKey, err)
+			return nil, fmt.Errorf("build: platform %s config: %w", keyStr, err)
 		}
 		if ps.Base.Ref != "" && ps.Base.Index != nil {
-			return nil, fmt.Errorf("build: platform %s: Base.Ref and Base.Index are mutually exclusive", rawKey)
+			return nil, fmt.Errorf("build: platform %s: Base.Ref and Base.Index are mutually exclusive", keyStr)
 		}
 
 		baseImg, baseCfg, descPl, hasBase, err := resolveBaseImage(&pl, ps.Base, remoteOpts)
 		if err != nil {
-			return nil, fmt.Errorf("build: platform %s: %w", rawKey, err)
+			return nil, fmt.Errorf("build: platform %s: %w", keyStr, err)
 		}
 
 		effCfg, err := resolveEffectiveConfig(baseCfg, hasBase, spec.Config, ps.Config)
 		if err != nil {
-			return nil, fmt.Errorf("build: platform %s: %w", rawKey, err)
+			return nil, fmt.Errorf("build: platform %s: %w", keyStr, err)
 		}
 
 		builtLayers := make([]v1.Layer, 0, len(ps.Layers))
@@ -289,7 +324,7 @@ func BuildIndex(ctx context.Context, spec BuildSpec, opts ...BuildOption) (*Inde
 		for li, layerSrc := range ps.Layers {
 			res, err := packageCanonicalLayer(ctx, layerSrc, effCfg.autoExecEntrypoint, spec.Compression, layerCache)
 			if err != nil {
-				return nil, fmt.Errorf("build: platform %s layer %d: %w", rawKey, li, err)
+				return nil, fmt.Errorf("build: platform %s layer %d: %w", keyStr, li, err)
 			}
 			if res.foundAutoEntrypoint {
 				foundEntrypointInAdded = true
@@ -297,18 +332,18 @@ func BuildIndex(ctx context.Context, spec BuildSpec, opts ...BuildOption) (*Inde
 			builtLayers = append(builtLayers, res.layer)
 		}
 		if effCfg.requireEntrypointInLayers && !foundEntrypointInAdded {
-			return nil, fmt.Errorf("build: platform %s: entrypoint /%s names no regular file in added layers", rawKey, effCfg.autoExecEntrypoint)
+			return nil, fmt.Errorf("build: platform %s: entrypoint /%s names no regular file in added layers", keyStr, effCfg.autoExecEntrypoint)
 		}
 
 		img, err := finalizePlatformImage(baseImg, hasBase, descPl, &pl, builtLayers, effCfg)
 		if err != nil {
-			return nil, fmt.Errorf("build: platform %s: %w", rawKey, err)
+			return nil, fmt.Errorf("build: platform %s: %w", keyStr, err)
 		}
 		d, err := img.Digest()
 		if err != nil {
 			return nil, err
 		}
-		canonKey := store.FormatPlatform(pl.OS, pl.Architecture, pl.Variant)
+		canonKey := oci.FormatPlatform(pl.OS, pl.Architecture, pl.Variant)
 		if seenResolved[canonKey] {
 			return nil, fmt.Errorf("build: duplicate resolved platform %s", canonKey)
 		}
@@ -317,7 +352,7 @@ func BuildIndex(ctx context.Context, spec BuildSpec, opts ...BuildOption) (*Inde
 			canonicalKey: canonKey,
 			platform:     pl,
 			img:          img,
-			digest:       d,
+			digest:       oci.FromV1Hash(d),
 		})
 	}
 
@@ -334,11 +369,12 @@ func BuildIndex(ctx context.Context, spec BuildSpec, opts ...BuildOption) (*Inde
 			Descriptor: v1.Descriptor{Platform: &pCopy},
 		})
 		platforms = append(platforms, PlatformImage{
-			Platform:     item.canonicalKey,
-			OS:           item.platform.OS,
-			Architecture: item.platform.Architecture,
-			Variant:      item.platform.Variant,
-			Digest:       item.digest,
+			Platform: Platform{
+				OS:           item.platform.OS,
+				Architecture: item.platform.Architecture,
+				Variant:      item.platform.Variant,
+			},
+			Digest: item.digest,
 		})
 	}
 	if len(spec.Annotations) > 0 {
@@ -350,7 +386,7 @@ func BuildIndex(ctx context.Context, spec BuildSpec, opts ...BuildOption) (*Inde
 	}
 	return &Index{
 		idx:       idx,
-		digest:    topDigest,
+		digest:    oci.FromV1Hash(topDigest),
 		platforms: platforms,
 	}, nil
 }
@@ -364,23 +400,24 @@ func validateCompression(c Compression) error {
 	}
 }
 
-func parsePlatformKey(raw string) (v1.Platform, error) {
-	parts := strings.Split(raw, "/")
-	if len(parts) != 2 && len(parts) != 3 {
-		return v1.Platform{}, errors.New("must have form <os>/<arch> or <os>/<arch>/<variant>")
+func comparePlatform(a, b Platform) int {
+	return cmp.Or(
+		cmp.Compare(
+			oci.FormatPlatform(a.OS, a.Architecture, a.Variant),
+			oci.FormatPlatform(b.OS, b.Architecture, b.Variant),
+		),
+		cmp.Compare(a.OS, b.OS),
+		cmp.Compare(a.Architecture, b.Architecture),
+		cmp.Compare(a.Variant, b.Variant),
+		cmp.Compare(a.OSVersion, b.OSVersion),
+	)
+}
+
+func validateBuildPlatformKey(p Platform) (v1.Platform, error) {
+	if p.OSVersion != "" || !oci.ValidPlatformToken(p.OS) || !oci.ValidPlatformToken(p.Architecture) || (p.Variant != "" && !oci.ValidPlatformToken(p.Variant)) {
+		return v1.Platform{}, &PlatformError{Kind: PlatformInvalid, Requested: p.String()}
 	}
-	osName, arch := parts[0], parts[1]
-	var variant string
-	if len(parts) == 3 {
-		variant = parts[2]
-		if variant == "" {
-			return v1.Platform{}, errors.New("empty platform variant")
-		}
-	}
-	if !store.ValidPlatformToken(osName) || !store.ValidPlatformToken(arch) || (variant != "" && !store.ValidPlatformToken(variant)) {
-		return v1.Platform{}, errors.New("contains invalid platform characters")
-	}
-	return v1.Platform{OS: osName, Architecture: arch, Variant: variant}, nil
+	return v1.Platform{OS: p.OS, Architecture: p.Architecture, Variant: p.Variant}, nil
 }
 
 func cleanContainerAbsPath(raw string) (string, error) {
@@ -448,7 +485,7 @@ func validateExposedPort(ep string) error {
 	if err != nil || portNum < 1 || portNum > 65535 || strconv.Itoa(portNum) != portStr {
 		return fmt.Errorf("invalid exposed port number in %q", ep)
 	}
-	if hasProto && !store.ValidPlatformToken(proto) {
+	if hasProto && !oci.ValidPlatformToken(proto) {
 		return fmt.Errorf("invalid exposed port protocol in %q", ep)
 	}
 	return nil
@@ -680,12 +717,13 @@ func resolveBaseImage(pl *v1.Platform, base BaseSource, remoteOpts []remote.Opti
 		return fetched, baseCfg, dp, true, nil
 	}
 
-	ref, err := name.NewDigest(base.Ref, name.StrictValidation)
+	parsedRef, err := oci.ParseRemoteDigestReference(base.Ref)
 	if err != nil {
 		return nil, nil, nil, false, fmt.Errorf("base %q must be an explicit digest reference: %w", base.Ref, err)
 	}
-	if store.IsLocalRegistry(ref.Context().RegistryStr()) {
-		return nil, nil, nil, false, fmt.Errorf("base %q uses reserved local namespace %s", base.Ref, store.LocalRegistry)
+	ref, err := name.NewDigest(parsedRef.String(), name.StrictValidation)
+	if err != nil {
+		return nil, nil, nil, false, fmt.Errorf("base %q must be an explicit digest reference: %w", base.Ref, err)
 	}
 	fetched, dp, err := fetchRemoteBaseImage(ref, pl, remoteOpts)
 	if err != nil {
@@ -730,7 +768,7 @@ func validateBaseImageManifest(img v1.Image, baseCfg *v1.ConfigFile) error {
 	if baseMan == nil {
 		return errors.New("nil base manifest")
 	}
-	if !store.ValidSHA256Hash(baseMan.Config.Digest) {
+	if !oci.FromV1Hash(baseMan.Config.Digest).Valid() {
 		return fmt.Errorf("base manifest config carries invalid digest %q", baseMan.Config.Digest)
 	}
 	if baseMan.Config.Size < 0 {
@@ -743,13 +781,13 @@ func validateBaseImageManifest(img v1.Image, baseCfg *v1.ConfigFile) error {
 		if ld.MediaType.IsIndex() {
 			return fmt.Errorf("base manifest layer %d carries index mediaType %q", i, ld.MediaType)
 		}
-		if !store.ValidSHA256Hash(ld.Digest) {
+		if !oci.FromV1Hash(ld.Digest).Valid() {
 			return fmt.Errorf("base manifest layer %d carries invalid digest %q", i, ld.Digest)
 		}
 		if ld.Size < 0 {
 			return fmt.Errorf("base manifest layer %d (%s) carries negative size %d", i, ld.Digest, ld.Size)
 		}
-		if !store.ValidSHA256Hash(baseCfg.RootFS.DiffIDs[i]) {
+		if !oci.FromV1Hash(baseCfg.RootFS.DiffIDs[i]).Valid() {
 			return fmt.Errorf("base config layer %d carries invalid diff_id %q", i, baseCfg.RootFS.DiffIDs[i])
 		}
 	}
@@ -760,10 +798,10 @@ func checkBaseConfigMatchesPlatform(baseCfg *v1.ConfigFile, descPlatform *v1.Pla
 	if baseCfg.OS != pl.OS || baseCfg.Architecture != pl.Architecture {
 		return fmt.Errorf("base is %s/%s, want %s/%s", baseCfg.OS, baseCfg.Architecture, pl.OS, pl.Architecture)
 	}
-	if baseCfg.Variant != "" && !store.ValidPlatformToken(baseCfg.Variant) {
+	if baseCfg.Variant != "" && !oci.ValidPlatformToken(baseCfg.Variant) {
 		return fmt.Errorf("base config carries invalid variant %q", baseCfg.Variant)
 	}
-	if descPlatform != nil && descPlatform.Variant != "" && !store.ValidPlatformToken(descPlatform.Variant) {
+	if descPlatform != nil && descPlatform.Variant != "" && !oci.ValidPlatformToken(descPlatform.Variant) {
 		return fmt.Errorf("base descriptor carries invalid variant %q", descPlatform.Variant)
 	}
 	if pl.Variant != "" && baseCfg.Variant != "" && baseCfg.Variant != pl.Variant {
@@ -801,14 +839,14 @@ func selectFromImageIndex(idx v1.ImageIndex, pl *v1.Platform) (v1.Image, *v1.Pla
 			})
 		}
 	}
-	targetPlat := store.FormatPlatform(pl.OS, pl.Architecture, pl.Variant)
+	targetPlat := oci.FormatPlatform(pl.OS, pl.Architecture, pl.Variant)
 	if len(matches) != 1 {
 		return nil, nil, fmt.Errorf("index carries %d entries for %s, want 1", len(matches), targetPlat)
 	}
 	if matches[0].mediaType.IsIndex() {
 		return nil, nil, fmt.Errorf("index entry %s for %s is a nested index", matches[0].digest, targetPlat)
 	}
-	if !store.ValidSHA256Hash(matches[0].digest) {
+	if !oci.FromV1Hash(matches[0].digest).Valid() {
 		return nil, nil, fmt.Errorf("index entry for %s has invalid digest %q", targetPlat, matches[0].digest)
 	}
 	if matches[0].size < 0 {
@@ -1595,8 +1633,7 @@ func packageCanonicalLayer(
 }
 
 func compressDeterministicLayer(uncomp []byte, compression Compression) (v1.Layer, error) {
-	diffSum := sha256.Sum256(uncomp)
-	diffID := v1.Hash{Algorithm: "sha256", Hex: hex.EncodeToString(diffSum[:])}
+	diffID := oci.SHA256Bytes(uncomp)
 
 	switch compression {
 	case CompressionNone:
@@ -1620,8 +1657,7 @@ func compressDeterministicLayer(uncomp []byte, compression Compression) (v1.Laye
 			return nil, err
 		}
 		comp := cbuf.Bytes()
-		compSum := sha256.Sum256(comp)
-		compDigest := v1.Hash{Algorithm: "sha256", Hex: hex.EncodeToString(compSum[:])}
+		compDigest := oci.SHA256Bytes(comp)
 		return store.NewVerifiedLayer(comp, compDigest, diffID, types.OCILayer), nil
 	case CompressionZstd:
 		var cbuf bytes.Buffer
@@ -1643,8 +1679,7 @@ func compressDeterministicLayer(uncomp []byte, compression Compression) (v1.Laye
 			return nil, err
 		}
 		comp := cbuf.Bytes()
-		compSum := sha256.Sum256(comp)
-		compDigest := v1.Hash{Algorithm: "sha256", Hex: hex.EncodeToString(compSum[:])}
+		compDigest := oci.SHA256Bytes(comp)
 		return store.NewVerifiedLayer(comp, compDigest, diffID, types.OCILayerZStd), nil
 	default:
 		return nil, fmt.Errorf("unsupported compression %d", compression)

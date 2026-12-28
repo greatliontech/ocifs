@@ -20,7 +20,6 @@ import (
 	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
-	"fmt"
 	"hash"
 	"io"
 	"os"
@@ -29,9 +28,8 @@ import (
 	"strings"
 	"time"
 
-	v1 "github.com/google/go-containerregistry/pkg/v1"
-
 	"github.com/greatliontech/ocifs/internal/layer"
+	"github.com/greatliontech/ocifs/internal/oci"
 	"github.com/greatliontech/ocifs/internal/upper"
 )
 
@@ -261,7 +259,7 @@ func Layer(base *layer.View, up *upper.State, w io.Writer) error {
 			}
 			if err := copyFileBuf(tw, f, scratch.buf); err != nil {
 				f.Close()
-				return fmt.Errorf("commit: entry %q: %w", em.hdr.Name, err)
+				return err
 			}
 			f.Close()
 		}
@@ -540,11 +538,10 @@ func baseHasChildren(base *layer.View, dir string) bool {
 // LayerBytes is Layer into memory, plus the digest of the produced
 // tar — the blob digest and diff ID are the same for an uncompressed
 // layer (REQ-writable-commit-image).
-func LayerBytes(base *layer.View, up *upper.State) ([]byte, v1.Hash, error) {
+func LayerBytes(base *layer.View, up *upper.State) ([]byte, oci.Digest, error) {
 	var buf bytes.Buffer
 	if err := Layer(base, up, &buf); err != nil {
-		return nil, v1.Hash{}, err
+		return nil, oci.Digest{}, err
 	}
-	sum := sha256.Sum256(buf.Bytes())
-	return buf.Bytes(), v1.Hash{Algorithm: "sha256", Hex: hex.EncodeToString(sum[:])}, nil
+	return buf.Bytes(), oci.SHA256Bytes(buf.Bytes()), nil
 }

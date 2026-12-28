@@ -1,8 +1,7 @@
 package ocifs
 
 import (
-	v1 "github.com/google/go-containerregistry/pkg/v1"
-
+	"github.com/greatliontech/ocifs/internal/oci"
 	"github.com/greatliontech/ocifs/internal/store"
 )
 
@@ -23,8 +22,8 @@ type UpperBaseError = store.UpperBaseError
 // reference under the store's local namespace (docs/specs/store.md
 // REQ-store-local-images) — usable with Pull, mount.Mount, and Export
 // like any reference, never touching the network.
-func LocalRef(h v1.Hash) string {
-	return store.LocalRef(h)
+func LocalRef(h Digest) string {
+	return oci.LocalRef(h)
 }
 
 type CommitOption func(*commitReq)
@@ -32,7 +31,7 @@ type CommitOption func(*commitReq)
 type commitReq struct {
 	upperDir  string
 	upperName string
-	platform  *v1.Platform
+	platform  *Platform
 }
 
 // CommitWithUpperDir commits the caller-supplied upper directory.
@@ -54,7 +53,7 @@ func CommitWithNamedUpper(name string) CommitOption {
 
 // CommitWithPlatform resolves the base with an explicit platform.
 // Selection semantics match PullWithPlatform.
-func CommitWithPlatform(p v1.Platform) CommitOption {
+func CommitWithPlatform(p Platform) CommitOption {
 	return func(r *commitReq) {
 		r.platform = &p
 	}

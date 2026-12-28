@@ -45,7 +45,7 @@ func TestGCPublicSurface(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := ofs.RemoveImage(t.Context(), committed.Digest().String()); err != nil {
+	if err := ofs.RemoveImage(t.Context(), committed.Digest()); err != nil {
 		t.Fatal(err)
 	}
 	res, err = ofs.GC(t.Context(), ocifs.GCIgnoreGrace())

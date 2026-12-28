@@ -11,10 +11,11 @@ import (
 	"sync"
 	"time"
 
-	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/uuid"
 	"github.com/greatliontech/oslock"
 	"github.com/greatliontech/pando"
+
+	"github.com/greatliontech/ocifs/internal/oci"
 )
 
 // The locks tier (docs/specs/store.md REQ-store-layout, held-lock
@@ -68,7 +69,7 @@ func (s *Store) opLockPath(id string) string {
 // exportLockPath serializes ExportVerified verification, condemnation, and
 // atomic replacement for a single manifest digest so concurrent racers cannot
 // condemn a freshly published pristine cached export.
-func (s *Store) exportLockPath(h v1.Hash) string {
+func (s *Store) exportLockPath(h oci.Digest) string {
 	return s.claimLockPath("export", h.Algorithm+"-"+h.Hex)
 }
 
@@ -98,8 +99,8 @@ const ErrInvalidUpperName Error = "ocifs: upper name is not a single path elemen
 // a different base image digest (writable.md REQ-writable-base-binding).
 type UpperBaseError struct {
 	Name     string
-	Recorded v1.Hash
-	Base     v1.Hash
+	Recorded oci.Digest
+	Base     oci.Digest
 }
 
 func (e *UpperBaseError) Error() string {
@@ -112,7 +113,7 @@ func (e *UpperBaseError) Error() string {
 // reads the winner's binding and validates against it
 // (REQ-writable-base-binding). The returned directory is the dialect
 // tree root.
-func (s *Store) NewUpper(ctx context.Context, name string, base v1.Hash) (string, error) {
+func (s *Store) NewUpper(ctx context.Context, name string, base oci.Digest) (string, error) {
 	if !validMountID(name) {
 		return "", ErrInvalidUpperName
 	}

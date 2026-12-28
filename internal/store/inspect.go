@@ -12,6 +12,7 @@ import (
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/greatliontech/pando"
 
+	"github.com/greatliontech/ocifs/internal/oci"
 	"github.com/greatliontech/ocifs/internal/projection"
 )
 
@@ -31,11 +32,8 @@ const (
 // PlatformImage records a single platform's built or verified manifest
 // digest inside an Index or LocalImageRecord.
 type PlatformImage struct {
-	Platform     string
-	OS           string
-	Architecture string
-	Variant      string
-	Digest       v1.Hash
+	Platform oci.Platform
+	Digest   oci.Digest
 }
 
 // RefRecord describes a cached reference-to-digest resolution row in the
@@ -45,14 +43,14 @@ type RefRecord struct {
 	Registry   string
 	Repository string
 	Identifier string
-	Digest     v1.Hash
+	Digest     oci.Digest
 }
 
 // LocalImageRecord describes a committed or locally loaded image root in
 // the store's localimages keyspace (api.md REQ-api-inspect, store.md
 // REQ-store-bookkeeping).
 type LocalImageRecord struct {
-	Digest    v1.Hash
+	Digest    oci.Digest
 	Reference string
 	Created   time.Time
 	Platforms []PlatformImage
@@ -62,7 +60,7 @@ type LocalImageRecord struct {
 // held-lock active state (api.md REQ-api-inspect, store.md REQ-store-bookkeeping).
 type UpperRecord struct {
 	Name   string
-	Base   v1.Hash
+	Base   oci.Digest
 	Path   string
 	Active bool
 }
@@ -74,7 +72,7 @@ type MountStatus struct {
 	Live           bool
 	ForeignVersion bool
 	PID            int64
-	Image          v1.Hash
+	Image          oci.Digest
 	UpperName      string
 	MountPoint     string
 	Published      bool
@@ -119,7 +117,7 @@ func parseRefRow(k, v []byte) (RefRecord, error) {
 	if rerr != nil || !bytes.Equal(refKey(parsedRef), k) {
 		return RefRecord{}, ErrCorruptBookkeeping
 	}
-	h, err := v1.NewHash(string(v))
+	h, err := oci.ParseDigest(string(v))
 	if err != nil {
 		return RefRecord{}, ErrCorruptBookkeeping
 	}
@@ -165,7 +163,14 @@ func (s *Store) Refs(ctx context.Context) ([]RefRecord, error) {
 
 func comparePlatformImage(a, b PlatformImage) int {
 	return cmp.Or(
-		cmp.Compare(a.Platform, b.Platform),
+		cmp.Compare(
+			oci.FormatPlatform(a.Platform.OS, a.Platform.Architecture, a.Platform.Variant),
+			oci.FormatPlatform(b.Platform.OS, b.Platform.Architecture, b.Platform.Variant),
+		),
+		cmp.Compare(a.Platform.OS, b.Platform.OS),
+		cmp.Compare(a.Platform.Architecture, b.Platform.Architecture),
+		cmp.Compare(a.Platform.Variant, b.Platform.Variant),
+		cmp.Compare(a.Platform.OSVersion, b.Platform.OSVersion),
 		cmp.Compare(a.Digest.String(), b.Digest.String()),
 	)
 }
@@ -180,12 +185,8 @@ func (s *Store) LocalImages(ctx context.Context) ([]LocalImageRecord, error) {
 	}
 	out := []LocalImageRecord{}
 	err = s.walkKeyspace(ksLocalImages, func(k, v []byte) error {
-		rawDigest, ok := digestFromKey(k)
-		if !ok {
-			return ErrCorruptBookkeeping
-		}
-		h, herr := v1.NewHash(rawDigest.String())
-		if herr != nil {
+		h, ok := digestFromKey(k)
+		if !ok || !h.Valid() {
 			return ErrCorruptBookkeeping
 		}
 		if len(v) == 0 {
@@ -204,7 +205,7 @@ func (s *Store) LocalImages(ctx context.Context) ([]LocalImageRecord, error) {
 		}
 		out = append(out, LocalImageRecord{
 			Digest:    h,
-			Reference: LocalRef(h),
+			Reference: oci.LocalRef(h),
 			Created:   time.Unix(createdUnix, 0).UTC(),
 		})
 		return nil
@@ -225,7 +226,7 @@ func (s *Store) LocalImages(ctx context.Context) ([]LocalImageRecord, error) {
 	return out, nil
 }
 
-func (s *Store) readInspectedBlob(ctx context.Context, want v1.Hash) ([]byte, bool, error) {
+func (s *Store) readInspectedBlob(ctx context.Context, want oci.Digest) ([]byte, bool, error) {
 	raw, err := s.readRetainedVerifiedBlob(ctx, want, -1, maxLayoutMetadataBytes)
 	if cerr := ctx.Err(); cerr != nil {
 		return nil, false, cerr
@@ -236,7 +237,7 @@ func (s *Store) readInspectedBlob(ctx context.Context, want v1.Hash) ([]byte, bo
 	return raw, true, nil
 }
 
-func (s *Store) inspectLocalImagePlatforms(ctx context.Context, topDigest v1.Hash) ([]PlatformImage, error) {
+func (s *Store) inspectLocalImagePlatforms(ctx context.Context, topDigest oci.Digest) ([]PlatformImage, error) {
 	topRaw, found, err := s.readInspectedBlob(ctx, topDigest)
 	if err != nil {
 		return nil, err
@@ -257,11 +258,12 @@ func (s *Store) inspectLocalImagePlatforms(ctx context.Context, topDigest v1.Has
 			return []PlatformImage{}, nil
 		}
 		return []PlatformImage{{
-			Platform:     FormatPlatform(osName, arch, variant),
-			OS:           osName,
-			Architecture: arch,
-			Variant:      variant,
-			Digest:       topDigest,
+			Platform: oci.Platform{
+				OS:           osName,
+				Architecture: arch,
+				Variant:      variant,
+			},
+			Digest: topDigest,
 		}}, nil
 	}
 	im, perr := v1.ParseIndexManifest(bytes.NewReader(topRaw))
@@ -276,13 +278,14 @@ func (s *Store) inspectLocalImagePlatforms(ctx context.Context, topDigest v1.Has
 		if isUnknownAttestationPlatform(desc.Platform) {
 			continue
 		}
+		childDigest := oci.FromV1Hash(desc.Digest)
 		var osName, arch, variant string
 		if desc.Platform != nil && desc.Platform.OS != "" && desc.Platform.Architecture != "" {
 			osName, arch, variant = desc.Platform.OS, desc.Platform.Architecture, desc.Platform.Variant
 		} else {
 			var ok bool
 			var cerr error
-			osName, arch, variant, ok, cerr = s.readChildConfigPlatform(ctx, desc.Digest)
+			osName, arch, variant, ok, cerr = s.readChildConfigPlatform(ctx, childDigest)
 			if cerr != nil {
 				return nil, cerr
 			}
@@ -291,18 +294,19 @@ func (s *Store) inspectLocalImagePlatforms(ctx context.Context, topDigest v1.Has
 			}
 		}
 		platforms = append(platforms, PlatformImage{
-			Platform:     FormatPlatform(osName, arch, variant),
-			OS:           osName,
-			Architecture: arch,
-			Variant:      variant,
-			Digest:       desc.Digest,
+			Platform: oci.Platform{
+				OS:           osName,
+				Architecture: arch,
+				Variant:      variant,
+			},
+			Digest: childDigest,
 		})
 	}
 	slices.SortFunc(platforms, comparePlatformImage)
 	return platforms, nil
 }
 
-func (s *Store) readChildConfigPlatform(ctx context.Context, digest v1.Hash) (osName, arch, variant string, ok bool, err error) {
+func (s *Store) readChildConfigPlatform(ctx context.Context, digest oci.Digest) (osName, arch, variant string, ok bool, err error) {
 	raw, found, err := s.readInspectedBlob(ctx, digest)
 	if err != nil || !found {
 		return "", "", "", false, err
@@ -319,7 +323,7 @@ func (s *Store) parseManifestConfigPlatform(ctx context.Context, manRaw []byte) 
 	if perr != nil {
 		return "", "", "", false, nil
 	}
-	cfgRaw, found, err := s.readInspectedBlob(ctx, m.Config.Digest)
+	cfgRaw, found, err := s.readInspectedBlob(ctx, oci.FromV1Hash(m.Config.Digest))
 	if err != nil || !found {
 		return "", "", "", false, err
 	}
@@ -344,7 +348,7 @@ func (s *Store) Uppers(ctx context.Context) ([]UpperRecord, error) {
 		if !validMountID(name) {
 			return ErrCorruptBookkeeping
 		}
-		base, herr := v1.NewHash(string(v))
+		base, herr := oci.ParseDigest(string(v))
 		if herr != nil {
 			return ErrCorruptBookkeeping
 		}
@@ -385,7 +389,7 @@ func inspectMountStatusFromRow(id string, v []byte) (MountStatus, error) {
 	if err != nil {
 		return MountStatus{}, ErrCorruptBookkeeping
 	}
-	if _, herr := v1.NewHash(rec.Image.String()); herr != nil {
+	if !rec.Image.Valid() {
 		return MountStatus{}, ErrCorruptBookkeeping
 	}
 	if rec.UpperName != "" && !validMountID(rec.UpperName) {

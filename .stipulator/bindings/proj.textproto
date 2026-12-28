@@ -148,7 +148,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/ocifs/mount/internal/fusefs.New"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "b273ec7c5577d1ce8e10af67fd45e87d26e7c2fa7ab0591522db21bde39fd9ed"
+  shape_hash: "e175ea93c8e6f071d919b11982a80249b4a9028be3c86a2c14933f62fcea0bdf"
 }
 
 bindings {

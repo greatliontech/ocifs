@@ -12,9 +12,11 @@ import (
 	"sync"
 	"testing"
 
-	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/greatliontech/ocifs/internal/oci"
 	"github.com/greatliontech/ocifs/internal/scratchtest"
 )
+
+const errTestBoom oci.Error = "boom"
 
 func mustNew(t *testing.T) *CAS {
 	t.Helper()
@@ -130,9 +132,8 @@ func (r failReader) Read([]byte) (int, error) { return 0, r.err }
 
 func TestPutErrorLeavesNoResidue(t *testing.T) {
 	c := mustNew(t)
-	boom := errors.New("boom")
-	_, _, err := c.Put(io.MultiReader(strings.NewReader("partial"), failReader{boom}))
-	if !errors.Is(err, boom) {
+	_, _, err := c.Put(io.MultiReader(strings.NewReader("partial"), failReader{errTestBoom}))
+	if !errors.Is(err, errTestBoom) {
 		t.Fatalf("err %v, want boom", err)
 	}
 	entries := 0
@@ -156,7 +157,7 @@ func TestPutErrorLeavesNoResidue(t *testing.T) {
 
 func TestOpenMissing(t *testing.T) {
 	c := mustNew(t)
-	_, err := c.Open(v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("0", 64)})
+	_, err := c.Open(oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("0", 64)})
 	if !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("err %v, want not-exist", err)
 	}
@@ -166,7 +167,7 @@ func TestConcurrentPutSameContent(t *testing.T) {
 	c := mustNew(t)
 	content := bytes.Repeat([]byte("racing"), 1024)
 	var wg sync.WaitGroup
-	keys := make([]v1.Hash, 8)
+	keys := make([]oci.Digest, 8)
 	errs := make([]error, 8)
 	for i := range keys {
 		wg.Add(1)

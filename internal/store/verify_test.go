@@ -10,8 +10,9 @@ import (
 	"strings"
 	"testing"
 
-	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"pgregory.net/rapid"
+
+	"github.com/greatliontech/ocifs/internal/oci"
 )
 
 const errRejected Error = "policy says no"
@@ -93,7 +94,7 @@ func TestPropertyVerifierRejectionLeavesNoTrace(t *testing.T) {
 
 		reg := newTestRegistry()
 		refStr := testHost + "/seam/notrace:v1"
-		var top v1.Hash
+		var top oci.Digest
 		if indexed {
 			idx := makeIndex(t,
 				platformImage{plat: linuxAMD64, img: imageWithPlatform(t, linuxAMD64, newRawLayer(t, tarBytes(t, tfile("a", "amd"))))},
@@ -141,7 +142,7 @@ func TestPropertyVerifierRejectionLeavesNoTrace(t *testing.T) {
 		beforeRefs := refRows(t, dir)
 		var err error
 		if resolve {
-			var got v1.Hash
+			var got oci.Digest
 			got, err = s.Resolve(context.Background(), reqRef)
 			if admitted && (err != nil || got != top) {
 				rt.Fatalf("admitted resolution: %v %v, want %v", got, err, top)

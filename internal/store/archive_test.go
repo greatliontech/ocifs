@@ -13,13 +13,15 @@ import (
 
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
+
+	"github.com/greatliontech/ocifs/internal/oci"
 )
 
 // archiveFixture pushes a two-layer image and returns what an
 // archive must carry: the configuration's bytes and digest, and
 // each layer's compressed bytes by its digest, base to top, as the
 // registry serves them.
-func archiveFixture(t *testing.T, rt handlerTransport, refStr string) (config []byte, configHex string, layers []v1.Hash, blobs map[string][]byte) {
+func archiveFixture(t *testing.T, rt handlerTransport, refStr string) (config []byte, configHex string, layers []oci.Digest, blobs map[string][]byte) {
 	t.Helper()
 	base := newRawLayer(t, tarBytes(t, tdir("bin"), tfile("bin/plugin", "#!/x\n")))
 	top := newRawLayer(t, tarBytes(t, tfile("note", "n")))
@@ -60,7 +62,7 @@ func archiveFixture(t *testing.T, rt handlerTransport, refStr string) (config []
 		if err != nil {
 			t.Fatal(err)
 		}
-		layers = append(layers, d)
+		layers = append(layers, oci.FromV1Hash(d))
 		blobs[d.Hex] = b
 	}
 	return config, h.Hex, layers, blobs
@@ -341,7 +343,7 @@ func TestArchiveDeduplicatesRepeatedLayersAndPreservesOSVersion(t *testing.T) {
 	push(t, reg, refStr, imgRaw)
 
 	s, _ := newTestStore(t, PullIfNotPresent, reg)
-	img, err := s.Image(context.Background(), refStr, &v1.Platform{OS: "windows", Architecture: "amd64"})
+	img, err := s.Image(context.Background(), refStr, &oci.Platform{OS: "windows", Architecture: "amd64"})
 	if err != nil {
 		t.Fatal(err)
 	}

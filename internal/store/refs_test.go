@@ -5,9 +5,9 @@ import (
 	"testing"
 
 	"github.com/google/go-containerregistry/pkg/name"
-	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"pgregory.net/rapid"
 
+	"github.com/greatliontech/ocifs/internal/oci"
 	"github.com/greatliontech/ocifs/internal/scratchtest"
 )
 
@@ -30,15 +30,15 @@ var testRefsMap = map[string]string{
 
 var longComponent = strings.Repeat("l", 220)
 
-func parseTestRefs(t *testing.T) map[name.Reference]v1.Hash {
+func parseTestRefs(t *testing.T) map[name.Reference]oci.Digest {
 	t.Helper()
-	refs := make(map[name.Reference]v1.Hash, len(testRefsMap))
+	refs := make(map[name.Reference]oci.Digest, len(testRefsMap))
 	for tref, thash := range testRefsMap {
 		ref, err := name.ParseReference(tref)
 		if err != nil {
 			t.Fatalf("%s: %v", tref, err)
 		}
-		hash, err := v1.NewHash(thash)
+		hash, err := oci.ParseDigest(thash)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -85,7 +85,7 @@ func TestRefsKeyspaceRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	newHash, err := v1.NewHash("sha256:" + strings.Repeat("cd", 32))
+	newHash, err := oci.ParseDigest("sha256:" + strings.Repeat("cd", 32))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,7 +109,7 @@ func TestRefsSurviveReopen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	hash, err := v1.NewHash("sha256:" + strings.Repeat("ab", 32))
+	hash, err := oci.ParseDigest("sha256:" + strings.Repeat("ab", 32))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,11 +147,11 @@ func TestRefsKeyInjective(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ha, err := v1.NewHash("sha256:" + strings.Repeat("aa", 32))
+	ha, err := oci.ParseDigest("sha256:" + strings.Repeat("aa", 32))
 	if err != nil {
 		t.Fatal(err)
 	}
-	hb, err := v1.NewHash("sha256:" + strings.Repeat("bb", 32))
+	hb, err := oci.ParseDigest("sha256:" + strings.Repeat("bb", 32))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,7 +186,7 @@ func TestRefsRegistryCaseFolds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h, err := v1.NewHash("sha256:" + strings.Repeat("ab", 32))
+	h, err := oci.ParseDigest("sha256:" + strings.Repeat("ab", 32))
 	if err != nil {
 		t.Fatal(err)
 	}

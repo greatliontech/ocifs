@@ -16,7 +16,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/registry"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
@@ -24,6 +23,8 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/tarball"
+
+	"github.com/greatliontech/ocifs/internal/oci"
 	"github.com/greatliontech/ocifs/internal/scratchtest"
 	"github.com/greatliontech/ocifs/internal/store"
 )
@@ -103,7 +104,7 @@ func TestPullSurface(t *testing.T) {
 	ofs, err := New(
 		WithWorkDir(filepath.Join(scratch, "work")),
 		WithPullPolicy(PullIfNotPresent),
-		WithDefaultPlatform(amd64),
+		WithDefaultPlatform(oci.FromV1Platform(amd64)),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -118,7 +119,7 @@ func TestPullSurface(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if img.Digest() != amdDigest {
+	if img.Digest() != oci.FromV1Hash(amdDigest) {
 		t.Fatalf("default-platform pull digest = %s, want %s", img.Digest(), amdDigest)
 	}
 	cf := img.ConfigFile()
@@ -131,7 +132,7 @@ func TestPullSurface(t *testing.T) {
 		t.Fatal(err)
 	}
 	img2, err := ofs.Pull(context.Background(), u.Host+"/test/pullapi@"+idxDigest.String(),
-		PullWithPlatform(v1.Platform{OS: "linux", Architecture: "arm64"}))
+		PullWithPlatform(Platform{OS: "linux", Architecture: "arm64"}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +140,7 @@ func TestPullSurface(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if img2.Digest() != armDigest {
+	if img2.Digest() != oci.FromV1Hash(armDigest) {
 		t.Fatalf("digest+platform pull digest = %s, want %s", img2.Digest(), armDigest)
 	}
 	if cf := img2.ConfigFile(); cf == nil || cf.Architecture != "arm64" {
@@ -218,7 +219,7 @@ func TestVerifierSeamOnAcquisition(t *testing.T) {
 	admit := false
 	ofs, err := New(
 		WithWorkDir(filepath.Join(scratch, "work")),
-		WithDefaultPlatform(amd64),
+		WithDefaultPlatform(oci.FromV1Platform(amd64)),
 		WithVerifier(func(ctx context.Context, id ResolvedIdentity) error {
 			seen = append(seen, id)
 			if !admit {
@@ -237,18 +238,18 @@ func TestVerifierSeamOnAcquisition(t *testing.T) {
 	if !errors.As(err, &verr) || !errors.Is(err, rejected) {
 		t.Fatalf("rejected tag pull returned %v, want VerificationError wrapping the verifier's error", err)
 	}
-	if verr.Reference != refStr || verr.Digest != idxDigest {
+	if verr.Reference != refStr || verr.Digest != oci.FromV1Hash(idxDigest) {
 		t.Fatalf("VerificationError identity = (%q, %s), want (%q, %s)", verr.Reference, verr.Digest, refStr, idxDigest)
 	}
 
 	digestRef := u.Host + "/test/seam@" + idxDigest.String()
-	if _, err := ofs.Pull(context.Background(), digestRef, PullWithPlatform(v1.Platform{OS: "linux", Architecture: "arm64"})); !errors.As(err, &verr) {
+	if _, err := ofs.Pull(context.Background(), digestRef, PullWithPlatform(Platform{OS: "linux", Architecture: "arm64"})); !errors.As(err, &verr) {
 		t.Fatalf("rejected digest pull returned %v, want VerificationError", err)
 	}
 	if len(seen) != 2 {
 		t.Fatalf("verifier ran %d times for two acquisitions", len(seen))
 	}
-	if seen[1].Reference != digestRef || seen[1].Digest != idxDigest {
+	if seen[1].Reference != digestRef || seen[1].Digest != oci.FromV1Hash(idxDigest) {
 		t.Fatalf("digest-arm identity = (%q, %s), want (%q, %s)", seen[1].Reference, seen[1].Digest, digestRef, idxDigest)
 	}
 
@@ -296,7 +297,7 @@ func TestResolveRunsSeamWithoutMaterializing(t *testing.T) {
 	var seen []ResolvedIdentity
 	ofs, err := New(
 		WithWorkDir(filepath.Join(scratch, "work")),
-		WithDefaultPlatform(amd64),
+		WithDefaultPlatform(oci.FromV1Platform(amd64)),
 		WithVerifier(func(ctx context.Context, id ResolvedIdentity) error {
 			seen = append(seen, id)
 			if !admit {
@@ -310,7 +311,7 @@ func TestResolveRunsSeamWithoutMaterializing(t *testing.T) {
 	}
 	t.Cleanup(func() { ofs.Close() })
 	var verr *VerificationError
-	if _, err := ofs.Resolve(context.Background(), refStr); !errors.As(err, &verr) || verr.Digest != idxDigest {
+	if _, err := ofs.Resolve(context.Background(), refStr); !errors.As(err, &verr) || verr.Digest != oci.FromV1Hash(idxDigest) {
 		t.Fatalf("rejected resolution returned %v, want VerificationError at %s", err, idxDigest)
 	}
 	admit = true
@@ -318,15 +319,15 @@ func TestResolveRunsSeamWithoutMaterializing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Digest != idxDigest || res.Reference != refStr {
+	if res.Digest != oci.FromV1Hash(idxDigest) || res.Reference != refStr {
 		t.Fatalf("resolved %+v, want %s", res, idxDigest)
 	}
-	if len(seen) != 2 || seen[1].Digest != idxDigest || len(seen[1].Artifact) == 0 {
+	if len(seen) != 2 || seen[1].Digest != oci.FromV1Hash(idxDigest) || len(seen[1].Artifact) == 0 {
 		t.Fatalf("the seam saw %d identities, last %+v", len(seen), seen[len(seen)-1])
 	}
 	// Nothing materialized, nothing recorded: a pull that may not
 	// reach the network finds no image.
-	never, err := New(WithWorkDir(filepath.Join(scratch, "work")), WithDefaultPlatform(amd64), WithPullPolicy(PullNever))
+	never, err := New(WithWorkDir(filepath.Join(scratch, "work")), WithDefaultPlatform(oci.FromV1Platform(amd64)), WithPullPolicy(PullNever))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -343,7 +344,7 @@ func TestResolveRunsSeamWithoutMaterializing(t *testing.T) {
 	// after the registry is gone.
 	srv.Close()
 	before := len(seen)
-	if res, err := ofs.Resolve(context.Background(), digestRef); err != nil || res.Digest != idxDigest || len(seen) != before+1 {
+	if res, err := ofs.Resolve(context.Background(), digestRef); err != nil || res.Digest != oci.FromV1Hash(idxDigest) || len(seen) != before+1 {
 		t.Fatalf("digest-form resolution without a registry: %+v %v, seam runs %d", res, err, len(seen)-before)
 	}
 }
@@ -419,7 +420,7 @@ func TestTransportServesRegistryInProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 	gated := handlerRoundTripper{h: bearerGate(inner, host, "user", "pass")}
-	ofs, err := New(WithWorkDir(filepath.Join(t.TempDir(), "work")), WithDefaultPlatform(amd64), WithTransport(gated), WithAuthSource(host, authn.AuthConfig{Username: "user", Password: "pass"}))
+	ofs, err := New(WithWorkDir(filepath.Join(t.TempDir(), "work")), WithDefaultPlatform(oci.FromV1Platform(amd64)), WithTransport(gated), WithAuthSource(host, AuthConfig{Username: "user", Password: "pass"}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -428,12 +429,12 @@ func TestTransportServesRegistryInProcess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("pull through the in-process transport: %v", err)
 	}
-	if pulled.Digest() != want {
+	if pulled.Digest() != oci.FromV1Hash(want) {
 		t.Fatalf("pulled %s, want %s", pulled.Digest(), want)
 	}
 	// The wrong credentials are refused by the same challenge, through
 	// the same transport.
-	wrong, err := New(WithWorkDir(filepath.Join(t.TempDir(), "wrong")), WithDefaultPlatform(amd64), WithTransport(gated), WithAuthSource(host, authn.AuthConfig{Username: "user", Password: "nope"}))
+	wrong, err := New(WithWorkDir(filepath.Join(t.TempDir(), "wrong")), WithDefaultPlatform(oci.FromV1Platform(amd64)), WithTransport(gated), WithAuthSource(host, AuthConfig{Username: "user", Password: "nope"}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -444,7 +445,7 @@ func TestTransportServesRegistryInProcess(t *testing.T) {
 	// Without the transport the same host is a dial, and there is
 	// nothing to dial; the attempt is bounded so a proxy in the
 	// environment cannot stretch it.
-	bare, err := New(WithWorkDir(filepath.Join(t.TempDir(), "bare")), WithDefaultPlatform(amd64))
+	bare, err := New(WithWorkDir(filepath.Join(t.TempDir(), "bare")), WithDefaultPlatform(oci.FromV1Platform(amd64)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -474,7 +475,7 @@ func TestResolveUnderPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	push := func(marker string) v1.Hash {
+	push := func(marker string) Digest {
 		idx := mutate.AppendManifests(empty.Index,
 			mutate.IndexAddendum{Add: testPlatformImage(t, amd64, marker, "amd64"), Descriptor: v1.Descriptor{Platform: &amd64}},
 		)
@@ -485,11 +486,11 @@ func TestResolveUnderPolicy(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return h
+		return oci.FromV1Hash(h)
 	}
 	first := push("first")
 	scratch := scratchtest.In(t, filepath.Join(".scratch", "ocifs-resolve-under"))
-	ofs, err := New(WithWorkDir(filepath.Join(scratch, "work")), WithDefaultPlatform(amd64))
+	ofs, err := New(WithWorkDir(filepath.Join(scratch, "work")), WithDefaultPlatform(oci.FromV1Platform(amd64)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -519,7 +520,7 @@ func TestResolveUnderPolicy(t *testing.T) {
 	}
 	// The call's Always materialized nothing and recorded nothing: a
 	// store that may not dial finds no image at the new digest.
-	never, err := New(WithWorkDir(filepath.Join(scratch, "work")), WithDefaultPlatform(amd64), WithPullPolicy(PullNever))
+	never, err := New(WithWorkDir(filepath.Join(scratch, "work")), WithDefaultPlatform(oci.FromV1Platform(amd64)), WithPullPolicy(PullNever))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -547,7 +548,7 @@ func TestConstructionClonesSettingsAndIgnoresNilOptions(t *testing.T) {
 		nil,
 		WithWorkDir(filepath.Join(scratch, "work")),
 		extraOpt,
-		WithAuthSource("r.example.io/team", authn.AuthConfig{Username: "u1", Password: "p1"}),
+		WithAuthSource("r.example.io/team", AuthConfig{Username: "u1", Password: "p1"}),
 		nil,
 	)
 	if err != nil {
@@ -592,7 +593,7 @@ func TestConstructionClonesSettingsAndIgnoresNilOptions(t *testing.T) {
 	if _, err := ofs.Resolve(context.Background(), refStr, nil); err != nil {
 		t.Fatalf("Resolve with nil option: %v", err)
 	}
-	img, err := ofs.Pull(context.Background(), refStr, nil, PullWithPlatform(amd64))
+	img, err := ofs.Pull(context.Background(), refStr, nil, PullWithPlatform(oci.FromV1Platform(amd64)))
 	if err != nil {
 		t.Fatalf("Pull with nil option: %v", err)
 	}
@@ -601,7 +602,7 @@ func TestConstructionClonesSettingsAndIgnoresNilOptions(t *testing.T) {
 	if img.ConfigFile().OS != "linux" {
 		t.Fatalf("Image.ConfigFile() aliased internal config: got %q", img.ConfigFile().OS)
 	}
-	if _, err := ofs.Export(context.Background(), refStr, nil, ExportWithPlatform(amd64)); err != nil {
+	if _, err := ofs.Export(context.Background(), refStr, nil, ExportWithPlatform(oci.FromV1Platform(amd64))); err != nil {
 		t.Fatalf("Export with nil option: %v", err)
 	}
 
@@ -630,12 +631,27 @@ func TestConstructionClonesSettingsAndIgnoresNilOptions(t *testing.T) {
 	if _, err := zeroOCIFS.LoadIndex(context.Background(), nil); err == nil {
 		t.Fatal("zeroOCIFS.LoadIndex succeeded")
 	}
-	if _, err := zeroOCIFS.Index(context.Background(), v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("a", 64)}); err == nil {
+	if _, err := zeroOCIFS.Index(context.Background(), Digest{Algorithm: "sha256", Hex: strings.Repeat("a", 64)}); err == nil {
 		t.Fatal("zeroOCIFS.Index succeeded")
 	}
-	for _, err := range zeroOCIFS.DiscoverCarriers(context.Background(), "example.com/a/b", v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("a", 64)}) {
+	for _, err := range zeroOCIFS.DiscoverCarriers(context.Background(), "example.com/a/b", Digest{Algorithm: "sha256", Hex: strings.Repeat("a", 64)}) {
 		if err == nil {
 			t.Fatal("zeroOCIFS.DiscoverCarriers yielded nil error")
 		}
+	}
+
+	var nilImg *Image
+	if got := nilImg.Digest(); !got.IsZero() {
+		t.Fatalf("(*Image)(nil).Digest() = %v, want zero", got)
+	}
+	if got := nilImg.ConfigFile(); got != nil {
+		t.Fatalf("(*Image)(nil).ConfigFile() = %+v, want nil", got)
+	}
+	var zeroImg Image
+	if got := zeroImg.Digest(); !got.IsZero() {
+		t.Fatalf("(Image{}).Digest() = %v, want zero", got)
+	}
+	if got := zeroImg.ConfigFile(); got != nil {
+		t.Fatalf("(Image{}).ConfigFile() = %+v, want nil", got)
 	}
 }

@@ -12,8 +12,9 @@ import (
 	"strings"
 
 	"github.com/google/go-containerregistry/pkg/name"
-	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/greatliontech/pando"
+
+	"github.com/greatliontech/ocifs/internal/oci"
 )
 
 // bookkeeping is the store's pando database (docs/specs/store.md
@@ -41,8 +42,6 @@ const (
 func bookkeepingKeyspaces() [7]string {
 	return [7]string{ksRefs, ksLayerIdx, ksMounts, ksUppers, ksLocalImages, ksOps, ksGC}
 }
-
-var emptyHash = v1.Hash{}
 
 // refSep joins reference components in a refs key: a byte no
 // registry, repository, or identifier can carry, so the layout is
@@ -298,21 +297,6 @@ func walkTree(tr *pando.Tree, fn func(k, v []byte) error) error {
 	return c.Err()
 }
 
-// parseStoreReference parses an image reference while canonicalizing mixed-case
-// docker.io and index.docker.io registry authorities so default-registry
-// rewriting and implicit library/ repository qualification match lowercased
-// spellings identically.
-func parseStoreReference(raw string) (name.Reference, error) {
-	if first, rest, ok := strings.Cut(raw, "/"); ok &&
-		(strings.EqualFold(first, "docker.io") || strings.EqualFold(first, name.DefaultRegistry)) &&
-		first != strings.ToLower(first) {
-		if ref, err := name.ParseReference(strings.ToLower(first) + "/" + rest); err == nil {
-			return ref, nil
-		}
-	}
-	return name.ParseReference(raw)
-}
-
 // refKey lays a reference out as
 // registry 0x00 repository 0x00 identifier — the registry
 // lowercased and canonicalized across Docker Hub aliases (DNS names
@@ -339,8 +323,8 @@ func refKey(ref name.Reference) []byte {
 // RefGet returns (digest, true, nil) if present, or (zero, false, nil)
 // if missing. It runs a per-operation read transaction, per
 // REQ-store-single-writer's long-lived-reader rule.
-func (b *bookkeeping) RefGet(ctx context.Context, ref name.Reference) (v1.Hash, bool, error) {
-	var h v1.Hash
+func (b *bookkeeping) RefGet(ctx context.Context, ref name.Reference) (oci.Digest, bool, error) {
+	var h oci.Digest
 	found := false
 	err := viewContext(ctx, b.db, func(rtx *pando.Tx) error {
 		ks, err := rtx.Tree(ksRefs)
@@ -353,7 +337,7 @@ func (b *bookkeeping) RefGet(ctx context.Context, ref name.Reference) (v1.Hash, 
 		}
 		// The value is borrowed until transaction close. Parse
 		// inside the transaction.
-		parsed, err := v1.NewHash(string(v))
+		parsed, err := oci.ParseDigest(string(v))
 		if err != nil {
 			return fmt.Errorf("invalid hash in refs row %q: %w", ref, err)
 		}
@@ -370,7 +354,7 @@ func (b *bookkeeping) RefGet(ctx context.Context, ref name.Reference) (v1.Hash, 
 // the row while an un-journaled rename is lost — and does not need
 // to be: a row over a missing blob is the absence self-heal
 // re-derives or re-fetches (REQ-store-self-heal).
-func (b *bookkeeping) RefPut(ctx context.Context, ref name.Reference, hash v1.Hash) error {
+func (b *bookkeeping) RefPut(ctx context.Context, ref name.Reference, hash oci.Digest) error {
 	return b.db.Update(ctx, func(tx *pando.Tx) error {
 		// A root over a digest a live sweep is deleting must back
 		// out to acquisition (REQ-store-gc-safe): this write may
@@ -393,8 +377,8 @@ func (b *bookkeeping) RefPut(ctx context.Context, ref name.Reference, hash v1.Ha
 // without replacement (writable.md REQ-writable-base-binding): the
 // first binder wins, and every caller gets the recorded base back
 // for validation.
-func (b *bookkeeping) UpperBind(ctx context.Context, name string, base v1.Hash) (v1.Hash, error) {
-	var recorded v1.Hash
+func (b *bookkeeping) UpperBind(ctx context.Context, name string, base oci.Digest) (oci.Digest, error) {
+	var recorded oci.Digest
 	err := b.db.Update(ctx, func(tx *pando.Tx) error {
 		ks, err := tx.Tree(ksUppers)
 		if err != nil {
@@ -405,7 +389,7 @@ func (b *bookkeeping) UpperBind(ctx context.Context, name string, base v1.Hash) 
 			return err
 		}
 		if ok {
-			recorded, err = v1.NewHash(string(v))
+			recorded, err = oci.ParseDigest(string(v))
 			return err
 		}
 		// The binding is a root: consult the condemned set — this
@@ -423,8 +407,8 @@ func (b *bookkeeping) UpperBind(ctx context.Context, name string, base v1.Hash) 
 
 // UpperBinding reads the named upper's base binding. A missing row
 // is os.ErrNotExist.
-func (b *bookkeeping) UpperBinding(ctx context.Context, name string) (v1.Hash, error) {
-	var recorded v1.Hash
+func (b *bookkeeping) UpperBinding(ctx context.Context, name string) (oci.Digest, error) {
+	var recorded oci.Digest
 	err := viewContext(ctx, b.db, func(rtx *pando.Tx) error {
 		ks, err := rtx.Tree(ksUppers)
 		if err != nil {
@@ -437,7 +421,7 @@ func (b *bookkeeping) UpperBinding(ctx context.Context, name string) (v1.Hash, e
 		if !ok {
 			return fmt.Errorf("upper %q has no base binding: %w", name, os.ErrNotExist)
 		}
-		recorded, err = v1.NewHash(string(v))
+		recorded, err = oci.ParseDigest(string(v))
 		return err
 	})
 	return recorded, err
@@ -447,7 +431,7 @@ const localImageVersion = 1
 
 // LocalImagePut records a committed image — the root that keeps it
 // reachable (REQ-store-gc-roots) until explicitly removed.
-func (b *bookkeeping) LocalImagePut(ctx context.Context, manifest v1.Hash, createdUnix int64) error {
+func (b *bookkeeping) LocalImagePut(ctx context.Context, manifest oci.Digest, createdUnix int64) error {
 	return b.db.Update(ctx, func(tx *pando.Tx) error {
 		// The row is a root: consult the condemned set like every
 		// root-publishing write (REQ-store-gc-safe). Commit holds
@@ -472,7 +456,7 @@ func (b *bookkeeping) LocalImagePut(ctx context.Context, manifest v1.Hash, creat
 
 // LocalImagePresent reports whether a committed image's root row
 // exists.
-func (b *bookkeeping) LocalImagePresent(ctx context.Context, manifest v1.Hash) (bool, error) {
+func (b *bookkeeping) LocalImagePresent(ctx context.Context, manifest oci.Digest) (bool, error) {
 	present := false
 	err := viewContext(ctx, b.db, func(rtx *pando.Tx) error {
 		ks, err := rtx.Tree(ksLocalImages)

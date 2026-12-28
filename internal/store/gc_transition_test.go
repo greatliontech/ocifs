@@ -17,7 +17,7 @@ func TestOverwriteTransitionCollects(t *testing.T) {
 	ref := testHost + "/dbg/move:v1"
 	push(t, reg, ref, makeImage(t, newRawLayer(t, tarBytes(t, tfile("f", "one")))))
 	dir := scratchDir(t)
-	s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullAlways, AutoGC: true, Transport: reg})
+	s, err := NewStore(Config{Path: dir, PullPolicy: PullAlways, AutoGC: true, Transport: reg})
 	if err != nil {
 		t.Fatal(err)
 	}

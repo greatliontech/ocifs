@@ -17,6 +17,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/empty"
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/greatliontech/ocifs/internal/oci"
 	"github.com/greatliontech/ocifs/internal/scratchtest"
 )
 
@@ -32,13 +33,15 @@ func TestExportSurface(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	amd64 := v1.Platform{OS: "linux", Architecture: "amd64"}
-	arm64v8 := v1.Platform{OS: "linux", Architecture: "arm64", Variant: "v8"}
-	amdImg := testPlatformImage(t, amd64, "which", "amd")
-	armImg := testPlatformImage(t, arm64v8, "which", "arm")
+	amd64 := Platform{OS: "linux", Architecture: "amd64"}
+	arm64v8 := Platform{OS: "linux", Architecture: "arm64", Variant: "v8"}
+	v1Amd64 := oci.ToV1Platform(amd64)
+	v1Arm64v8 := oci.ToV1Platform(arm64v8)
+	amdImg := testPlatformImage(t, v1Amd64, "which", "amd")
+	armImg := testPlatformImage(t, v1Arm64v8, "which", "arm")
 	idx := mutate.AppendManifests(empty.Index,
-		mutate.IndexAddendum{Add: amdImg, Descriptor: v1.Descriptor{Platform: &amd64}},
-		mutate.IndexAddendum{Add: armImg, Descriptor: v1.Descriptor{Platform: &arm64v8}},
+		mutate.IndexAddendum{Add: amdImg, Descriptor: v1.Descriptor{Platform: &v1Amd64}},
+		mutate.IndexAddendum{Add: armImg, Descriptor: v1.Descriptor{Platform: &v1Arm64v8}},
 	)
 	refStr := u.Host + "/test/export:v1"
 	ref, err := name.ParseReference(refStr)
@@ -81,7 +84,7 @@ func TestExportSurface(t *testing.T) {
 	}
 
 	// Explicit platform keys its own entry.
-	armOut, err := ofs.Export(context.Background(), refStr, ExportWithPlatform(v1.Platform{OS: "linux", Architecture: "arm64"}))
+	armOut, err := ofs.Export(context.Background(), refStr, ExportWithPlatform(Platform{OS: "linux", Architecture: "arm64"}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,8 +137,8 @@ func TestExportFromImage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	amd64 := v1.Platform{OS: "linux", Architecture: "amd64"}
-	img := testPlatformImage(t, amd64, "which", "amd")
+	amd64 := Platform{OS: "linux", Architecture: "amd64"}
+	img := testPlatformImage(t, oci.ToV1Platform(amd64), "which", "amd")
 	refStr := u.Host + "/test/export-from-image:v1"
 	ref, err := name.ParseReference(refStr)
 	if err != nil {

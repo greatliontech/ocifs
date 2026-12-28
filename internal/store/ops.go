@@ -6,10 +6,11 @@ import (
 	"fmt"
 	"os"
 
-	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/uuid"
 	"github.com/greatliontech/oslock"
 	"github.com/greatliontech/pando"
+
+	"github.com/greatliontech/ocifs/internal/oci"
 )
 
 // The ops keyspace (docs/specs/store.md REQ-store-bookkeeping)
@@ -48,8 +49,8 @@ const ErrGone Error = "the image is no longer the store's; re-acquire"
 // layer's deletion and the manifest's leaves debris this check does
 // not see, an export under the pin then failing on the missing layer
 // as the snapshot rule has it.
-func (s *Store) Hold(ctx context.Context, manifest v1.Hash) (*OpClaim, error) {
-	claim, err := s.BeginOp(ctx, opKindHold, []v1.Hash{manifest}, nil)
+func (s *Store) Hold(ctx context.Context, manifest oci.Digest) (*OpClaim, error) {
+	claim, err := s.BeginOp(ctx, opKindHold, []oci.Digest{manifest}, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -66,7 +67,7 @@ func (s *Store) Hold(ctx context.Context, manifest v1.Hash) (*OpClaim, error) {
 type OpRecord struct {
 	Kind  string
 	Owner LivenessIdentity
-	Pins  []v1.Hash
+	Pins  []oci.Digest
 	Temps []string
 }
 
@@ -137,7 +138,7 @@ func decodeOpRecord(data []byte) (OpRecord, error) {
 		return rec, errBinTruncated
 	}
 	for i := uint64(0); i < n; i++ {
-		var h v1.Hash
+		var h oci.Digest
 		if h.Algorithm, err = r.str(); err != nil {
 			return rec, err
 		}
@@ -209,7 +210,7 @@ type OpClaim struct {
 // while the lock is held (REQ-store-gc-roots). The write
 // transaction consults the condemned set — op registration runs
 // unleased (REQ-store-gc-safe).
-func (s *Store) BeginOp(ctx context.Context, kind string, pins []v1.Hash, temps []string) (*OpClaim, error) {
+func (s *Store) BeginOp(ctx context.Context, kind string, pins []oci.Digest, temps []string) (*OpClaim, error) {
 	id := kind + "-" + uuid.NewString()
 	l, err := s.tryAcquireClaim(s.opLockPath(id))
 	if err != nil {

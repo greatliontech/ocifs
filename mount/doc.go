@@ -27,6 +27,9 @@
 //     [ocifs.OCIFS.Commit] after unmounting to materialize changes as a new
 //     local OCI image.
 //
+// Call [ImageMount.ID], [ImageMount.MountPoint], [ImageMount.Digest], and
+// [ImageMount.ConfigFile] to inspect the active mount's store-arbitrated
+// identifier, filesystem root, child manifest digest, and OCI configuration.
 // Call [ImageMount.Unmount] to detach and deregister a mount, or
 // [ImageMount.Wait] to block until the mount exits and deregistration finishes.
 // Each live mount holds an OS file lock in the store's locks tier so crashed

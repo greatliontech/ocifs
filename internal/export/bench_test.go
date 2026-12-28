@@ -12,12 +12,11 @@ import (
 	"testing"
 	"time"
 
-	v1 "github.com/google/go-containerregistry/pkg/v1"
-
 	"github.com/greatliontech/ocifs/internal/layer"
+	"github.com/greatliontech/ocifs/internal/oci"
 )
 
-func setupExportBench(b *testing.B, nFiles, fileSize int) (*layer.View, func(v1.Hash) string) {
+func setupExportBench(b *testing.B, nFiles, fileSize int) (*layer.View, func(oci.Digest) string) {
 	b.Helper()
 	casDir := b.TempDir()
 	ts := time.Unix(1_700_000_000, 0).UTC()
@@ -50,14 +49,14 @@ func setupExportBench(b *testing.B, nFiles, fileSize int) (*layer.View, func(v1.
 				Size:     int64(fileSize),
 				ModTime:  ts,
 			},
-			Digest: v1.Hash{Algorithm: "sha256", Hex: hexSum},
+			Digest: oci.Digest{Algorithm: "sha256", Hex: hexSum},
 		})
 	}
 	v, err := layer.Unify([]layer.Layer{l})
 	if err != nil {
 		b.Fatalf("Unify: %v", err)
 	}
-	return v, func(h v1.Hash) string { return paths[h.Hex] }
+	return v, func(h oci.Digest) string { return paths[h.Hex] }
 }
 
 func BenchmarkMaterializeVerified(b *testing.B) {

@@ -3,17 +3,16 @@ package layer
 import (
 	"archive/tar"
 	"cmp"
-	"fmt"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
+
+	"github.com/greatliontech/ocifs/internal/oci"
 )
 
 // Error is an immutable sentinel error returned by package layer.
-type Error string
-
-// Error implements error.
-func (e Error) Error() string { return string(e) }
+type Error = oci.Error
 
 const (
 	whiteoutPrefix = ".wh."
@@ -25,6 +24,61 @@ const (
 // exceeds the length bound below. Unification fails on it
 // (REQ-unify-contained).
 const ErrPathEscape Error = "layer entry escapes the image root"
+
+// LayerErrorKind classifies a layer unification containment failure.
+type LayerErrorKind uint8
+
+const (
+	// LayerPathEscape reports a layer entry whose cleaned path escapes
+	// the image root or exceeds the maximum entry name length.
+	LayerPathEscape LayerErrorKind = iota
+	// LayerRootNotDir reports a non-directory entry targeting the image root.
+	LayerRootNotDir
+)
+
+// String returns a stable symbolic name for k.
+func (k LayerErrorKind) String() string {
+	switch k {
+	case LayerPathEscape:
+		return "path_escape"
+	case LayerRootNotDir:
+		return "root_not_dir"
+	default:
+		return "layer_error_kind(" + strconv.FormatUint(uint64(k), 10) + ")"
+	}
+}
+
+// LayerError reports a structured layer unification containment refusal.
+type LayerError struct {
+	Kind  LayerErrorKind
+	Layer int
+	Path  string
+}
+
+// Error formats the layer unification failure deterministically from
+// Kind, Layer, and Path.
+func (e *LayerError) Error() string {
+	if e == nil {
+		return string(ErrPathEscape)
+	}
+	prefix := "layer " + strconv.Itoa(e.Layer) + " entry " + strconv.Quote(e.Path) + ": "
+	switch e.Kind {
+	case LayerPathEscape:
+		return prefix + string(ErrPathEscape)
+	case LayerRootNotDir:
+		return prefix + "non-directory at the image root"
+	default:
+		return prefix + e.Kind.String()
+	}
+}
+
+// Is matches ErrPathEscape for every non-nil LayerError.
+func (e *LayerError) Is(target error) bool {
+	if e == nil {
+		return false
+	}
+	return target == ErrPathEscape
+}
 
 // maxNameLen bounds a cleaned entry name (REQ-unify-contained): no
 // materializable root filesystem holds longer paths, and unbounded
@@ -171,7 +225,7 @@ func Unify(layers []Layer) (*View, error) {
 			}
 			name := cleanName(e.Header.Name)
 			if escapes(name) || len(name) > maxNameLen {
-				return nil, fmt.Errorf("layer %d entry %q: %w", li, e.Header.Name, ErrPathEscape)
+				return nil, &LayerError{Kind: LayerPathEscape, Layer: li, Path: e.Header.Name}
 			}
 			cleaned[ei] = name
 			dir, base := splitDirBase(name)
@@ -217,7 +271,7 @@ func Unify(layers []Layer) (*View, error) {
 
 			if name == "." {
 				if !isDir {
-					return nil, fmt.Errorf("layer %d entry %q: non-directory at the image root: %w", li, e.Header.Name, ErrPathEscape)
+					return nil, &LayerError{Kind: LayerRootNotDir, Layer: li, Path: e.Header.Name}
 				}
 				if e.Header.Name == "." && e.Header.Typeflag == tar.TypeDir {
 					nodes[0].layerIdx = li

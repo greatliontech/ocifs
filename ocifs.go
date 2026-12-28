@@ -3,7 +3,6 @@ package ocifs
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -11,9 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/go-containerregistry/pkg/authn"
-	v1 "github.com/google/go-containerregistry/pkg/v1"
-
+	"github.com/greatliontech/ocifs/internal/oci"
 	"github.com/greatliontech/ocifs/internal/store"
 )
 
@@ -33,12 +30,12 @@ const (
 type settings struct {
 	workDir                string
 	extraDirs              []string
-	creds                  map[string]authn.AuthConfig
+	creds                  map[string]AuthConfig
 	includeDefaultKeychain bool
 	getenv                 func(string) string
 	transport              http.RoundTripper
 	pullPolicy             PullPolicy
-	defaultPlatform        v1.Platform
+	defaultPlatform        Platform
 	verifier               Verifier
 	autoGC                 bool
 	gcGrace                time.Duration
@@ -65,9 +62,13 @@ func WithExtraDirs(extraDirs []string) Option {
 	}
 }
 
-func WithAuthSource(prefix string, auth authn.AuthConfig) Option {
+func WithAuthSource(prefix string, auth AuthConfig) Option {
+	norm := normalizeAuthKey(prefix)
+	if norm == "" {
+		return func(*settings) {}
+	}
 	return func(s *settings) {
-		s.creds[prefix] = auth
+		s.creds[norm] = auth
 	}
 }
 
@@ -112,7 +113,7 @@ func WithPullPolicy(p PullPolicy) Option {
 // names none. Unset, the default derives from the host: its os/arch,
 // except on darwin, where it is linux with the host's architecture
 // (docs/specs/store.md REQ-store-platform-default).
-func WithDefaultPlatform(p v1.Platform) Option {
+func WithDefaultPlatform(p Platform) Option {
 	return func(s *settings) {
 		s.defaultPlatform = p
 	}
@@ -204,13 +205,13 @@ func (s *settings) keychain() *ocifsKeychain {
 	}
 }
 
-// NewKeychain constructs a standalone authn.Keychain (also implementing
-// authn.ContextKeychain) applying the same prefix-scoped credentials,
-// optional ambient keychain, and optional WithGetenv lookup as New
-// without opening a store database on disk (REQ-api-keychain).
-func NewKeychain(opts ...Option) authn.Keychain {
+// NewKeychain constructs a standalone Keychain applying the same
+// prefix-scoped credentials, optional ambient keychain, and optional
+// WithGetenv lookup as New without opening a store database on disk
+// (REQ-api-keychain).
+func NewKeychain(opts ...Option) Keychain {
 	cfg := settings{
-		creds: make(map[string]authn.AuthConfig),
+		creds: make(map[string]AuthConfig),
 	}
 	cfg.apply(opts)
 	return cfg.keychain()
@@ -219,7 +220,7 @@ func NewKeychain(opts ...Option) authn.Keychain {
 func New(opts ...Option) (*OCIFS, error) {
 	cfg := settings{
 		workDir:    filepath.Join(os.TempDir(), "ocifs"),
-		creds:      make(map[string]authn.AuthConfig),
+		creds:      make(map[string]AuthConfig),
 		pullPolicy: PullIfNotPresent,
 		autoGC:     true,
 		gcGrace:    24 * time.Hour,
@@ -281,23 +282,29 @@ func (o *OCIFS) newImage(img *store.Image) *Image {
 
 // Digest returns the digest of the platform-selected manifest — the
 // identity of the materialized image (REQ-store-platform-serves-child).
-func (i *Image) Digest() v1.Hash {
+func (i *Image) Digest() Digest {
+	if i == nil || i.img == nil {
+		return Digest{}
+	}
 	return i.img.Hash()
 }
 
-func (i *Image) ConfigFile() *v1.ConfigFile {
+func (i *Image) ConfigFile() *ConfigFile {
+	if i == nil || i.img == nil {
+		return nil
+	}
 	return i.img.ConfigFile()
 }
 
 type PullOption func(*pullReq)
 
 type pullReq struct {
-	platform *v1.Platform
+	platform *Platform
 }
 
 // PullWithPlatform requests an explicit platform: index selection is
 // strict, and a direct manifest must match (REQ-store-platform-strict).
-func PullWithPlatform(p v1.Platform) PullOption {
+func PullWithPlatform(p Platform) PullOption {
 	return func(r *pullReq) {
 		r.platform = &p
 	}
@@ -332,7 +339,7 @@ type Resolved struct {
 	Reference string
 	// Digest is the top-level digest the reference resolved to: the
 	// index of a multi-platform image, the manifest otherwise.
-	Digest v1.Hash
+	Digest Digest
 }
 
 // ResolveOption shapes one resolution.
@@ -380,7 +387,7 @@ func (o *OCIFS) Resolve(ctx context.Context, imageRef string, opts ...ResolveOpt
 // Keychain is the store's credential resolution (api.md
 // REQ-api-keychain), for round trips the consumer makes itself: what
 // the store sends for a registry, the consumer sends.
-func (o *OCIFS) Keychain() authn.Keychain {
+func (o *OCIFS) Keychain() Keychain {
 	if o == nil || o.authn == nil {
 		return nil
 	}
@@ -404,22 +411,19 @@ func (o *OCIFS) Registry() *Registry {
 // image namespace under the ingest lease and returns its top-level
 // digest, immediately acquirable offline via LocalRef (api.md
 // REQ-api-load).
-func (o *OCIFS) LoadIndex(ctx context.Context, idx *Index) (v1.Hash, error) {
+func (o *OCIFS) LoadIndex(ctx context.Context, idx *Index) (Digest, error) {
 	if o == nil || o.store == nil {
-		return v1.Hash{}, ErrNilStore
+		return Digest{}, ErrNilStore
 	}
 	if idx == nil || idx.idx == nil {
-		return v1.Hash{}, errors.New("ocifs: nil Index")
+		return Digest{}, errors.New("ocifs: nil Index")
 	}
 	for _, p := range idx.platforms {
-		if !store.ValidPlatformToken(p.OS) || !store.ValidPlatformToken(p.Architecture) || (p.Variant != "" && !store.ValidPlatformToken(p.Variant)) {
-			return v1.Hash{}, fmt.Errorf("ocifs: index carries invalid platform %q/%q/%q", p.OS, p.Architecture, p.Variant)
-		}
-		if want := store.FormatPlatform(p.OS, p.Architecture, p.Variant); p.Platform != "" && p.Platform != want {
-			return v1.Hash{}, fmt.Errorf("ocifs: index platform %q mismatches %q", p.Platform, want)
+		if p.Platform.OSVersion != "" || !oci.ValidPlatformToken(p.Platform.OS) || !oci.ValidPlatformToken(p.Platform.Architecture) || (p.Platform.Variant != "" && !oci.ValidPlatformToken(p.Platform.Variant)) {
+			return Digest{}, &PlatformError{Kind: PlatformInvalid, Requested: p.Platform.String()}
 		}
 	}
-	return o.store.LoadIndex(ctx, idx.ImageIndex())
+	return o.store.LoadIndex(ctx, idx.imageIndex())
 }
 
 // Load ingests an on-disk OCI Image Layout directory, an OCI Image
@@ -429,9 +433,9 @@ func (o *OCIFS) LoadIndex(ctx context.Context, idx *Index) (v1.Hash, error) {
 // configurations while skipping unknown/unknown attestation
 // descriptors, and returning the local digest and available platforms
 // for offline acquisition via LocalRef (api.md REQ-api-load).
-func (o *OCIFS) Load(ctx context.Context, path string) (v1.Hash, []v1.Platform, error) {
+func (o *OCIFS) Load(ctx context.Context, path string) (Digest, []Platform, error) {
 	if o == nil || o.store == nil {
-		return v1.Hash{}, nil, ErrNilStore
+		return Digest{}, nil, ErrNilStore
 	}
 	return o.store.Load(ctx, path)
 }
@@ -441,7 +445,7 @@ func (o *OCIFS) Load(ctx context.Context, path string) (v1.Hash, []v1.Platform, 
 // verified in-memory *Index, wrapping a single manifest in a
 // single-entry OCI Image Index carrying its configuration platform
 // (api.md REQ-api-load).
-func (o *OCIFS) Index(ctx context.Context, digest v1.Hash) (*Index, error) {
+func (o *OCIFS) Index(ctx context.Context, digest Digest) (*Index, error) {
 	if o == nil || o.store == nil {
 		return nil, ErrNilStore
 	}
@@ -522,17 +526,16 @@ func (o *OCIFS) RemoveRef(ctx context.Context, ref string) error {
 	return o.store.RemoveRef(ctx, ref)
 }
 
-// RemoveImage deletes a committed image's root. An image a live
-// mount serves is refused.
-func (o *OCIFS) RemoveImage(ctx context.Context, digest string) error {
+// RemoveImage deletes a committed or locally loaded image's root. An
+// image a live mount serves is refused.
+func (o *OCIFS) RemoveImage(ctx context.Context, digest Digest) error {
 	if o == nil || o.store == nil {
 		return ErrNilStore
 	}
-	h, err := v1.NewHash(digest)
-	if err != nil {
-		return err
+	if !digest.Valid() {
+		return oci.NewReferenceError(RefInvalidDigest, digest.String(), "")
 	}
-	return o.store.RemoveImage(ctx, h)
+	return o.store.RemoveImage(ctx, digest)
 }
 
 // RemoveUpper deletes a named upper — dialect tree and base
@@ -551,19 +554,11 @@ func (o *OCIFS) RemoveUpper(ctx context.Context, name string) error {
 // the digest the store materialized — the platform child of an
 // index-resolved reference, not the index. Collection reclaims what
 // nothing roots any more (api.md REQ-api-remove).
-func (o *OCIFS) RemoveAll(ctx context.Context) ([]string, error) {
+func (o *OCIFS) RemoveAll(ctx context.Context) ([]Digest, error) {
 	if o == nil || o.store == nil {
 		return nil, ErrNilStore
 	}
-	kept, err := o.store.RemoveAll(ctx)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]string, 0, len(kept))
-	for _, h := range kept {
-		out = append(out, h.String())
-	}
-	return out, nil
+	return o.store.RemoveAll(ctx)
 }
 
 // Hold is a consumer's claim over an acquired image: the image and
@@ -574,9 +569,6 @@ type Hold struct {
 	ofs   *OCIFS
 	claim *store.OpClaim
 }
-
-// Error is an immutable sentinel error returned by package ocifs.
-type Error = store.Error
 
 // ErrGone refuses a hold or index export over an image a collection
 // took before it, and ErrCondemned refuses a hold over an image a live

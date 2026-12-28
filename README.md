@@ -142,15 +142,15 @@ idx, err := ocifs.BuildIndex(ctx, ocifs.BuildSpec{
 		Env:                       []string{"APP_ENV=prod"},
 	},
 	Compression: ocifs.CompressionGzip,
-	Platforms: map[string]ocifs.PlatformSpec{
-		"linux/amd64": {
+	Platforms: map[ocifs.Platform]ocifs.PlatformSpec{
+		{OS: "linux", Architecture: "amd64"}: {
 			Layers: []ocifs.LayerSource{{
 				Dir:                "./dist/linux-amd64",
 				Executables:        []string{"/bin/helper"},
 				RequireExecutables: true,
 			}},
 		},
-		"linux/arm64": {
+		{OS: "linux", Architecture: "arm64"}: {
 			Layers: []ocifs.LayerSource{{
 				Dir:                "./dist/linux-arm64",
 				Executables:        []string{"/bin/helper"},

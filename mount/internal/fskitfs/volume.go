@@ -23,9 +23,9 @@ import (
 	"sort"
 	"time"
 
-	v1 "github.com/google/go-containerregistry/pkg/v1"
 	fskit "github.com/greatliontech/fskit-go"
 
+	"github.com/greatliontech/ocifs/internal/oci"
 	"github.com/greatliontech/ocifs/internal/projection"
 	"github.com/greatliontech/ocifs/internal/upper"
 )
@@ -45,12 +45,12 @@ const readOnlyVerifier fskit.DirVerifier = 1
 // Volume serves one projection.
 type Volume struct {
 	proj     *projection.Projection
-	blobPath func(v1.Hash) string
+	blobPath func(oci.Digest) string
 }
 
 // New builds the volume for a projection. blobPath resolves a
 // regular-file entry's content digest to its on-disk CAS blob.
-func New(proj *projection.Projection, blobPath func(v1.Hash) string) *Volume {
+func New(proj *projection.Projection, blobPath func(oci.Digest) string) *Volume {
 	return &Volume{proj: proj, blobPath: blobPath}
 }
 

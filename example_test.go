@@ -13,10 +13,8 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/registry"
-	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/empty"
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
@@ -93,7 +91,7 @@ func ExampleOCIFS_Export() {
 	ofs, err := ocifs.New(
 		ocifs.WithWorkDir(workDir),
 		ocifs.WithTransport(srv.Client().Transport),
-		ocifs.WithDefaultPlatform(v1.Platform{OS: "linux", Architecture: "amd64"}),
+		ocifs.WithDefaultPlatform(ocifs.Platform{OS: "linux", Architecture: "amd64"}),
 		ocifs.WithVerifier(func(ctx context.Context, id ocifs.ResolvedIdentity) error {
 			verified = id.Digest.Algorithm == "sha256"
 			return nil
@@ -184,7 +182,7 @@ func ExampleOCIFS_Hold() {
 	ofs, err := ocifs.New(
 		ocifs.WithWorkDir(workDir),
 		ocifs.WithTransport(srv.Client().Transport),
-		ocifs.WithDefaultPlatform(v1.Platform{OS: "linux", Architecture: "amd64"}),
+		ocifs.WithDefaultPlatform(ocifs.Platform{OS: "linux", Architecture: "amd64"}),
 	)
 	if err != nil {
 		panic(err)
@@ -254,9 +252,9 @@ func ExampleBuildIndex() {
 			Entrypoint:                []string{"/bin/app"},
 			RequireEntrypointInLayers: true,
 		},
-		Platforms: map[string]ocifs.PlatformSpec{
-			"linux/amd64": {Layers: []ocifs.LayerSource{{Dir: filepath.Join(tmp, "amd64")}}},
-			"linux/arm64": {Layers: []ocifs.LayerSource{{Dir: filepath.Join(tmp, "arm64")}}},
+		Platforms: map[ocifs.Platform]ocifs.PlatformSpec{
+			{OS: "linux", Architecture: "amd64"}: {Layers: []ocifs.LayerSource{{Dir: filepath.Join(tmp, "amd64")}}},
+			{OS: "linux", Architecture: "arm64"}: {Layers: []ocifs.LayerSource{{Dir: filepath.Join(tmp, "arm64")}}},
 		},
 	})
 	if err != nil {
@@ -272,35 +270,23 @@ func ExampleBuildIndex() {
 
 func ExampleNewKeychain() {
 	kc := ocifs.NewKeychain(
-		ocifs.WithAuthSource("ghcr.io/myorg", authn.AuthConfig{
+		ocifs.WithAuthSource("ghcr.io/myorg", ocifs.AuthConfig{
 			Username: "bot",
 			Password: "secret",
 		}),
 		ocifs.WithGetenv(func(string) string { return "" }),
 	)
 
-	repo, err := name.NewRepository("ghcr.io/myorg/service")
-	if err != nil {
-		panic(err)
-	}
-	auth, err := kc.Resolve(repo)
-	if err != nil {
-		panic(err)
-	}
-	cfg, err := auth.Authorization()
+	cfg, err := kc.ResolveAuth(context.Background(), "ghcr.io/myorg/service")
 	if err != nil {
 		panic(err)
 	}
 
-	other, err := name.NewRepository("ghcr.io/otherorg/service")
+	anon, err := kc.ResolveAuth(context.Background(), "ghcr.io/otherorg/service")
 	if err != nil {
 		panic(err)
 	}
-	anon, err := kc.Resolve(other)
-	if err != nil {
-		panic(err)
-	}
-	fmt.Printf("matched=%s anonymous=%v\n", cfg.Username, anon == authn.Anonymous)
+	fmt.Printf("matched=%s anonymous=%v\n", cfg.Username, anon.IsZero())
 	// Output:
 	// matched=bot anonymous=true
 }

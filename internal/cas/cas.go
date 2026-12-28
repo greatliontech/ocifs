@@ -23,9 +23,8 @@ import (
 	"os"
 	"path/filepath"
 
-	v1 "github.com/google/go-containerregistry/pkg/v1"
-
 	"github.com/greatliontech/ocifs/internal/atomicfile"
+	"github.com/greatliontech/ocifs/internal/oci"
 )
 
 // CAS is a content-addressed blob store rooted at one directory.
@@ -44,35 +43,35 @@ func New(root string) (*CAS, error) {
 // Put streams r into the CAS and returns the key its bytes hash to,
 // along with the byte count. If the key already exists the existing
 // entry is kept untouched and the temporary is discarded.
-func (c *CAS) Put(r io.Reader) (v1.Hash, int64, error) {
+func (c *CAS) Put(r io.Reader) (oci.Digest, int64, error) {
 	w, err := atomicfile.NewWriter(c.root)
 	if err != nil {
-		return v1.Hash{}, 0, err
+		return oci.Digest{}, 0, err
 	}
 	h := sha256.New()
 	n, err := io.Copy(io.MultiWriter(w, h), r)
 	if err != nil {
 		w.Abort()
-		return v1.Hash{}, 0, err
+		return oci.Digest{}, 0, err
 	}
-	key := v1.Hash{Algorithm: "sha256", Hex: hex.EncodeToString(h.Sum(nil))}
+	key := oci.Digest{Algorithm: "sha256", Hex: hex.EncodeToString(h.Sum(nil))}
 	// Published without replacing: a blob already at its path is the
 	// same bytes by construction, a concurrent put's included, so an
 	// existing target is the publication, never a replace a platform
 	// may refuse.
 	if err := w.CommitNew(c.Path(key), 0o644); err != nil && !errors.Is(err, fs.ErrExist) {
-		return v1.Hash{}, 0, err
+		return oci.Digest{}, 0, err
 	}
 	return key, n, nil
 }
 
 // Open opens the blob at key for reading.
-func (c *CAS) Open(key v1.Hash) (*os.File, error) {
+func (c *CAS) Open(key oci.Digest) (*os.File, error) {
 	return os.Open(c.Path(key))
 }
 
 // Path returns the on-disk path of the blob at key. The blob may or
 // may not exist.
-func (c *CAS) Path(key v1.Hash) string {
+func (c *CAS) Path(key oci.Digest) string {
 	return filepath.Join(c.root, key.Algorithm, key.Hex)
 }

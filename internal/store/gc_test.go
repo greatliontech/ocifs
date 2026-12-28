@@ -4,8 +4,6 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -16,12 +14,12 @@ import (
 	"time"
 
 	"github.com/google/go-containerregistry/pkg/name"
-	"github.com/greatliontech/ocifs/internal/layer"
 	"github.com/greatliontech/oslock"
 	"github.com/greatliontech/pando"
 	"pgregory.net/rapid"
 
-	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/greatliontech/ocifs/internal/layer"
+	"github.com/greatliontech/ocifs/internal/oci"
 )
 
 // pullTwo pushes and pulls two distinct images, returning their
@@ -68,7 +66,7 @@ func TestCollectReclaimsUnreachable(t *testing.T) {
 	if _, err := os.Stat(s.BlobPath(keepDigest)); err != nil {
 		t.Fatalf("rooted image's CAS blob collected: %v", err)
 	}
-	never := newStoreAt(t, dir, PullNever, v1.Platform{}, cutTransport(t))
+	never := newStoreAt(t, dir, PullNever, oci.Platform{}, cutTransport(t))
 	img, err := never.Image(context.Background(), ref1, nil)
 	if err != nil {
 		t.Fatalf("rooted image no longer serves offline: %v", err)
@@ -142,12 +140,12 @@ func TestSharedBlobSurvivesPartialRemoval(t *testing.T) {
 // bindings, and op pins; a dead or finished sweeper binds nobody.
 func TestCondemnedConsultRefusesUnleasedPublish(t *testing.T) {
 	dir := scratchDir(t)
-	s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	s, err := NewStore(Config{Path: dir, PullPolicy: PullNever})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { s.Close() })
-	h := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("ee", 32)}
+	h := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("ee", 32)}
 
 	sweepOp, err := s.BeginOp(context.Background(), "sweep", nil, nil)
 	if err != nil {
@@ -182,7 +180,7 @@ func TestCondemnedConsultRefusesUnleasedPublish(t *testing.T) {
 	if _, err := s.bk.UpperBind(context.Background(), "u1", h); !errors.Is(err, ErrCondemned) {
 		t.Fatalf("binding over a condemned digest: %v", err)
 	}
-	if _, err := s.BeginOp(context.Background(), opKindExport, []v1.Hash{h}, nil); !errors.Is(err, ErrCondemned) {
+	if _, err := s.BeginOp(context.Background(), opKindExport, []oci.Digest{h}, nil); !errors.Is(err, ErrCondemned) {
 		t.Fatalf("op pin over a condemned digest: %v", err)
 	}
 
@@ -200,12 +198,12 @@ func TestCondemnedConsultRefusesUnleasedPublish(t *testing.T) {
 // TestRemovalRefusedWhileServed pins REQ-api-remove's refusals.
 func TestRemovalRefusedWhileServed(t *testing.T) {
 	dir := scratchDir(t)
-	s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	s, err := NewStore(Config{Path: dir, PullPolicy: PullNever})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { s.Close() })
-	h := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("dd", 32)}
+	h := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("dd", 32)}
 	upClaim, err := s.ClaimUpper("up1")
 	if err != nil {
 		t.Fatal(err)
@@ -247,7 +245,7 @@ func TestAutoCollectOnRemoval(t *testing.T) {
 	ref := testHost + "/gc/auto:v1"
 	push(t, reg, ref, makeImage(t, newRawLayer(t, tarBytes(t, tfile("f", "auto-bytes")))))
 	dir := scratchDir(t)
-	s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullIfNotPresent, AutoGC: true, Transport: reg})
+	s, err := NewStore(Config{Path: dir, PullPolicy: PullIfNotPresent, AutoGC: true, Transport: reg})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -268,7 +266,7 @@ func TestAutoCollectOnRemoval(t *testing.T) {
 // unowned export temporaries go at open.
 func TestDebrisSweepAtInit(t *testing.T) {
 	dir := scratchDir(t)
-	s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	s, err := NewStore(Config{Path: dir, PullPolicy: PullNever})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -296,7 +294,7 @@ func TestDebrisSweepAtInit(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	s2, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever, AutoGC: true, GCGrace: time.Hour})
+	s2, err := NewStore(Config{Path: dir, PullPolicy: PullNever, AutoGC: true, GCGrace: time.Hour})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -317,7 +315,7 @@ func TestDebrisSweepAtInit(t *testing.T) {
 // a live op's temporary survives even a grace-ignored pass.
 func TestOwnedTempExemptFromCollection(t *testing.T) {
 	dir := scratchDir(t)
-	s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	s, err := NewStore(Config{Path: dir, PullPolicy: PullNever})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -347,9 +345,8 @@ func TestOwnedTempExemptFromCollection(t *testing.T) {
 	}
 }
 
-func digestOfBytes(content string) v1.Hash {
-	sum := sha256.Sum256([]byte(content))
-	return v1.Hash{Algorithm: "sha256", Hex: hex.EncodeToString(sum[:])}
+func digestOfBytes(content string) oci.Digest {
+	return oci.SHA256Bytes([]byte(content))
 }
 
 func mustRef(t *testing.T, s string) name.Reference {
@@ -388,7 +385,7 @@ func TestRootArms(t *testing.T) {
 					t.Fatal(err)
 				}
 			case "oppin":
-				claim, err := s.BeginOp(context.Background(), opKindExport, []v1.Hash{top}, nil)
+				claim, err := s.BeginOp(context.Background(), opKindExport, []oci.Digest{top}, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -553,7 +550,7 @@ func writeRawMountRow(t testing.TB, storeDir, id string, raw []byte) error {
 // manifest would collect a live root's children.
 func TestMediaTypelessIndexWalks(t *testing.T) {
 	dir := scratchDir(t)
-	s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	s, err := NewStore(Config{Path: dir, PullPolicy: PullNever})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -564,7 +561,7 @@ func TestMediaTypelessIndexWalks(t *testing.T) {
 	idx := []byte(`{"schemaVersion":2,"manifests":[{"digest":"` + childDigest.String() + `","size":` + fmt.Sprint(len(child)) + `}]}`)
 	idxDigest := digestOfBytes(string(idx))
 	for _, b := range []struct {
-		h v1.Hash
+		h oci.Digest
 		d []byte
 	}{{childDigest, child}, {idxDigest, idx}} {
 		p := s.ociBlobPath(b.h)
@@ -575,7 +572,7 @@ func TestMediaTypelessIndexWalks(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	reachable, err := s.reachableFrom(context.Background(), []v1.Hash{idxDigest})
+	reachable, err := s.reachableFrom(context.Background(), []oci.Digest{idxDigest})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -589,7 +586,7 @@ func TestMediaTypelessIndexWalks(t *testing.T) {
 // algorithm directory.
 func TestCASRootTempCollected(t *testing.T) {
 	dir := scratchDir(t)
-	s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	s, err := NewStore(Config{Path: dir, PullPolicy: PullNever})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -615,12 +612,12 @@ func TestCASRootTempCollected(t *testing.T) {
 // reaches this branch.
 func TestReclaimDeferralKeepsRowAndFile(t *testing.T) {
 	dir := scratchDir(t)
-	s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	s, err := NewStore(Config{Path: dir, PullPolicy: PullNever})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { s.Close() })
-	h := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("d4", 32)}
+	h := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("d4", 32)}
 	if _, _, err := s.NewMountState("deferred"); err != nil {
 		t.Fatal(err)
 	}
@@ -664,7 +661,7 @@ func TestReclaimDeferralKeepsRowAndFile(t *testing.T) {
 // the retry reclaims all three.
 func TestReclaimDeadOpDeferral(t *testing.T) {
 	dir := scratchDir(t)
-	s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	s, err := NewStore(Config{Path: dir, PullPolicy: PullNever})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -713,12 +710,12 @@ func TestReclaimDeadOpDeferral(t *testing.T) {
 // let the hook's write succeed.
 func TestCondemnMarksUnderWriteGrant(t *testing.T) {
 	dir := scratchDir(t)
-	s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	s, err := NewStore(Config{Path: dir, PullPolicy: PullNever})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { s.Close() })
-	h := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("77", 32)}
+	h := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("77", 32)}
 	op, err := s.BeginOp(context.Background(), opKindSweep, nil, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -756,7 +753,7 @@ func TestCondemnMarksUnderWriteGrant(t *testing.T) {
 // key alone names, defer what needs the value).
 func TestForeignDeadOpDefers(t *testing.T) {
 	dir := scratchDir(t)
-	s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	s, err := NewStore(Config{Path: dir, PullPolicy: PullNever})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -796,7 +793,7 @@ func TestForeignDeadOpDefers(t *testing.T) {
 // instead of eating them.
 func TestUndecidedReadsNeverDestroy(t *testing.T) {
 	dir := scratchDir(t)
-	s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	s, err := NewStore(Config{Path: dir, PullPolicy: PullNever})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -854,7 +851,7 @@ func TestUndecidedReadsNeverDestroy(t *testing.T) {
 // rowless but claimed — must survive even a grace-ignoring sweep.
 func TestMidRegistrationStateSurvivesSweep(t *testing.T) {
 	dir := scratchDir(t)
-	s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	s, err := NewStore(Config{Path: dir, PullPolicy: PullNever})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -907,12 +904,12 @@ func TestMountIDRejectsControlBytes(t *testing.T) {
 // debris.
 func TestDeadSweeperCondemnedRowBindsNobody(t *testing.T) {
 	dir := scratchDir(t)
-	s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	s, err := NewStore(Config{Path: dir, PullPolicy: PullNever})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { s.Close() })
-	h := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("99", 32)}
+	h := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("99", 32)}
 
 	// The dead sweeper's op row and condemned row, with NO held
 	// claim lock — exactly as a kill between condemn and delete
@@ -954,7 +951,7 @@ func TestDeadSweeperCondemnedRowBindsNobody(t *testing.T) {
 	// deferred EndOp still ran) — binds nobody and the consult
 	// clears its stale rows without any lock: a crashed or finished
 	// sweeper must not wedge publication (REQ-store-gc-safe).
-	h2 := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("88", 32)}
+	h2 := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("88", 32)}
 	if err := writeGCRow(t, dir, gcCondemnedPrefix+"oci\x00"+h2.Algorithm+"\x00"+h2.Hex, []byte("sweep-finished")); err != nil {
 		t.Fatal(err)
 	}
@@ -1019,12 +1016,12 @@ func TestPropertyCollectNeverEatsRooted(t *testing.T) {
 	}
 	rapid.Check(t, func(rt *rapid.T) {
 		dir := scratchDir(t)
-		s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullIfNotPresent, Transport: reg})
+		s, err := NewStore(Config{Path: dir, PullPolicy: PullIfNotPresent, Transport: reg})
 		if err != nil {
 			rt.Fatal(err)
 		}
 		defer s.Close()
-		reader := newStoreAt(t, dir, PullNever, v1.Platform{}, cutTransport(t))
+		reader := newStoreAt(t, dir, PullNever, oci.Platform{}, cutTransport(t))
 		defer reader.Close()
 
 		rooted := map[int]bool{}
@@ -1071,14 +1068,14 @@ func TestPropertyCollectNeverEatsRooted(t *testing.T) {
 // keyspace, not just one collision fixture.
 func TestPropertyTierKeyspacesDisjoint(t *testing.T) {
 	dir := scratchDir(t)
-	s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	s, err := NewStore(Config{Path: dir, PullPolicy: PullNever})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { s.Close() })
 	hexRunes := rapid.RuneFrom([]rune("0123456789abcdef"))
 	rapid.Check(t, func(rt *rapid.T) {
-		h := v1.Hash{Algorithm: "sha256", Hex: rapid.StringOfN(hexRunes, 64, 64, -1).Draw(rt, "hex")}
+		h := oci.Digest{Algorithm: "sha256", Hex: rapid.StringOfN(hexRunes, 64, 64, -1).Draw(rt, "hex")}
 		idxName := rapid.StringOfN(rapid.RuneFrom([]rune("abc\x00\xff/")), 1, 12, -1).Draw(rt, "name")
 		blobBytes := rapid.SliceOfN(rapid.Byte(), 0, 64).Draw(rt, "blob")
 
@@ -1115,14 +1112,14 @@ func TestPropertyTierKeyspacesDisjoint(t *testing.T) {
 // hygiene tier, not the safety tier.
 func TestCollectHygieneDropsDeadSweeperCondemnedRows(t *testing.T) {
 	dir := scratchDir(t)
-	s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	s, err := NewStore(Config{Path: dir, PullPolicy: PullNever})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { s.Close() })
-	h1 := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("11", 32)}
-	h2 := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("22", 32)}
-	h3 := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("33", 32)}
+	h1 := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("11", 32)}
+	h2 := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("22", 32)}
+	h3 := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("33", 32)}
 
 	// Dead sweeper whose ROW survives into hygiene: a FOREIGN
 	// (future-version) op row — reclaimDeadOps defers it wholesale,
@@ -1179,15 +1176,15 @@ func TestCollectHygieneDropsDeadSweeperCondemnedRows(t *testing.T) {
 // mount is gone.
 func TestRemoveAllEmptiesEveryRoot(t *testing.T) {
 	dir := scratchDir(t)
-	s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	s, err := NewStore(Config{Path: dir, PullPolicy: PullNever})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { s.Close() })
 	ctx := context.Background()
-	served := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("ee", 32)}
-	idle := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("ef", 32)}
-	for _, h := range []v1.Hash{served, idle} {
+	served := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("ee", 32)}
+	idle := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("ef", 32)}
+	for _, h := range []oci.Digest{served, idle} {
 		if err := s.bk.LocalImagePut(ctx, h, 1); err != nil {
 			t.Fatal(err)
 		}
@@ -1292,11 +1289,11 @@ func TestRemoveAllEmptiesEveryRoot(t *testing.T) {
 	// A live hold's pin is reported among the kept, its reference
 	// severed all the same; a dead hold — its row left, its claim
 	// released — keeps nothing.
-	heldImage := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("aa", 32)}
+	heldImage := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("aa", 32)}
 	if err := s.bk.RefPut(ctx, mustRef(t, "r.io/held:v1"), heldImage); err != nil {
 		t.Fatal(err)
 	}
-	hold, err := s.BeginOp(ctx, opKindHold, []v1.Hash{heldImage}, nil)
+	hold, err := s.BeginOp(ctx, opKindHold, []oci.Digest{heldImage}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1325,11 +1322,11 @@ func TestRemoveAllEmptiesEveryRoot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	first := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("11", 32)}
-	last := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("ff", 32)}
+	first := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("11", 32)}
+	last := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("ff", 32)}
 	holds := []*OpClaim{}
-	for _, h := range []v1.Hash{served, last, first} {
-		c, err := s.BeginOp(ctx, opKindHold, []v1.Hash{h}, nil)
+	for _, h := range []oci.Digest{served, last, first} {
+		c, err := s.BeginOp(ctx, opKindHold, []oci.Digest{h}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1360,12 +1357,12 @@ func TestRemoveAllEmptiesEveryRoot(t *testing.T) {
 // collects.
 func TestCondemnedExportNeverHalfServed(t *testing.T) {
 	dir := scratchDir(t)
-	s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	s, err := NewStore(Config{Path: dir, PullPolicy: PullNever})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { s.Close() })
-	h := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("cc", 32)}
+	h := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("cc", 32)}
 	final := filepath.Join(dir, "exports", h.Algorithm, h.Hex)
 	for _, f := range []string{"a", "b", "c"} {
 		if err := os.MkdirAll(final, 0o755); err != nil {
@@ -1477,12 +1474,12 @@ func TestHoldBetweenMarkAndCondemnKeepsTheExport(t *testing.T) {
 // reported removed.
 func TestCondemnedExportGoneBeforeRemoval(t *testing.T) {
 	dir := scratchDir(t)
-	s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	s, err := NewStore(Config{Path: dir, PullPolicy: PullNever})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { s.Close() })
-	h := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("dc", 32)}
+	h := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("dc", 32)}
 	final := filepath.Join(dir, "exports", h.Algorithm, h.Hex)
 	if err := os.MkdirAll(final, 0o755); err != nil {
 		t.Fatal(err)
@@ -1509,10 +1506,11 @@ func TestCondemnedExportGoneBeforeRemoval(t *testing.T) {
 func TestCollectPostSweepGCRowAccounting(t *testing.T) {
 	reg := newTestRegistry()
 	l := newRawLayer(t, tarBytes(t, tfile("hello", "world-payload")))
-	ld, err := l.Digest()
+	rawLD, err := l.Digest()
 	if err != nil {
 		t.Fatal(err)
 	}
+	ld := oci.FromV1Hash(rawLD)
 	refStr := testHost + "/gc/accounting:v1"
 	push(t, reg, refStr, makeImage(t, l))
 
@@ -1541,7 +1539,7 @@ func TestCollectPostSweepGCRowAccounting(t *testing.T) {
 	// Plant an orphan layeridx-only row (with no oci/ blob) so
 	// CollectedBlobs accounting on layerIdxItems is pinned independently
 	// of oci-tier blob deletion.
-	onlyIdxHash := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("ef", 32)}
+	onlyIdxHash := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("ef", 32)}
 	if err := s.bk.LayerIdxPut(ctx, onlyIdxHash, layer.Layer{{Header: tar.Header{Name: "idx-only", Typeflag: tar.TypeReg}}}); err != nil {
 		t.Fatal(err)
 	}
@@ -1571,12 +1569,12 @@ func TestCollectPostSweepGCRowAccounting(t *testing.T) {
 	if !slices.Contains(res.Deferred, exportItemKey) {
 		t.Fatalf("Deferred = %v, want %q", res.Deferred, exportItemKey)
 	}
-	for _, h := range []v1.Hash{ld, onlyIdxHash, entry.Digest} {
+	for _, h := range []oci.Digest{ld, onlyIdxHash, entry.Digest} {
 		if !slices.Contains(res.CollectedBlobs, h) {
 			t.Fatalf("CollectedBlobs = %v, missing %s", res.CollectedBlobs, h)
 		}
 	}
-	for _, d := range []v1.Hash{ld, onlyIdxHash} {
+	for _, d := range []oci.Digest{ld, onlyIdxHash} {
 		if _, err := s.bk.LayerIdxGet(ctx, d); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("layeridx row %s survived Collect: %v", d, err)
 		}
@@ -1603,7 +1601,7 @@ func TestCollectPostSweepGCRowAccounting(t *testing.T) {
 // directly (not the pre-batch committed disk state) and keeps the path.
 func TestCondemnSeesSameBatchOpTemps(t *testing.T) {
 	dir := scratchDir(t)
-	s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	s, err := NewStore(Config{Path: dir, PullPolicy: PullNever})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1706,7 +1704,7 @@ func TestCondemnSeesSameBatchOpTemps(t *testing.T) {
 // scaffolding and deleting mounts/<id> unheld.
 func TestDeferredForeignDeadMountStateSurvivesCollect(t *testing.T) {
 	dir := scratchDir(t)
-	s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	s, err := NewStore(Config{Path: dir, PullPolicy: PullNever})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1725,7 +1723,7 @@ func TestDeferredForeignDeadMountStateSurvivesCollect(t *testing.T) {
 	l.Close()
 	raw := encodeMountRecord(MountRecord{
 		Owner:      deadIdentity(),
-		Image:      v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("12", 32)},
+		Image:      oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("12", 32)},
 		Mountpoint: filepath.Join(stateDir, "mnt"),
 	})
 	raw[0] = mountRecVersion + 1
@@ -1763,7 +1761,7 @@ func TestDeferredForeignDeadMountStateSurvivesCollect(t *testing.T) {
 // removing it unheld without detachStaleMount.
 func TestCondemnDropsMountPathWhenRowAppearsBetweenMarkAndCondemn(t *testing.T) {
 	dir := scratchDir(t)
-	s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	s, err := NewStore(Config{Path: dir, PullPolicy: PullNever})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1781,7 +1779,7 @@ func TestCondemnDropsMountPathWhenRowAppearsBetweenMarkAndCondemn(t *testing.T) 
 		// its mounts row in place).
 		if err := s.bk.MountPut(context.Background(), id, MountRecord{
 			Owner:      deadIdentity(),
-			Image:      v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("34", 32)},
+			Image:      oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("34", 32)},
 			Mountpoint: filepath.Join(stateDir, "mnt"),
 		}); err != nil {
 			t.Errorf("plant mounts row in condemnHook: %v", err)
@@ -1803,7 +1801,7 @@ func TestCondemnDropsMountPathWhenRowAppearsBetweenMarkAndCondemn(t *testing.T) 
 
 func TestCollectCondemnForeignRowAndExportGCTempOwnership(t *testing.T) {
 	dir := scratchDir(t)
-	s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	s, err := NewStore(Config{Path: dir, PullPolicy: PullNever})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1885,7 +1883,7 @@ func TestCollectCondemnForeignRowAndExportGCTempOwnership(t *testing.T) {
 
 const errInjectedRemoveFailure Error = "injected temp removal failure"
 
-func writeTestOCILayoutArchive(t *testing.T, dstPath string) v1.Hash {
+func writeTestOCILayoutArchive(t *testing.T, dstPath string) oci.Digest {
 	t.Helper()
 	reg := newTestRegistry()
 	ref := testHost + "/gc/loadarchive:v1"
@@ -1917,7 +1915,7 @@ func TestLoadAndExportOpTempTeardownAndScopedStaging(t *testing.T) {
 	// 1. Scoped archive staging: tmpRoot, .load-<uuid>, and the load ops
 	// row are closed and retired BEFORE LoadIndex acquires the ingest lease.
 	stagedDir := scratchDir(t)
-	stagedStore, err := NewStore(Config{Path: stagedDir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	stagedStore, err := NewStore(Config{Path: stagedDir, PullPolicy: PullNever})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1942,8 +1940,8 @@ func TestLoadAndExportOpTempTeardownAndScopedStaging(t *testing.T) {
 	}
 
 	type loadResult struct {
-		top   v1.Hash
-		plats []v1.Platform
+		top   oci.Digest
+		plats []oci.Platform
 		err   error
 	}
 	loadDone := make(chan loadResult, 1)
@@ -1987,7 +1985,7 @@ func TestLoadAndExportOpTempTeardownAndScopedStaging(t *testing.T) {
 	// released so reclaimDeadOps / DebrisSweep reclaims all three once
 	// removal works again.
 	deferDir := scratchDir(t)
-	deferStore, err := NewStore(Config{Path: deferDir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	deferStore, err := NewStore(Config{Path: deferDir, PullPolicy: PullNever})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2198,7 +2196,7 @@ func TestLoadAndExportOpTempTeardownAndScopedStaging(t *testing.T) {
 func TestLoadOpTempAndForeignOpSweepProtection(t *testing.T) {
 	ctx := context.Background()
 	dir := scratchDir(t)
-	s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	s, err := NewStore(Config{Path: dir, PullPolicy: PullNever})
 	if err != nil {
 		t.Fatal(err)
 	}

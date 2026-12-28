@@ -15,13 +15,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/registry"
-	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"pgregory.net/rapid"
 
 	"github.com/greatliontech/ocifs/internal/scratchtest"
-	"github.com/greatliontech/ocifs/internal/store"
 )
 
 func TestRegistryStandaloneAndStoreLifecycle(t *testing.T) {
@@ -43,7 +40,7 @@ func TestRegistryStandaloneAndStoreLifecycle(t *testing.T) {
 		t.Fatal("nilReg.Push succeeded")
 	}
 	var nilCarrierErr error
-	for _, cerr := range nilReg.DiscoverCarriers(context.Background(), "ghcr.io/org/app", v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("a", 64)}) {
+	for _, cerr := range nilReg.DiscoverCarriers(context.Background(), "ghcr.io/org/app", Digest{Algorithm: "sha256", Hex: strings.Repeat("a", 64)}) {
 		nilCarrierErr = cerr
 	}
 	if nilCarrierErr == nil {
@@ -90,7 +87,7 @@ func TestRegistryStandaloneAndStoreLifecycle(t *testing.T) {
 	// Standalone NewRegistry works without opening any store directory on disk.
 	reg := NewRegistry(
 		WithTransport(gatedRT),
-		WithAuthSource(regHost+"/team", authn.AuthConfig{Username: "ci-bot", Password: "ci-secret"}),
+		WithAuthSource(regHost+"/team", AuthConfig{Username: "ci-bot", Password: "ci-secret"}),
 		WithGetenv(func(string) string { return "" }),
 	)
 	if reg.Keychain() == nil || reg.Transport() == nil {
@@ -102,8 +99,8 @@ func TestRegistryStandaloneAndStoreLifecycle(t *testing.T) {
 	writeTree(t, treeA, map[string]string{"bin/app": "v1-payload"}, 0o644, time.Unix(0, 0))
 	idx1, err := BuildIndex(context.Background(), BuildSpec{
 		Config: ImageConfig{Entrypoint: []string{"/bin/app"}, RequireEntrypointInLayers: true},
-		Platforms: map[string]PlatformSpec{
-			"linux/amd64": {Layers: []LayerSource{{Dir: treeA}}},
+		Platforms: map[Platform]PlatformSpec{
+			{OS: "linux", Architecture: "amd64"}: {Layers: []LayerSource{{Dir: treeA}}},
 		},
 	})
 	if err != nil {
@@ -164,8 +161,8 @@ func TestRegistryStandaloneAndStoreLifecycle(t *testing.T) {
 	writeTree(t, treeB, map[string]string{"bin/app": "v2-payload"}, 0o644, time.Unix(0, 0))
 	idx2, err := BuildIndex(ctx, BuildSpec{
 		Config: ImageConfig{Entrypoint: []string{"/bin/app"}, RequireEntrypointInLayers: true},
-		Platforms: map[string]PlatformSpec{
-			"linux/amd64": {Layers: []LayerSource{{Dir: treeB}}},
+		Platforms: map[Platform]PlatformSpec{
+			{OS: "linux", Architecture: "amd64"}: {Layers: []LayerSource{{Dir: treeB}}},
 		},
 	})
 	if err != nil {
@@ -235,8 +232,8 @@ func TestRegistryStandaloneAndStoreLifecycle(t *testing.T) {
 	ofs, err := New(
 		WithWorkDir(filepath.Join(scratch, "store")),
 		WithTransport(gatedRT),
-		WithAuthSource(regHost+"/team", authn.AuthConfig{Username: "ci-bot", Password: "ci-secret"}),
-		WithDefaultPlatform(v1.Platform{OS: "linux", Architecture: "amd64"}),
+		WithAuthSource(regHost+"/team", AuthConfig{Username: "ci-bot", Password: "ci-secret"}),
+		WithDefaultPlatform(Platform{OS: "linux", Architecture: "amd64"}),
 		WithGetenv(func(string) string { return "" }),
 	)
 	if err != nil {
@@ -296,8 +293,8 @@ func TestLocalNamespaceCasePortAndTrailingDotIsolation(t *testing.T) {
 	writeTree(t, tree, map[string]string{"bin/app": "offline-local-payload"}, 0o644, time.Unix(0, 0))
 
 	idx, err := BuildIndex(ctx, BuildSpec{
-		Platforms: map[string]PlatformSpec{
-			"linux/amd64": {Layers: []LayerSource{{Dir: tree}}},
+		Platforms: map[Platform]PlatformSpec{
+			{OS: "linux", Architecture: "amd64"}: {Layers: []LayerSource{{Dir: tree}}},
 		},
 	})
 	if err != nil {
@@ -308,7 +305,7 @@ func TestLocalNamespaceCasePortAndTrailingDotIsolation(t *testing.T) {
 	ofs, err := New(
 		WithWorkDir(filepath.Join(scratch, "store")),
 		WithPullPolicy(PullAlways),
-		WithDefaultPlatform(v1.Platform{OS: "linux", Architecture: "amd64"}),
+		WithDefaultPlatform(Platform{OS: "linux", Architecture: "amd64"}),
 		WithTransport(tripwire),
 		WithGetenv(func(string) string { return "" }),
 	)
@@ -358,7 +355,7 @@ func TestLocalNamespaceCasePortAndTrailingDotIsolation(t *testing.T) {
 		if _, err := ofs.Resolve(ctx, tagRef); err == nil {
 			t.Fatalf("ofs.Resolve(%q) succeeded unexpectedly", tagRef)
 		}
-		if !strings.EqualFold(host, store.LocalRegistry) {
+		if !strings.EqualFold(host, LocalRegistry) {
 			if _, err := ofs.Pull(ctx, digRef); err == nil {
 				t.Fatalf("ofs.Pull(%q) accepted port or trailing dot on reserved local namespace", digRef)
 			}
@@ -386,8 +383,8 @@ func TestLocalNamespaceCasePortAndTrailingDotIsolation(t *testing.T) {
 			t.Fatalf("ofs.DiscoverCarriers(%q) yielded nil error", repoRef)
 		}
 		if _, err := BuildIndex(ctx, BuildSpec{
-			Platforms: map[string]PlatformSpec{
-				"linux/amd64": {Base: BaseSource{Ref: digRef}},
+			Platforms: map[Platform]PlatformSpec{
+				{OS: "linux", Architecture: "amd64"}: {Base: BaseSource{Ref: digRef}},
 			},
 		}, BuildWithRegistry(reg)); err == nil {
 			t.Fatalf("BuildIndex accepted reserved local base %q", digRef)
@@ -396,7 +393,7 @@ func TestLocalNamespaceCasePortAndTrailingDotIsolation(t *testing.T) {
 
 	// RemoveImage severs both localimages and the refs row recorded by OCIFS.LOCAL/commits@sha256:...,
 	// so immediate GC ignoring grace collects the loaded index cleanly.
-	if err := ofs.RemoveImage(ctx, loadedDigest.String()); err != nil {
+	if err := ofs.RemoveImage(ctx, loadedDigest); err != nil {
 		t.Fatalf("ofs.RemoveImage(%s) failed: %v", loadedDigest, err)
 	}
 	if _, err := ofs.GC(ctx, GCIgnoreGrace()); err != nil {
@@ -413,8 +410,8 @@ func TestPropertyLocalRegistryVariantsNeverDial(t *testing.T) {
 	tree := filepath.Join(scratch, "tree")
 	writeTree(t, tree, map[string]string{"bin/app": "prop-local"}, 0o644, time.Unix(0, 0))
 	idx, err := BuildIndex(ctx, BuildSpec{
-		Platforms: map[string]PlatformSpec{
-			"linux/amd64": {Layers: []LayerSource{{Dir: tree}}},
+		Platforms: map[Platform]PlatformSpec{
+			{OS: "linux", Architecture: "amd64"}: {Layers: []LayerSource{{Dir: tree}}},
 		},
 	})
 	if err != nil {
@@ -430,7 +427,7 @@ func TestPropertyLocalRegistryVariantsNeverDial(t *testing.T) {
 	ofs, err := New(
 		WithWorkDir(filepath.Join(scratch, "store")),
 		WithPullPolicy(PullAlways),
-		WithDefaultPlatform(v1.Platform{OS: "linux", Architecture: "amd64"}),
+		WithDefaultPlatform(Platform{OS: "linux", Architecture: "amd64"}),
 		WithTransport(tripwireRT),
 		WithGetenv(func(string) string { return "" }),
 	)
@@ -456,7 +453,7 @@ func TestPropertyLocalRegistryVariantsNeverDial(t *testing.T) {
 		port := rapid.SampledFrom([]string{"", ":5000", ":443", ":80"}).Draw(rt, "port")
 
 		host := hostSpelling + dots + port
-		if !store.IsLocalRegistry(host) {
+		if !IsLocalRegistry(host) {
 			rt.Fatalf("IsLocalRegistry(%q) = false, want true", host)
 		}
 
@@ -481,8 +478,8 @@ func TestPropertyLocalRegistryVariantsNeverDial(t *testing.T) {
 			rt.Fatalf("reg.DiscoverCarriers(%q) yielded nil error", repoRef)
 		}
 		if _, err := BuildIndex(ctx, BuildSpec{
-			Platforms: map[string]PlatformSpec{
-				"linux/amd64": {Base: BaseSource{Ref: digRef}},
+			Platforms: map[Platform]PlatformSpec{
+				{OS: "linux", Architecture: "amd64"}: {Base: BaseSource{Ref: digRef}},
 			},
 		}, BuildWithRegistry(reg)); err == nil {
 			rt.Fatalf("BuildIndex(%q) succeeded", digRef)

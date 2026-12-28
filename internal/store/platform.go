@@ -6,11 +6,13 @@ import (
 	"strings"
 
 	v1 "github.com/google/go-containerregistry/pkg/v1"
+
+	"github.com/greatliontech/ocifs/internal/oci"
 )
 
 // hostPlatform is the fallback request platform when construction
 // configures none (REQ-store-platform-default).
-func hostPlatform() v1.Platform {
+func hostPlatform() oci.Platform {
 	return fallbackPlatform(runtime.GOOS, runtime.GOARCH, hostARMVariant)
 }
 
@@ -21,11 +23,11 @@ func hostPlatform() v1.Platform {
 // 32-bit arm host it carries the detected CPU variant — without
 // one, linux/arm is ambiguous against standard indexes' arm/v6 and
 // arm/v7 children (REQ-store-platform-default).
-func fallbackPlatform(goos, goarch string, armVariant func() string) v1.Platform {
+func fallbackPlatform(goos, goarch string, armVariant func() string) oci.Platform {
 	if goos == "darwin" {
 		goos = "linux"
 	}
-	p := v1.Platform{OS: goos, Architecture: goarch}
+	p := oci.Platform{OS: goos, Architecture: goarch}
 	if goarch == "arm" {
 		p.Variant = armVariant()
 	}
@@ -82,7 +84,7 @@ func parseARMVariant(cpuinfo []byte) string {
 // variant, os.version) equals cand's, an unspecified field
 // constrains nothing, and a candidate carrying no platform never
 // matches (REQ-store-platform-strict).
-func platformMatches(req v1.Platform, cand *v1.Platform) bool {
+func platformMatches(req oci.Platform, cand *v1.Platform) bool {
 	if cand == nil {
 		return false
 	}
@@ -97,7 +99,7 @@ func platformMatches(req v1.Platform, cand *v1.Platform) bool {
 // platform. Zero matches and multiple matches both fail: choosing
 // among several would be a fallback, and the caller's remedy is a
 // more specific request (REQ-store-platform-strict).
-func selectChild(idx *v1.IndexManifest, req v1.Platform) (v1.Descriptor, error) {
+func selectChild(idx *v1.IndexManifest, req oci.Platform) (v1.Descriptor, error) {
 	var matches []v1.Descriptor
 	for _, d := range idx.Manifests {
 		if platformMatches(req, d.Platform) {
@@ -134,7 +136,7 @@ func indexPlatforms(idx *v1.IndexManifest) string {
 // configMatchesPlatform applies the request-field match rule to a
 // direct manifest's config platform (REQ-store-platform-strict's
 // manifest clause, only explicit requests are checked).
-func configMatchesPlatform(req v1.Platform, cfg *v1.ConfigFile) bool {
+func configMatchesPlatform(req oci.Platform, cfg *v1.ConfigFile) bool {
 	if cfg == nil {
 		return false
 	}

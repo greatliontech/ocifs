@@ -24,7 +24,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/registry"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
@@ -35,6 +34,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/types"
 	"pgregory.net/rapid"
 
+	"github.com/greatliontech/ocifs/internal/oci"
 	"github.com/greatliontech/ocifs/internal/scratchtest"
 )
 
@@ -277,14 +277,14 @@ func TestBuildIndexDeterminismCompressionAndLayerCaching(t *testing.T) {
 					Entrypoint:                []string{"/bin/app", "--run"},
 					RequireEntrypointInLayers: true,
 				},
-				Platforms: map[string]PlatformSpec{
-					"linux/arm/v7": {
+				Platforms: map[Platform]PlatformSpec{
+					{OS: "linux", Architecture: "arm", Variant: "v7"}: {
 						Layers: []LayerSource{
 							{Dir: shared1},
 							{Dir: armv71, Executables: []string{"/bin/helper"}, RequireExecutables: true},
 						},
 					},
-					"linux/amd64": {
+					{OS: "linux", Architecture: "amd64"}: {
 						Layers: []LayerSource{
 							{Dir: shared1},
 							{Dir: amd1, Executables: []string{"/bin/helper"}, RequireExecutables: true},
@@ -298,14 +298,14 @@ func TestBuildIndexDeterminismCompressionAndLayerCaching(t *testing.T) {
 					Entrypoint:                []string{"/bin/app", "--run"},
 					RequireEntrypointInLayers: true,
 				},
-				Platforms: map[string]PlatformSpec{
-					"linux/amd64": {
+				Platforms: map[Platform]PlatformSpec{
+					{OS: "linux", Architecture: "amd64"}: {
 						Layers: []LayerSource{
 							{Dir: shared2},
 							{Dir: amd2, Executables: []string{"/bin/helper"}, RequireExecutables: true},
 						},
 					},
-					"linux/arm/v7": {
+					{OS: "linux", Architecture: "arm", Variant: "v7"}: {
 						Layers: []LayerSource{
 							{Dir: shared2},
 							{Dir: armv72, Executables: []string{"/bin/helper"}, RequireExecutables: true},
@@ -330,17 +330,17 @@ func TestBuildIndexDeterminismCompressionAndLayerCaching(t *testing.T) {
 			if !slices.Equal(p1, p2) || len(p1) != 2 {
 				t.Fatalf("Platforms mismatch: %+v vs %+v", p1, p2)
 			}
-			if p1[0].Platform != "linux/amd64" || p1[1].Platform != "linux/arm/v7" || p1[1].Variant != "v7" {
+			if p1[0].Platform != (Platform{OS: "linux", Architecture: "amd64"}) || p1[1].Platform != (Platform{OS: "linux", Architecture: "arm", Variant: "v7"}) {
 				t.Fatalf("unexpected canonical platform order/variant: %+v", p1)
 			}
-			assertValidOCIIndex(t, b1.ImageIndex(), 2, nil, nil, nil)
+			assertValidOCIIndex(t, b1.imageIndex(), 2, nil, nil, nil)
 
 			// Verify shared layer 0 has identical digest across both platforms and expected mediaType.
-			img0, err := b1.ImageIndex().Image(p1[0].Digest)
+			img0, err := b1.imageIndex().Image(oci.ToV1Hash(p1[0].Digest))
 			if err != nil {
 				t.Fatal(err)
 			}
-			img1, err := b1.ImageIndex().Image(p1[1].Digest)
+			img1, err := b1.imageIndex().Image(oci.ToV1Hash(p1[1].Digest))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -377,8 +377,8 @@ func TestBuildIndexDeterminismCompressionAndLayerCaching(t *testing.T) {
 			Annotations: map[string]string{"org.example.manifest": "zero-layer"},
 		},
 		Annotations: map[string]string{"org.example.index": "top"},
-		Platforms: map[string]PlatformSpec{
-			"linux/amd64": {},
+		Platforms: map[Platform]PlatformSpec{
+			{OS: "linux", Architecture: "amd64"}: {},
 		},
 	})
 	if err != nil {
@@ -386,7 +386,7 @@ func TestBuildIndexDeterminismCompressionAndLayerCaching(t *testing.T) {
 	}
 	assertValidOCIIndex(
 		t,
-		zeroIdx.ImageIndex(),
+		zeroIdx.imageIndex(),
 		0,
 		map[string]string{"org.example.index": "top"},
 		map[string]string{"org.example.manifest": "zero-layer"},
@@ -471,8 +471,8 @@ func TestBuildIndexFullConfigOverridesSymlinksAndBaseInheritance(t *testing.T) {
 			WorkingDir: "/opt/service",
 			Env:        []string{"LOCAL_BASE=1", "SHARED=base"},
 		},
-		Platforms: map[string]PlatformSpec{
-			"linux/amd64": {Layers: []LayerSource{{Dir: localBaseDir}}},
+		Platforms: map[Platform]PlatformSpec{
+			{OS: "linux", Architecture: "amd64"}: {Layers: []LayerSource{{Dir: localBaseDir}}},
 		},
 	})
 	if err != nil {
@@ -531,8 +531,8 @@ func TestBuildIndexFullConfigOverridesSymlinksAndBaseInheritance(t *testing.T) {
 			Labels:                    map[string]string{"app.tier": "backend", "app.override": "global"},
 			Annotations:               map[string]string{"manifest.scope": "global", "manifest.override": "global"},
 		},
-		Platforms: map[string]PlatformSpec{
-			"linux/arm64": {
+		Platforms: map[Platform]PlatformSpec{
+			{OS: "linux", Architecture: "arm64"}: {
 				Base: BaseSource{Ref: remoteBaseRef},
 				Layers: []LayerSource{{
 					Dir:       appLayerDir,
@@ -546,7 +546,7 @@ func TestBuildIndexFullConfigOverridesSymlinksAndBaseInheritance(t *testing.T) {
 					Annotations: map[string]string{"manifest.override": "arm64"},
 				},
 			},
-			"linux/amd64": {
+			{OS: "linux", Architecture: "amd64"}: {
 				Base: BaseSource{Index: localBaseIdx},
 				Layers: []LayerSource{{
 					Dir:       appLayerDir,
@@ -572,11 +572,11 @@ func TestBuildIndexFullConfigOverridesSymlinksAndBaseInheritance(t *testing.T) {
 	// Verify arm64 child inherited base User, WorkingDir, BASE_ONLY env, 8080/tcp port,
 	// /var/lib/base volume, and Variant="v8" while stripping all upstream base labels/annotations/history.
 	plats := derived.Platforms()
-	if len(plats) != 2 || plats[0].Platform != "linux/amd64" || plats[1].Platform != "linux/arm64/v8" {
+	if len(plats) != 2 || plats[0].Platform != (Platform{OS: "linux", Architecture: "amd64"}) || plats[1].Platform != (Platform{OS: "linux", Architecture: "arm64", Variant: "v8"}) {
 		t.Fatalf("derived Platforms = %+v", plats)
 	}
 
-	armImg, err := derived.ImageIndex().Image(plats[1].Digest)
+	armImg, err := derived.imageIndex().Image(oci.ToV1Hash(plats[1].Digest))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -631,7 +631,7 @@ func TestBuildIndexFullConfigOverridesSymlinksAndBaseInheritance(t *testing.T) {
 	}
 
 	// Verify amd64 child cleared base env via ClearBaseEnv and applied User/WorkingDir overrides.
-	amdImg, err := derived.ImageIndex().Image(plats[0].Digest)
+	amdImg, err := derived.imageIndex().Image(oci.ToV1Hash(plats[0].Digest))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -690,8 +690,8 @@ func TestBuildIndexFullConfigOverridesSymlinksAndBaseInheritance(t *testing.T) {
 
 		// ForbidSymlinks=true rejects even safe in-rootfs symlinks.
 		if _, err := BuildIndex(context.Background(), BuildSpec{
-			Platforms: map[string]PlatformSpec{
-				"linux/amd64": {Layers: []LayerSource{{Dir: appLayerDir, ForbidSymlinks: true}}},
+			Platforms: map[Platform]PlatformSpec{
+				{OS: "linux", Architecture: "amd64"}: {Layers: []LayerSource{{Dir: appLayerDir, ForbidSymlinks: true}}},
 			},
 		}); err == nil || !strings.Contains(err.Error(), "ForbidSymlinks") {
 			t.Fatalf("ForbidSymlinks=true = %v, want ForbidSymlinks error", err)
@@ -716,8 +716,8 @@ func TestBuildIndexFullConfigOverridesSymlinksAndBaseInheritance(t *testing.T) {
 				t.Fatal(err)
 			}
 			if _, err := BuildIndex(context.Background(), BuildSpec{
-				Platforms: map[string]PlatformSpec{
-					"linux/amd64": {Layers: []LayerSource{{Dir: badSymDir}}},
+				Platforms: map[Platform]PlatformSpec{
+					{OS: "linux", Architecture: "amd64"}: {Layers: []LayerSource{{Dir: badSymDir}}},
 				},
 			}); err == nil || !strings.Contains(err.Error(), "escapes container root") {
 				t.Fatalf("case %s (%q) = %v, want escapes container root error", name, badTarget, err)
@@ -731,18 +731,14 @@ func TestBuildIndexFullConfigOverridesSymlinksAndBaseInheritance(t *testing.T) {
 			ClearEntrypoint: true,
 			ClearCmd:        true,
 		},
-		Platforms: map[string]PlatformSpec{
-			"linux/arm64/v8": {Base: BaseSource{Ref: remoteBaseRef}},
+		Platforms: map[Platform]PlatformSpec{
+			{OS: "linux", Architecture: "arm64", Variant: "v8"}: {Base: BaseSource{Ref: remoteBaseRef}},
 		},
 	})
 	if err != nil {
 		t.Fatalf("ClearEntrypoint/ClearCmd BuildIndex failed: %v", err)
 	}
-	clearedChild, err := clearedIdx.ImageIndex().Image(clearedIdx.Platforms()[0].Digest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	clearedCF, err := clearedChild.ConfigFile()
+	clearedCF, err := clearedIdx.ConfigFile(clearedIdx.Platforms()[0].Digest)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -755,15 +751,15 @@ func TestBuildIndexFullConfigOverridesSymlinksAndBaseInheritance(t *testing.T) {
 	writeTree(t, caseDir, map[string]string{"app/ReadMe": "A", "app/readme": "B"}, 0o644, time.Unix(0, 0))
 	if entries, err := os.ReadDir(filepath.Join(caseDir, "app")); err == nil && len(entries) == 2 {
 		if _, err := BuildIndex(context.Background(), BuildSpec{
-			Platforms: map[string]PlatformSpec{
-				"linux/amd64": {Layers: []LayerSource{{Dir: caseDir}}},
+			Platforms: map[Platform]PlatformSpec{
+				{OS: "linux", Architecture: "amd64"}: {Layers: []LayerSource{{Dir: caseDir}}},
 			},
 		}); err == nil || !strings.Contains(err.Error(), "case-colliding") {
 			t.Fatalf("default case collision = %v, want case-colliding rejection", err)
 		}
 		if _, err := BuildIndex(context.Background(), BuildSpec{
-			Platforms: map[string]PlatformSpec{
-				"linux/amd64": {Layers: []LayerSource{{Dir: caseDir, AllowCaseCollisions: true}}},
+			Platforms: map[Platform]PlatformSpec{
+				{OS: "linux", Architecture: "amd64"}: {Layers: []LayerSource{{Dir: caseDir, AllowCaseCollisions: true}}},
 			},
 		}); err != nil {
 			t.Fatalf("AllowCaseCollisions=true failed: %v", err)
@@ -835,8 +831,9 @@ func (e extraManifestMetaImage) Size() (int64, error) {
 func TestBuildIndexValidationRejections(t *testing.T) {
 	dir := t.TempDir()
 	writeTree(t, dir, map[string]string{"bin/app": "ok"}, 0o644, time.Unix(0, 0))
+	amdPlat := Platform{OS: "linux", Architecture: "amd64"}
 	baseIdx, err := BuildIndex(context.Background(), BuildSpec{
-		Platforms: map[string]PlatformSpec{"linux/amd64": {}},
+		Platforms: map[Platform]PlatformSpec{amdPlat: {}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -847,21 +844,24 @@ func TestBuildIndexValidationRejections(t *testing.T) {
 	cases := map[string]BuildSpec{
 		"bad-compression": {
 			Compression: Compression(99),
-			Platforms:   map[string]PlatformSpec{"linux/amd64": {}},
+			Platforms:   map[Platform]PlatformSpec{amdPlat: {}},
 		},
 		"no-platforms": {},
 		"uppercase-platform": {
-			Platforms: map[string]PlatformSpec{"LINUX/amd64": {}},
+			Platforms: map[Platform]PlatformSpec{{OS: "LINUX", Architecture: "amd64"}: {}},
 		},
-		"four-segment-platform": {
-			Platforms: map[string]PlatformSpec{"linux/arm/v7/extra": {}},
+		"slash-variant-platform": {
+			Platforms: map[Platform]PlatformSpec{{OS: "linux", Architecture: "arm", Variant: "v7/extra"}: {}},
 		},
-		"empty-variant-platform": {
-			Platforms: map[string]PlatformSpec{"linux/arm/": {}},
+		"empty-arch-platform": {
+			Platforms: map[Platform]PlatformSpec{{OS: "linux"}: {}},
+		},
+		"osversion-on-platform-key": {
+			Platforms: map[Platform]PlatformSpec{{OS: "linux", Architecture: "amd64", OSVersion: "6.1"}: {}},
 		},
 		"mutually-exclusive-base": {
-			Platforms: map[string]PlatformSpec{
-				"linux/amd64": {
+			Platforms: map[Platform]PlatformSpec{
+				amdPlat: {
 					Base: BaseSource{
 						Ref:   "ghcr.io/org/base@sha256:" + strings.Repeat("a", 64),
 						Index: baseIdx,
@@ -870,43 +870,43 @@ func TestBuildIndexValidationRejections(t *testing.T) {
 			},
 		},
 		"unpinned-base-ref": {
-			Platforms: map[string]PlatformSpec{
-				"linux/amd64": {Base: BaseSource{Ref: "ghcr.io/org/base:v1"}},
+			Platforms: map[Platform]PlatformSpec{
+				amdPlat: {Base: BaseSource{Ref: "ghcr.io/org/base:v1"}},
 			},
 		},
 		"local-namespace-base-ref": {
-			Platforms: map[string]PlatformSpec{
-				"linux/amd64": {Base: BaseSource{Ref: "ocifs.local/org/base@sha256:" + strings.Repeat("a", 64)}},
+			Platforms: map[Platform]PlatformSpec{
+				amdPlat: {Base: BaseSource{Ref: "ocifs.local/org/base@sha256:" + strings.Repeat("a", 64)}},
 			},
 		},
 		"mismatched-local-base-platform": {
-			Platforms: map[string]PlatformSpec{
-				"linux/arm64": {Base: BaseSource{Index: baseIdx}},
+			Platforms: map[Platform]PlatformSpec{
+				{OS: "linux", Architecture: "arm64"}: {Base: BaseSource{Index: baseIdx}},
 			},
 		},
 		"dotdot-entrypoint": {
 			Config:    ImageConfig{Entrypoint: []string{"/bin/../bin/app"}},
-			Platforms: map[string]PlatformSpec{"linux/amd64": {}},
+			Platforms: map[Platform]PlatformSpec{amdPlat: {}},
 		},
 		"clear-and-set-entrypoint": {
 			Config:    ImageConfig{Entrypoint: []string{"/bin/app"}, ClearEntrypoint: true},
-			Platforms: map[string]PlatformSpec{"linux/amd64": {}},
+			Platforms: map[Platform]PlatformSpec{amdPlat: {}},
 		},
 		"clear-and-set-cmd": {
 			Config:    ImageConfig{Cmd: []string{"--help"}, ClearCmd: true},
-			Platforms: map[string]PlatformSpec{"linux/amd64": {}},
+			Platforms: map[Platform]PlatformSpec{amdPlat: {}},
 		},
 		"missing-required-entrypoint": {
 			Config:    ImageConfig{Entrypoint: []string{"/bin/missing"}, RequireEntrypointInLayers: true},
-			Platforms: map[string]PlatformSpec{"linux/amd64": {Layers: []LayerSource{{Dir: dir}}}},
+			Platforms: map[Platform]PlatformSpec{amdPlat: {Layers: []LayerSource{{Dir: dir}}}},
 		},
 		"relative-required-entrypoint": {
 			Config:    ImageConfig{Entrypoint: []string{"app"}, RequireEntrypointInLayers: true},
-			Platforms: map[string]PlatformSpec{"linux/amd64": {Layers: []LayerSource{{Dir: dir}}}},
+			Platforms: map[Platform]PlatformSpec{amdPlat: {Layers: []LayerSource{{Dir: dir}}}},
 		},
 		"missing-required-executable": {
-			Platforms: map[string]PlatformSpec{
-				"linux/amd64": {
+			Platforms: map[Platform]PlatformSpec{
+				amdPlat: {
 					Layers: []LayerSource{{
 						Dir:                dir,
 						Executables:        []string{"/bin/missing-helper"},
@@ -917,27 +917,27 @@ func TestBuildIndexValidationRejections(t *testing.T) {
 		},
 		"env-missing-equals": {
 			Config:    ImageConfig{Env: []string{"NO_EQUALS"}},
-			Platforms: map[string]PlatformSpec{"linux/amd64": {}},
+			Platforms: map[Platform]PlatformSpec{amdPlat: {}},
 		},
 		"env-empty-key": {
 			Config:    ImageConfig{Env: []string{"=val"}},
-			Platforms: map[string]PlatformSpec{"linux/amd64": {}},
+			Platforms: map[Platform]PlatformSpec{amdPlat: {}},
 		},
 		"env-newline": {
 			Config:    ImageConfig{Env: []string{"K=line1\nline2"}},
-			Platforms: map[string]PlatformSpec{"linux/amd64": {}},
+			Platforms: map[Platform]PlatformSpec{amdPlat: {}},
 		},
 		"env-nul": {
 			Config:    ImageConfig{Env: []string{"K=a\x00b"}},
-			Platforms: map[string]PlatformSpec{"linux/amd64": {}},
+			Platforms: map[Platform]PlatformSpec{amdPlat: {}},
 		},
 		"bad-exposed-port": {
 			Config:    ImageConfig{ExposedPorts: []string{"99999/tcp"}},
-			Platforms: map[string]PlatformSpec{"linux/amd64": {}},
+			Platforms: map[Platform]PlatformSpec{amdPlat: {}},
 		},
 		"unmatched-override": {
-			Platforms: map[string]PlatformSpec{
-				"linux/amd64": {
+			Platforms: map[Platform]PlatformSpec{
+				amdPlat: {
 					Layers: []LayerSource{{
 						Dir:       dir,
 						Overrides: map[string]EntryOverride{"/bin/nonexistent": {UID: &neg}},
@@ -946,13 +946,13 @@ func TestBuildIndexValidationRejections(t *testing.T) {
 			},
 		},
 		"negative-layer-uid": {
-			Platforms: map[string]PlatformSpec{
-				"linux/amd64": {Layers: []LayerSource{{Dir: dir, UID: -1}}},
+			Platforms: map[Platform]PlatformSpec{
+				amdPlat: {Layers: []LayerSource{{Dir: dir, UID: -1}}},
 			},
 		},
 		"invalid-override-mode-bits": {
-			Platforms: map[string]PlatformSpec{
-				"linux/amd64": {
+			Platforms: map[Platform]PlatformSpec{
+				amdPlat: {
 					Layers: []LayerSource{{
 						Dir:       dir,
 						Overrides: map[string]EntryOverride{"/bin/app": {Mode: &badTypeMode}},
@@ -988,7 +988,7 @@ func TestPropertyBuildIndexEnvMergeAndDeterminism(t *testing.T) {
 		baseIdx, err := BuildIndex(context.Background(), BuildSpec{
 			Compression: CompressionNone,
 			Config:      ImageConfig{Env: baseEnv},
-			Platforms:   map[string]PlatformSpec{"linux/amd64": {}},
+			Platforms:   map[Platform]PlatformSpec{{OS: "linux", Architecture: "amd64"}: {}},
 		})
 		if err != nil {
 			rt.Fatal(err)
@@ -997,8 +997,8 @@ func TestPropertyBuildIndexEnvMergeAndDeterminism(t *testing.T) {
 		built1, err := BuildIndex(context.Background(), BuildSpec{
 			Compression: CompressionNone,
 			Config:      ImageConfig{Env: globalEnv},
-			Platforms: map[string]PlatformSpec{
-				"linux/amd64": {
+			Platforms: map[Platform]PlatformSpec{
+				{OS: "linux", Architecture: "amd64"}: {
 					Base: BaseSource{Index: baseIdx},
 					Config: &ImageConfig{
 						ClearBaseEnv: clearBase,
@@ -1013,8 +1013,8 @@ func TestPropertyBuildIndexEnvMergeAndDeterminism(t *testing.T) {
 		built2, err := BuildIndex(context.Background(), BuildSpec{
 			Compression: CompressionNone,
 			Config:      ImageConfig{Env: slices.Clone(globalEnv)},
-			Platforms: map[string]PlatformSpec{
-				"linux/amd64": {
+			Platforms: map[Platform]PlatformSpec{
+				{OS: "linux", Architecture: "amd64"}: {
 					Base: BaseSource{Index: baseIdx},
 					Config: &ImageConfig{
 						ClearBaseEnv: clearBase,
@@ -1053,11 +1053,7 @@ func TestPropertyBuildIndexEnvMergeAndDeterminism(t *testing.T) {
 			wantEnv = append(wantEnv, k+"="+wantVal[k])
 		}
 
-		childImg, err := built1.ImageIndex().Image(built1.Platforms()[0].Digest)
-		if err != nil {
-			rt.Fatal(err)
-		}
-		cf, err := childImg.ConfigFile()
+		cf, err := built1.ConfigFile(built1.Platforms()[0].Digest)
 		if err != nil {
 			rt.Fatal(err)
 		}
@@ -1074,7 +1070,7 @@ func TestBuildIndexEntrypointMutationResetsInheritedBaseCmd(t *testing.T) {
 			Entrypoint: []string{"/sbin/tini", "--"},
 			Cmd:        []string{"/bin/base-default", "--base-arg"},
 		},
-		Platforms: map[string]PlatformSpec{"linux/amd64": {}},
+		Platforms: map[Platform]PlatformSpec{{OS: "linux", Architecture: "amd64"}: {}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1115,8 +1111,8 @@ func TestBuildIndexEntrypointMutationResetsInheritedBaseCmd(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			built, err := BuildIndex(ctx, BuildSpec{
 				Config: tc.globalCfg,
-				Platforms: map[string]PlatformSpec{
-					"linux/amd64": {
+				Platforms: map[Platform]PlatformSpec{
+					{OS: "linux", Architecture: "amd64"}: {
 						Base:   BaseSource{Index: baseIdx},
 						Config: tc.platCfg,
 					},
@@ -1125,11 +1121,7 @@ func TestBuildIndexEntrypointMutationResetsInheritedBaseCmd(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			child, err := built.ImageIndex().Image(built.Platforms()[0].Digest)
-			if err != nil {
-				t.Fatal(err)
-			}
-			cf, err := child.ConfigFile()
+			cf, err := built.ConfigFile(built.Platforms()[0].Digest)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1207,14 +1199,14 @@ func TestBuildIndexRemoteBaseChildManifestSanitizesRegistryErrors(t *testing.T) 
 				t.Fatal(err)
 			}
 			reg := NewRegistry(
-				WithAuthSource(u.Host, authn.AuthConfig{RegistryToken: secretAuth}),
+				WithAuthSource(u.Host, AuthConfig{RegistryToken: secretAuth}),
 				WithGetenv(func(string) string { return "" }),
 			)
 			baseRef := u.Host + "/team/base@" + idxDigest.String()
 
 			_, buildErr := BuildIndex(context.Background(), BuildSpec{
-				Platforms: map[string]PlatformSpec{
-					"linux/amd64": {Base: BaseSource{Ref: baseRef}},
+				Platforms: map[Platform]PlatformSpec{
+					{OS: "linux", Architecture: "amd64"}: {Base: BaseSource{Ref: baseRef}},
 				},
 			}, BuildWithRegistry(reg))
 			if buildErr == nil {
@@ -1243,8 +1235,8 @@ func TestBuildIndexRemoteBaseChildManifestSanitizesRegistryErrors(t *testing.T) 
 			// Paired negative control: requesting a platform absent from the remote index
 			// fails locally without classifying as ErrRegistry.
 			_, mismatchErr := BuildIndex(context.Background(), BuildSpec{
-				Platforms: map[string]PlatformSpec{
-					"linux/arm64": {Base: BaseSource{Ref: baseRef}},
+				Platforms: map[Platform]PlatformSpec{
+					{OS: "linux", Architecture: "arm64"}: {Base: BaseSource{Ref: baseRef}},
 				},
 			}, BuildWithRegistry(reg))
 			if mismatchErr == nil {
@@ -1299,8 +1291,8 @@ func TestBuildIndexRejectsInvalidInheritedBaseVariant(t *testing.T) {
 			t.Fatal(err)
 		}
 		if _, err := BuildIndex(ctx, BuildSpec{
-			Platforms: map[string]PlatformSpec{
-				"linux/arm64": {Base: BaseSource{Ref: repo.Name() + "@" + badDig.String()}},
+			Platforms: map[Platform]PlatformSpec{
+				{OS: "linux", Architecture: "arm64"}: {Base: BaseSource{Ref: repo.Name() + "@" + badDig.String()}},
 			},
 		}, BuildWithRegistry(reg)); err == nil {
 			t.Fatalf("BuildIndex accepted remote base with invalid ConfigFile.Variant %q", badVar)
@@ -1321,18 +1313,15 @@ func TestBuildIndexRejectsInvalidInheritedBaseVariant(t *testing.T) {
 		}
 		forgedLocal := &Index{
 			idx:    forgedII,
-			digest: forgedDigest,
+			digest: oci.FromV1Hash(forgedDigest),
 			platforms: []PlatformImage{{
-				Platform:     "linux/arm64/" + badVar,
-				OS:           "linux",
-				Architecture: "arm64",
-				Variant:      badVar,
-				Digest:       badDig,
+				Platform: Platform{OS: "linux", Architecture: "arm64", Variant: badVar},
+				Digest:   oci.FromV1Hash(badDig),
 			}},
 		}
 		if _, err := BuildIndex(ctx, BuildSpec{
-			Platforms: map[string]PlatformSpec{
-				"linux/arm64": {Base: BaseSource{Index: forgedLocal}},
+			Platforms: map[Platform]PlatformSpec{
+				{OS: "linux", Architecture: "arm64"}: {Base: BaseSource{Index: forgedLocal}},
 			},
 		}); err == nil {
 			t.Fatalf("BuildIndex accepted local base Index with invalid Variant %q", badVar)
@@ -1365,8 +1354,8 @@ func TestBuildIndexRejectsInvalidInheritedBaseVariant(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := BuildIndex(ctx, BuildSpec{
-		Platforms: map[string]PlatformSpec{
-			"linux/arm64": {Base: BaseSource{Ref: repo.Name() + "@" + badDescDig.String()}},
+		Platforms: map[Platform]PlatformSpec{
+			{OS: "linux", Architecture: "arm64"}: {Base: BaseSource{Ref: repo.Name() + "@" + badDescDig.String()}},
 		},
 	}, BuildWithRegistry(reg)); err == nil {
 		t.Fatal("BuildIndex accepted remote index base with invalid descriptor Platform.Variant \"V8\"")
@@ -1383,14 +1372,14 @@ func TestBuildIndexRejectsInvalidInheritedBaseVariant(t *testing.T) {
 		t.Fatal(err)
 	}
 	builtGood, err := BuildIndex(ctx, BuildSpec{
-		Platforms: map[string]PlatformSpec{
-			"linux/arm64": {Base: BaseSource{Ref: repo.Name() + "@" + goodDig.String()}},
+		Platforms: map[Platform]PlatformSpec{
+			{OS: "linux", Architecture: "arm64"}: {Base: BaseSource{Ref: repo.Name() + "@" + goodDig.String()}},
 		},
 	}, BuildWithRegistry(reg))
 	if err != nil {
 		t.Fatalf("BuildIndex over valid v8 base failed: %v", err)
 	}
-	if len(builtGood.Platforms()) != 1 || builtGood.Platforms()[0].Platform != "linux/arm64/v8" || builtGood.Platforms()[0].Variant != "v8" {
+	if len(builtGood.Platforms()) != 1 || builtGood.Platforms()[0].Platform != (Platform{OS: "linux", Architecture: "arm64", Variant: "v8"}) {
 		t.Fatalf("builtGood.Platforms() = %+v, want [linux/arm64/v8]", builtGood.Platforms())
 	}
 	outLayout := filepath.Join(t.TempDir(), "good-v8-layout")
@@ -1683,8 +1672,8 @@ func TestBuildIndexRejectsNegativeBaseSizesAndNestedBaseIndexes(t *testing.T) {
 
 	// Explicit nested index descriptor in remote base index must fail BEFORE fetching child manifest.
 	if _, err := BuildIndex(ctx, BuildSpec{
-		Platforms: map[string]PlatformSpec{
-			"linux/amd64": {Base: BaseSource{Ref: u.Host + "/team/base@" + nestedOuterDig.String()}},
+		Platforms: map[Platform]PlatformSpec{
+			{OS: "linux", Architecture: "amd64"}: {Base: BaseSource{Ref: u.Host + "/team/base@" + nestedOuterDig.String()}},
 		},
 	}, BuildWithRegistry(reg)); err == nil {
 		t.Fatal("BuildIndex accepted nested index descriptor in remote base index")
@@ -1702,8 +1691,8 @@ func TestBuildIndexRejectsNegativeBaseSizesAndNestedBaseIndexes(t *testing.T) {
 		mismatchLayersDig,
 	} {
 		if _, err := BuildIndex(ctx, BuildSpec{
-			Platforms: map[string]PlatformSpec{
-				"linux/amd64": {Base: BaseSource{Ref: u.Host + "/team/base@" + badDig.String()}},
+			Platforms: map[Platform]PlatformSpec{
+				{OS: "linux", Architecture: "amd64"}: {Base: BaseSource{Ref: u.Host + "/team/base@" + badDig.String()}},
 			},
 		}, BuildWithRegistry(reg)); err == nil {
 			t.Fatalf("BuildIndex accepted invalid remote base %s", badDig)
@@ -1780,10 +1769,10 @@ func TestBuildIndexRejectsNegativeBaseSizesAndNestedBaseIndexes(t *testing.T) {
 		},
 	} {
 		topDig, _ := tc.idx.Digest()
-		localWrapped := &Index{idx: tc.idx, digest: topDig}
+		localWrapped := &Index{idx: tc.idx, digest: oci.FromV1Hash(topDig)}
 		if _, err := BuildIndex(ctx, BuildSpec{
-			Platforms: map[string]PlatformSpec{
-				"linux/amd64": {Base: BaseSource{Index: localWrapped}},
+			Platforms: map[Platform]PlatformSpec{
+				{OS: "linux", Architecture: "amd64"}: {Base: BaseSource{Index: localWrapped}},
 			},
 		}); err == nil {
 			t.Fatalf("%s: BuildIndex accepted invalid local base", tc.name)
@@ -1792,8 +1781,8 @@ func TestBuildIndexRejectsNegativeBaseSizesAndNestedBaseIndexes(t *testing.T) {
 
 	// Paired positive control: valid remote index base builds and writes a clean layout.
 	builtOK, err := BuildIndex(ctx, BuildSpec{
-		Platforms: map[string]PlatformSpec{
-			"linux/amd64": {Base: BaseSource{Ref: u.Host + "/team/base@" + goodIdxDig.String()}},
+		Platforms: map[Platform]PlatformSpec{
+			{OS: "linux", Architecture: "amd64"}: {Base: BaseSource{Ref: u.Host + "/team/base@" + goodIdxDig.String()}},
 		},
 	}, BuildWithRegistry(reg))
 	if err != nil {
@@ -1805,5 +1794,235 @@ func TestBuildIndexRejectsNegativeBaseSizesAndNestedBaseIndexes(t *testing.T) {
 	}
 	if _, err := ReadLayout(ctx, okLayout); err != nil {
 		t.Fatalf("ReadLayout on valid base output failed: %v", err)
+	}
+}
+
+func TestIndexConfigFileLookupDeepCopyAndRejections(t *testing.T) {
+	ctx := context.Background()
+	scratch := scratchtest.In(t, filepath.Join(".scratch", "ocifs-index-configfile"))
+
+	treeAmd := filepath.Join(scratch, "amd")
+	treeArm := filepath.Join(scratch, "arm")
+	writeTree(t, treeAmd, map[string]string{"bin/app": "amd-bin"}, 0o644, time.Unix(0, 0))
+	writeTree(t, treeArm, map[string]string{"bin/app": "arm-bin"}, 0o644, time.Unix(0, 0))
+
+	built, err := BuildIndex(ctx, BuildSpec{
+		Config: ImageConfig{
+			Entrypoint:   []string{"/bin/app"},
+			Env:          []string{"COMMON=1"},
+			ExposedPorts: []string{"8080/tcp"},
+			Labels:       map[string]string{"tier": "edge"},
+		},
+		Platforms: map[Platform]PlatformSpec{
+			{OS: "linux", Architecture: "amd64"}: {
+				Layers: []LayerSource{{Dir: treeAmd}},
+				Config: &ImageConfig{Env: []string{"ARCH=amd64"}},
+			},
+			{OS: "linux", Architecture: "arm64", Variant: "v8"}: {
+				Layers: []LayerSource{{Dir: treeArm}},
+				Config: &ImageConfig{Env: []string{"ARCH=arm64"}},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	layoutDir := filepath.Join(scratch, "layout")
+	if err := built.WriteLayout(layoutDir); err != nil {
+		t.Fatal(err)
+	}
+	readBack, err := ReadLayout(ctx, layoutDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ofs, err := New(
+		WithWorkDir(filepath.Join(scratch, "store")),
+		WithPullPolicy(PullNever),
+		WithDefaultPlatform(Platform{OS: "linux", Architecture: "amd64"}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ofs.Close()
+	loadedDig, err := ofs.LoadIndex(ctx, built)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fromStore, err := ofs.Index(ctx, loadedDig)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Nil and zero *Index handles reject cleanly.
+	validSampleDig := built.Platforms()[0].Digest
+	var nilIdx *Index
+	if _, err := nilIdx.ConfigFile(validSampleDig); err == nil {
+		t.Fatal("(*Index)(nil).ConfigFile succeeded")
+	}
+	if _, err := (&Index{}).ConfigFile(validSampleDig); err == nil {
+		t.Fatal("(&Index{}).ConfigFile succeeded")
+	}
+	if nilIdx.Digest() != (Digest{}) || nilIdx.Platforms() != nil || nilIdx.imageIndex() != nil {
+		t.Fatal("nil *Index accessors returned non-zero values")
+	}
+
+	for label, idx := range map[string]*Index{
+		"built":      built,
+		"readLayout": readBack,
+		"storeIndex": fromStore,
+	} {
+		// Invalid digests fail with ErrInvalidDigest.
+		for _, badDig := range []Digest{
+			{},
+			{Algorithm: "sha256", Hex: "short"},
+			{Algorithm: "sha512", Hex: strings.Repeat("a", 128)},
+		} {
+			if _, err := idx.ConfigFile(badDig); !errors.Is(err, ErrInvalidDigest) {
+				t.Fatalf("%s: ConfigFile(%q) = %v, want ErrInvalidDigest", label, badDig, err)
+			}
+		}
+
+		// Unknown child digest and top-level index digest itself are rejected.
+		unknownDig := Digest{Algorithm: "sha256", Hex: strings.Repeat("9", 64)}
+		if _, err := idx.ConfigFile(unknownDig); err == nil {
+			t.Fatalf("%s: ConfigFile(unknown) succeeded", label)
+		}
+		if _, err := idx.ConfigFile(idx.Digest()); err == nil {
+			t.Fatalf("%s: ConfigFile(top-level index digest) succeeded", label)
+		}
+
+		// Multi-platform child lookup and deep-copy isolation.
+		plats := idx.Platforms()
+		if len(plats) != 2 {
+			t.Fatalf("%s: len(Platforms) = %d, want 2", label, len(plats))
+		}
+		amdCF, err := idx.ConfigFile(plats[0].Digest)
+		if err != nil {
+			t.Fatalf("%s: ConfigFile(amd64): %v", label, err)
+		}
+		armCF, err := idx.ConfigFile(plats[1].Digest)
+		if err != nil {
+			t.Fatalf("%s: ConfigFile(arm64/v8): %v", label, err)
+		}
+		if amdCF.OS != "linux" || amdCF.Architecture != "amd64" || amdCF.Variant != "" ||
+			!slices.Equal(amdCF.Config.Env, []string{"COMMON=1", "ARCH=amd64"}) ||
+			len(amdCF.RootFS.DiffIDs) != 1 || !amdCF.RootFS.DiffIDs[0].Valid() {
+			t.Fatalf("%s: unexpected amd64 ConfigFile: %+v", label, amdCF)
+		}
+		if armCF.OS != "linux" || armCF.Architecture != "arm64" || armCF.Variant != "v8" ||
+			!slices.Equal(armCF.Config.Env, []string{"COMMON=1", "ARCH=arm64"}) ||
+			len(armCF.RootFS.DiffIDs) != 1 || armCF.RootFS.DiffIDs[0] == amdCF.RootFS.DiffIDs[0] {
+			t.Fatalf("%s: unexpected arm64/v8 ConfigFile: %+v", label, armCF)
+		}
+
+		// Mutate every slice/map/field of amdCF and verify a fresh lookup is untouched.
+		origDiff := amdCF.RootFS.DiffIDs[0]
+		amdCF.OS = "plan9"
+		amdCF.Config.Entrypoint[0] = "/mutated"
+		amdCF.Config.Env[0] = "MUTATED=1"
+		amdCF.Config.Labels["tier"] = "mutated"
+		delete(amdCF.Config.ExposedPorts, "8080/tcp")
+		amdCF.RootFS.DiffIDs[0] = Digest{}
+
+		amdAgain, err := idx.ConfigFile(plats[0].Digest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if amdAgain.OS != "linux" ||
+			amdAgain.Config.Entrypoint[0] != "/bin/app" ||
+			amdAgain.Config.Env[0] != "COMMON=1" ||
+			amdAgain.Config.Labels["tier"] != "edge" ||
+			len(amdAgain.Config.ExposedPorts) != 1 ||
+			amdAgain.RootFS.DiffIDs[0] != origDiff {
+			t.Fatalf("%s: ConfigFile aliased internal state: %+v", label, amdAgain)
+		}
+	}
+}
+
+func TestDomainParserAndErrorReexports(t *testing.T) {
+	dig := SHA256Bytes([]byte("reexport-probe"))
+	parsedDig, err := ParseDigest(dig.String())
+	if err != nil || parsedDig != dig {
+		t.Fatalf("ParseDigest(%s) = %s, %v", dig, parsedDig, err)
+	}
+	if _, err := ParseDigest("bad"); !errors.Is(err, ErrInvalidDigest) {
+		t.Fatalf("ParseDigest(bad) = %v, want ErrInvalidDigest", err)
+	}
+
+	plat, err := ParsePlatform("linux/arm64/v8")
+	if err != nil || FormatPlatform(plat.OS, plat.Architecture, plat.Variant) != "linux/arm64/v8" || !ValidPlatformToken(plat.Variant) {
+		t.Fatalf("ParsePlatform = %+v, %v", plat, err)
+	}
+	if _, err := ParsePlatform("BAD"); !errors.Is(err, ErrInvalidPlatform) {
+		t.Fatalf("ParsePlatform(BAD) = %v, want ErrInvalidPlatform", err)
+	}
+
+	if r, err := ParseReference("ghcr.io/org/app:v1"); err != nil || r.Tag() != "v1" {
+		t.Fatalf("ParseReference = %+v, %v", r, err)
+	}
+	if r, err := ParseRemoteReference("ghcr.io/org/app:v1"); err != nil || r.RepositoryName() != "ghcr.io/org/app" {
+		t.Fatalf("ParseRemoteReference = %+v, %v", r, err)
+	}
+	if r, err := ParseStoreReference("alpine"); err != nil || r.String() != "index.docker.io/library/alpine:latest" {
+		t.Fatalf("ParseStoreReference = %+v, %v", r, err)
+	}
+	if r, err := ParseTag("ghcr.io/org/app:v1"); err != nil || !r.IsTag() {
+		t.Fatalf("ParseTag = %+v, %v", r, err)
+	}
+	if r, err := ParseDigestReference(LocalRef(dig)); err != nil || !r.IsLocal() || r.Digest() != dig {
+		t.Fatalf("ParseDigestReference = %+v, %v", r, err)
+	}
+	if r, err := ParseRemoteDigestReference("ghcr.io/org/app@" + dig.String()); err != nil || r.Digest() != dig {
+		t.Fatalf("ParseRemoteDigestReference = %+v, %v", r, err)
+	}
+	if _, err := ParseRemoteDigestReference(LocalRef(dig)); !errors.Is(err, ErrLocalNamespace) {
+		t.Fatalf("ParseRemoteDigestReference(local) = %v, want ErrLocalNamespace", err)
+	}
+	if r, err := ParseRepository("ghcr.io/org/app"); err != nil || r.Repository() != "org/app" {
+		t.Fatalf("ParseRepository = %+v, %v", r, err)
+	}
+	if !IsLocalRegistry("OCIFS.LOCAL:5000") || IsLocalRegistry("ghcr.io") {
+		t.Fatal("IsLocalRegistry reexport mismatch")
+	}
+}
+
+func TestBuildIndexDeterministicPlatformKeyValidation(t *testing.T) {
+	ordered := []Platform{
+		{OS: "linux", Architecture: "arm64", Variant: "v8"},
+		{OS: "linux", Architecture: "arm64", Variant: "v8", OSVersion: "1"},
+		{OS: "linux", Architecture: "arm64/v8"},
+		{OS: "linux/arm64", Architecture: "v8"},
+		{OS: "zzz", Architecture: "BAD!"},
+	}
+	for i := range ordered {
+		if comparePlatform(ordered[i], ordered[i]) != 0 {
+			t.Fatalf("comparePlatform(%+v, self) != 0", ordered[i])
+		}
+		for j := i + 1; j < len(ordered); j++ {
+			if comparePlatform(ordered[i], ordered[j]) >= 0 || comparePlatform(ordered[j], ordered[i]) <= 0 {
+				t.Fatalf("comparePlatform strict order violated for [%d]=%+v vs [%d]=%+v", i, ordered[i], j, ordered[j])
+			}
+		}
+	}
+
+	// Multiple invalid keys in Platforms map (including FormatPlatform collisions)
+	// must fail deterministically on the smallest invalid key under comparePlatform.
+	for iter := range 32 {
+		spec := BuildSpec{
+			Config: ImageConfig{Entrypoint: []string{"/bin/app"}},
+			Platforms: map[Platform]PlatformSpec{
+				{OS: "zzz", Architecture: "BAD!"}:                                   {},
+				{OS: "linux/arm64", Architecture: "v8"}:                             {},
+				{OS: "linux", Architecture: "arm64/v8"}:                             {},
+				{OS: "linux", Architecture: "arm64", Variant: "v8", OSVersion: "1"}: {},
+			},
+		}
+		_, err := BuildIndex(context.Background(), spec)
+		var pe *PlatformError
+		if !errors.Is(err, ErrInvalidPlatform) || !errors.As(err, &pe) || pe.Kind != PlatformInvalid || pe.Requested != "linux/arm64/v8:1" {
+			t.Fatalf("iter %d: BuildIndex = %v (%+v), want PlatformInvalid(Requested=linux/arm64/v8:1)", iter, err, pe)
+		}
 	}
 }

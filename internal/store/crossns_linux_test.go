@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/greatliontech/ocifs/internal/oci"
 )
 
 const (
@@ -30,13 +30,13 @@ const (
 // liveness design consulted is meaningless from the parent's side.
 func crossNSChild() {
 	dir := os.Getenv(crossNSStoreEnv)
-	s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	s, err := NewStore(Config{Path: dir, PullPolicy: PullNever})
 	if err != nil {
 		fmt.Println("child:", err)
 		os.Exit(1)
 	}
 	defer s.Close()
-	h := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("cd", 32)}
+	h := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("cd", 32)}
 	if _, err := s.RegisterMountRecordArbitrated(context.Background(), "ns-mount", h, "", "/x", nil); err != nil {
 		fmt.Println("child register:", err)
 		os.Exit(1)
@@ -70,7 +70,7 @@ func TestCrossNamespaceMountReclaimedAfterKill(t *testing.T) {
 	}
 
 	dir := scratchDir(t)
-	s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	s, err := NewStore(Config{Path: dir, PullPolicy: PullNever})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -23,6 +23,7 @@ import (
 	"github.com/greatliontech/pando"
 	"pgregory.net/rapid"
 
+	"github.com/greatliontech/ocifs/internal/oci"
 	"github.com/greatliontech/ocifs/internal/projection"
 )
 
@@ -67,9 +68,9 @@ func putRawRow(t *testing.T, s *Store, keyspace string, k, v []byte) {
 	}
 }
 
-func writeRawOCIBlob(t *testing.T, s *Store, raw []byte) v1.Hash {
+func writeRawOCIBlob(t *testing.T, s *Store, raw []byte) oci.Digest {
 	t.Helper()
-	h := sha256Bytes(raw)
+	h := oci.SHA256Bytes(raw)
 	err := s.writeOCIBlob(h, func() (io.ReadCloser, error) {
 		return io.NopCloser(bytes.NewReader(raw)), nil
 	})
@@ -96,8 +97,8 @@ func TestInspectErrorStrings(t *testing.T) {
 		}
 	}
 
-	h1 := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("aa", 32)}
-	h2 := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("bb", 32)}
+	h1 := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("aa", 32)}
+	h2 := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("bb", 32)}
 	ube := &UpperBaseError{Name: "work", Recorded: h1, Base: h2}
 	wantUBE := `upper "work" is bound to base ` + h1.String() + `; refusing base ` + h2.String() + ` — a whiteout set produced over one base applied to another materializes a tree nobody wrote`
 	if got := ube.Error(); got != wantUBE {
@@ -298,7 +299,7 @@ func TestInspectConcurrentLockNonInterference(t *testing.T) {
 	s, dir := newTestStore(t, PullNever, nil)
 	ctx := context.Background()
 	locksDir := filepath.Join(dir, "locks")
-	base := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("77", 32)}
+	base := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("77", 32)}
 
 	for _, name := range []string{"idle-a", "idle-b", "claim-0", "claim-1"} {
 		if _, err := s.NewUpper(ctx, name, base); err != nil {
@@ -617,7 +618,7 @@ func TestInspectConcurrentLockNonInterference(t *testing.T) {
 	}
 }
 
-// Pillar 1: Empty-store non-nil contracts, deterministic ordering, upper lock
+// Empty-store non-nil contracts, deterministic ordering, upper lock
 // retirement (zero lock-file debris for idle uppers), undecided upper lock
 // conservatism, and dead-mount lock deferral preservation.
 func TestInspectEmptyStoreAndReadOnlyLockPurity(t *testing.T) {
@@ -658,8 +659,8 @@ func TestInspectEmptyStoreAndReadOnlyLockPurity(t *testing.T) {
 	assertLocksTierEmpty(t, filepath.Join(dir, "locks"))
 
 	// Seed both tag-form and digest-form refs and verify canonical ":" vs "@" rendering and sort order.
-	baseA := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("a1", 32)}
-	baseB := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("b2", 32)}
+	baseA := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("a1", 32)}
+	baseB := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("b2", 32)}
 	putRawRow(t, s, ksRefs, []byte("reg.test\x00team/app\x00v1"), []byte(baseA.String()))
 	putRawRow(t, s, ksRefs, []byte("reg.test\x00team/app\x00"+baseB.String()), []byte(baseB.String()))
 	refs, err = s.Refs(ctx)
@@ -846,7 +847,7 @@ func TestInspectEmptyStoreAndReadOnlyLockPurity(t *testing.T) {
 	}
 }
 
-// Pillar 3: Closed 1-to-1 fault matrix across nil/uninitialized stores, nil &
+// Closed 1-to-1 fault matrix across nil/uninitialized stores, nil &
 // canceled contexts (at entry and mid-walk), closed DBs, missing pando trees,
 // invalid/missing mount IDs, foreign-version rows, and every
 // ErrCorruptBookkeeping emitter.
@@ -917,8 +918,8 @@ func TestInspectBookkeepingFaultAndForeignVersionMatrix(t *testing.T) {
 	}
 
 	// 3b. Portable NewUpper structured errors and lifecycle.
-	baseU1 := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("a4", 32)}
-	baseU2 := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("b5", 32)}
+	baseU1 := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("a4", 32)}
+	baseU2 := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("b5", 32)}
 	if _, err := s.NewUpper(ctx, "bad/upper", baseU1); !errors.Is(err, ErrInvalidUpperName) {
 		t.Fatalf("NewUpper(bad/upper) = %v, want ErrInvalidUpperName", err)
 	}
@@ -950,7 +951,7 @@ func TestInspectBookkeepingFaultAndForeignVersionMatrix(t *testing.T) {
 	}
 
 	// 4. Mid-operation cancellation right before and during out-of-tx probes.
-	validDigest := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("c3", 32)}
+	validDigest := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("c3", 32)}
 	if err := s.bk.LocalImagePut(ctx, validDigest, 1700000000); err != nil {
 		t.Fatal(err)
 	}
@@ -990,7 +991,7 @@ func TestInspectBookkeepingFaultAndForeignVersionMatrix(t *testing.T) {
 		Config: v1.Descriptor{
 			MediaType: types.OCIConfigJSON,
 			Size:      int64(len(cfgCancelRaw)),
-			Digest:    cfgCancelHash,
+			Digest:    oci.ToV1Hash(cfgCancelHash),
 		},
 	}
 	manCancelRaw, err := json.Marshal(manCancelObj)
@@ -1019,7 +1020,7 @@ func TestInspectBookkeepingFaultAndForeignVersionMatrix(t *testing.T) {
 		Config: v1.Descriptor{
 			MediaType: types.OCIConfigJSON,
 			Size:      int64(len(cfgIdxRaw)),
-			Digest:    cfgIdxHash,
+			Digest:    oci.ToV1Hash(cfgIdxHash),
 		},
 	})
 	if err != nil {
@@ -1030,8 +1031,8 @@ func TestInspectBookkeepingFaultAndForeignVersionMatrix(t *testing.T) {
 		SchemaVersion: 2,
 		MediaType:     types.OCIImageIndex,
 		Manifests: []v1.Descriptor{
-			{MediaType: types.OCIManifestSchema1, Digest: childIdxHash},
-			{MediaType: types.OCIManifestSchema1, Digest: childIdxHash, Platform: &v1.Platform{OS: "linux", Architecture: "arm64"}},
+			{MediaType: types.OCIManifestSchema1, Digest: oci.ToV1Hash(childIdxHash)},
+			{MediaType: types.OCIManifestSchema1, Digest: oci.ToV1Hash(childIdxHash), Platform: &v1.Platform{OS: "linux", Architecture: "arm64"}},
 		},
 	})
 	if err != nil {
@@ -1053,9 +1054,9 @@ func TestInspectBookkeepingFaultAndForeignVersionMatrix(t *testing.T) {
 	// 5. Foreign-version localimages (non-empty future/zero version skipped as absent)
 	// and foreign-version mounts (ForeignVersion: true, Live judged by lock).
 	sForeign, _ := newTestStore(t, PullNever, nil)
-	dV1 := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("11", 32)}
-	dZeroVer := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("22", 32)}
-	dFuture := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("33", 32)}
+	dV1 := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("11", 32)}
+	dZeroVer := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("22", 32)}
+	dFuture := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("33", 32)}
 	if err := sForeign.bk.LocalImagePut(ctx, dV1, 1700000123); err != nil {
 		t.Fatal(err)
 	}
@@ -1067,7 +1068,7 @@ func TestInspectBookkeepingFaultAndForeignVersionMatrix(t *testing.T) {
 		t.Fatalf("LocalImages with foreign rows: %v", err)
 	}
 	if len(gotLocals) != 1 || gotLocals[0].Digest != dV1 ||
-		gotLocals[0].Reference != LocalRef(dV1) ||
+		gotLocals[0].Reference != oci.LocalRef(dV1) ||
 		!gotLocals[0].Created.Equal(time.Unix(1700000123, 0).UTC()) ||
 		gotLocals[0].Created.Location() != time.UTC ||
 		gotLocals[0].Platforms == nil || len(gotLocals[0].Platforms) != 0 {
@@ -1144,12 +1145,12 @@ func TestInspectBookkeepingFaultAndForeignVersionMatrix(t *testing.T) {
 	})
 
 	t.Run("corrupt_localimages", func(t *testing.T) {
-		validKey := layerKey(v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("cd", 32)})
+		validKey := layerKey(oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("cd", 32)})
 		w := &binWriter{}
 		w.byteVal(localImageVersion)
 		w.i64(1700000000)
 		validVal := slices.Clone(w.buf)
-		faultKey := layerKey(v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("ef", 32)})
+		faultKey := layerKey(oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("ef", 32)})
 
 		faults := []struct {
 			name string
@@ -1206,7 +1207,7 @@ func TestInspectBookkeepingFaultAndForeignVersionMatrix(t *testing.T) {
 	})
 
 	t.Run("corrupt_mounts", func(t *testing.T) {
-		goodImg := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("44", 32)}
+		goodImg := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("44", 32)}
 		rawRec := encodeMountRecord(MountRecord{
 			Image:      goodImg,
 			Mountpoint: "/mnt/ok",
@@ -1232,11 +1233,11 @@ func TestInspectBookkeepingFaultAndForeignVersionMatrix(t *testing.T) {
 			{"v1_truncated", []byte{mountRecVersion, 0x01}},
 			{"v1_trailing_byte", append(slices.Clone(rawRec), 0xff)},
 			{"v1_invalid_image_hash", encodeMountRecord(MountRecord{
-				Image:      v1.Hash{Algorithm: "sha256", Hex: "not-hex"},
+				Image:      oci.Digest{Algorithm: "sha256", Hex: "not-hex"},
 				Mountpoint: "/mnt/bad",
 			})},
 			{"v1_shifted_colon_image_hash", encodeMountRecord(MountRecord{
-				Image:      v1.Hash{Algorithm: "sha256:extra", Hex: strings.Repeat("44", 32)},
+				Image:      oci.Digest{Algorithm: "sha256:extra", Hex: strings.Repeat("44", 32)},
 				Mountpoint: "/mnt/bad",
 			})},
 			{"v1_invalid_upper_name", encodeMountRecord(MountRecord{
@@ -1327,7 +1328,7 @@ func TestInspectBookkeepingFaultAndForeignVersionMatrix(t *testing.T) {
 	})
 }
 
-// Pillar 4: Best-effort retained OCI blob inspection edge cases in LocalImages,
+// Best-effort retained OCI blob inspection edge cases in LocalImages,
 // covering missing/unrecognized blobs, single manifests (with and without valid
 // config), and indexes (attestations, missing descriptor platforms filled from
 // child config, missing/non-manifest/attestation children, and canonical
@@ -1337,7 +1338,7 @@ func TestInspectLocalImagesBlobEdgeCases(t *testing.T) {
 	ctx := context.Background()
 
 	// Helper to write a valid manifest + config blob pair.
-	writeManifestWithConfig := func(cfgRaw []byte, salt string) v1.Hash {
+	writeManifestWithConfig := func(cfgRaw []byte, salt string) oci.Digest {
 		cfgHash := writeRawOCIBlob(t, s, cfgRaw)
 		m := v1.Manifest{
 			SchemaVersion: 2,
@@ -1345,7 +1346,7 @@ func TestInspectLocalImagesBlobEdgeCases(t *testing.T) {
 			Config: v1.Descriptor{
 				MediaType: types.OCIConfigJSON,
 				Size:      int64(len(cfgRaw)),
-				Digest:    cfgHash,
+				Digest:    oci.ToV1Hash(cfgHash),
 			},
 			Annotations: map[string]string{"salt": salt},
 		}
@@ -1357,7 +1358,7 @@ func TestInspectLocalImagesBlobEdgeCases(t *testing.T) {
 	}
 
 	// 1. Missing top blob -> empty Platforms.
-	dMissing := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("01", 32)}
+	dMissing := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("01", 32)}
 	// 2. Unrecognized JSON top blob -> empty Platforms.
 	dUnrecognized := writeRawOCIBlob(t, s, []byte(`{}`))
 	// 3. Malformed kindManifest JSON (config is number, failing ParseManifest) -> empty Platforms.
@@ -1387,39 +1388,39 @@ func TestInspectLocalImagesBlobEdgeCases(t *testing.T) {
 			// Explicit unknown/unknown attestation -> skipped.
 			{
 				MediaType: types.OCIManifestSchema1,
-				Digest:    childUnknownCfg,
+				Digest:    oci.ToV1Hash(childUnknownCfg),
 				Platform:  &v1.Platform{OS: "unknown", Architecture: "unknown"},
 			},
 			// Duplicate linux/amd64 descriptors in reverse digest order -> sorted by (Platform, Digest).
 			{
 				MediaType: types.OCIManifestSchema1,
-				Digest:     maxHash(childAmdA, childAmdB),
+				Digest:    oci.ToV1Hash(maxHash(childAmdA, childAmdB)),
 				Platform:  &v1.Platform{OS: "linux", Architecture: "amd64"},
 			},
 			{
 				MediaType: types.OCIManifestSchema1,
-				Digest:    minHash(childAmdA, childAmdB),
+				Digest:    oci.ToV1Hash(minHash(childAmdA, childAmdB)),
 				Platform:  &v1.Platform{OS: "linux", Architecture: "amd64"},
 			},
 			// Omitted descriptor platform filled from child config (linux/arm/v7).
 			{
 				MediaType: types.OCIManifestSchema1,
-				Digest:    childArmV7,
+				Digest:    oci.ToV1Hash(childArmV7),
 			},
 			// Omitted descriptor platform whose child config is unknown/unknown -> skipped.
 			{
 				MediaType: types.OCIManifestSchema1,
-				Digest:    childUnknownCfg,
+				Digest:    oci.ToV1Hash(childUnknownCfg),
 			},
 			// Omitted descriptor platform whose child blob is missing -> skipped.
 			{
 				MediaType: types.OCIManifestSchema1,
-				Digest:    dMissing,
+				Digest:    oci.ToV1Hash(dMissing),
 			},
 			// Omitted descriptor platform whose child blob is an index (not kindManifest) -> skipped.
 			{
 				MediaType: types.OCIImageIndex,
-				Digest:    nestedEmptyIndex,
+				Digest:    oci.ToV1Hash(nestedEmptyIndex),
 			},
 		},
 	}
@@ -1429,7 +1430,7 @@ func TestInspectLocalImagesBlobEdgeCases(t *testing.T) {
 	}
 	dRichIndex := writeRawOCIBlob(t, s, idxRaw)
 
-	allDigests := []v1.Hash{
+	allDigests := []oci.Digest{
 		dMissing,
 		dUnrecognized,
 		dBadManifest,
@@ -1454,7 +1455,7 @@ func TestInspectLocalImagesBlobEdgeCases(t *testing.T) {
 		t.Fatalf("len(records) = %d, want %d", len(records), len(allDigests))
 	}
 
-	byDigest := make(map[v1.Hash]LocalImageRecord, len(records))
+	byDigest := make(map[oci.Digest]LocalImageRecord, len(records))
 	for i, rec := range records {
 		if i > 0 && records[i-1].Digest.String() >= rec.Digest.String() {
 			t.Fatalf("LocalImages not sorted by Digest: %s >= %s", records[i-1].Digest, rec.Digest)
@@ -1465,18 +1466,15 @@ func TestInspectLocalImagesBlobEdgeCases(t *testing.T) {
 		byDigest[rec.Digest] = rec
 	}
 
-	for _, emptyDigest := range []v1.Hash{dMissing, dUnrecognized, dBadManifest, dMissingCfg, dEmptyCfg, dMalformedCfg, dBadIndex} {
+	for _, emptyDigest := range []oci.Digest{dMissing, dUnrecognized, dBadManifest, dMissingCfg, dEmptyCfg, dMalformedCfg, dBadIndex} {
 		if got := byDigest[emptyDigest].Platforms; len(got) != 0 {
 			t.Fatalf("Platforms for %s = %+v, want empty", emptyDigest, got)
 		}
 	}
 
 	wantSingle := []PlatformImage{{
-		Platform:     "linux/arm64/v8",
-		OS:           "linux",
-		Architecture: "arm64",
-		Variant:      "v8",
-		Digest:       dSingleArm,
+		Platform: oci.Platform{OS: "linux", Architecture: "arm64", Variant: "v8"},
+		Digest:   dSingleArm,
 	}}
 	if !slices.Equal(byDigest[dSingleArm].Platforms, wantSingle) {
 		t.Fatalf("single manifest Platforms = %+v, want %+v", byDigest[dSingleArm].Platforms, wantSingle)
@@ -1484,9 +1482,9 @@ func TestInspectLocalImagesBlobEdgeCases(t *testing.T) {
 
 	loAmd, hiAmd := minHash(childAmdA, childAmdB), maxHash(childAmdA, childAmdB)
 	wantRich := []PlatformImage{
-		{Platform: "linux/amd64", OS: "linux", Architecture: "amd64", Digest: loAmd},
-		{Platform: "linux/amd64", OS: "linux", Architecture: "amd64", Digest: hiAmd},
-		{Platform: "linux/arm/v7", OS: "linux", Architecture: "arm", Variant: "v7", Digest: childArmV7},
+		{Platform: oci.Platform{OS: "linux", Architecture: "amd64"}, Digest: loAmd},
+		{Platform: oci.Platform{OS: "linux", Architecture: "amd64"}, Digest: hiAmd},
+		{Platform: oci.Platform{OS: "linux", Architecture: "arm", Variant: "v7"}, Digest: childArmV7},
 	}
 	if !slices.Equal(byDigest[dRichIndex].Platforms, wantRich) {
 		t.Fatalf("rich index Platforms = %+v, want %+v", byDigest[dRichIndex].Platforms, wantRich)
@@ -1506,14 +1504,14 @@ func TestInspectLocalImagesBlobEdgeCases(t *testing.T) {
 	}
 }
 
-func minHash(a, b v1.Hash) v1.Hash {
+func minHash(a, b oci.Digest) oci.Digest {
 	if a.String() < b.String() {
 		return a
 	}
 	return b
 }
 
-func maxHash(a, b v1.Hash) v1.Hash {
+func maxHash(a, b oci.Digest) oci.Digest {
 	if a.String() > b.String() {
 		return a
 	}
@@ -1831,24 +1829,32 @@ func TestWinClaimVerifyHandleIdentityAndPairClassification(t *testing.T) {
 func TestInspectCanonicalDockerHubAndSentinelUnification(t *testing.T) {
 	ctx := context.Background()
 
-	// 1. Invalid parseStoreReference input under mixed-case Docker.IO preserves
+	parseStoreGGCRRef := func(raw string) (name.Reference, error) {
+		r, err := oci.ParseStoreReference(raw)
+		if err != nil {
+			return nil, err
+		}
+		return oci.ToGGCRReference(r)
+	}
+
+	// 1. Invalid ParseStoreReference input under mixed-case Docker.IO preserves
 	// error rejection.
-	if _, err := parseStoreReference("Docker.IO/BadUpperRepo:v1"); err == nil {
-		t.Fatal("parseStoreReference(Docker.IO/BadUpperRepo:v1) succeeded, want error")
+	if _, err := parseStoreGGCRRef("Docker.IO/BadUpperRepo:v1"); err == nil {
+		t.Fatal("ParseStoreReference(Docker.IO/BadUpperRepo:v1) succeeded, want error")
 	}
 
 	// 2. Direct RefPut/RefGet with unnormalized name.ParseReference("Docker.IO/...")
 	// and name.ParseReference("INDEX.DOCKER.IO/...") canonicalize in refKey and
 	// round-trip through Refs() and RemoveRef() with zero ErrCorruptBookkeeping.
 	sDirect, _ := newTestStore(t, PullNever, nil)
-	dApp := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("1a", 32)}
-	dAlp := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("2b", 32)}
-	dBusy := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("3c", 32)}
-	dLocal := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("4d", 32)}
+	dApp := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("1a", 32)}
+	dAlp := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("2b", 32)}
+	dBusy := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("3c", 32)}
+	dLocal := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("4d", 32)}
 
 	for _, seed := range []struct {
 		raw       string
-		digest    v1.Hash
+		digest    oci.Digest
 		lookupAlt string
 	}{
 		{"Docker.IO/team/app:v1", dApp, "index.docker.io/team/app:v1"},
@@ -1863,9 +1869,9 @@ func TestInspectCanonicalDockerHubAndSentinelUnification(t *testing.T) {
 		if err := sDirect.bk.RefPut(ctx, rawParsed, seed.digest); err != nil {
 			t.Fatalf("RefPut(%q): %v", seed.raw, err)
 		}
-		altParsed, err := parseStoreReference(seed.lookupAlt)
+		altParsed, err := parseStoreGGCRRef(seed.lookupAlt)
 		if err != nil {
-			t.Fatalf("parseStoreReference(%q): %v", seed.lookupAlt, err)
+			t.Fatalf("ParseStoreReference(%q): %v", seed.lookupAlt, err)
 		}
 		gotHash, ok, err := sDirect.bk.RefGet(ctx, altParsed)
 		if err != nil || !ok || gotHash != seed.digest {
@@ -2004,6 +2010,37 @@ func TestInspectCanonicalDockerHubAndSentinelUnification(t *testing.T) {
 			}
 			if _, _, err := sOffline.NewMountState(bad); !errors.Is(err, ErrInvalidMountID) {
 				t.Fatalf("NewMountState(%q) = %v, want ErrInvalidMountID", bad, err)
+			}
+		}
+	}
+}
+
+func TestComparePlatformImageTotalOrderAndImageNilGuards(t *testing.T) {
+	var nilImg *Image
+	if !nilImg.Hash().IsZero() || nilImg.ConfigFile() != nil {
+		t.Fatalf("nil Image accessors = (%v, %+v), want (zero, nil)", nilImg.Hash(), nilImg.ConfigFile())
+	}
+	var zeroImg Image
+	if !zeroImg.Hash().IsZero() || zeroImg.ConfigFile() != nil {
+		t.Fatalf("zero Image accessors = (%v, %+v), want (zero, nil)", zeroImg.Hash(), zeroImg.ConfigFile())
+	}
+
+	dA := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("a", 64)}
+	dB := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("b", 64)}
+	ordered := []PlatformImage{
+		{Platform: oci.Platform{OS: "linux", Architecture: "arm64", Variant: "v8"}, Digest: dA},
+		{Platform: oci.Platform{OS: "linux", Architecture: "arm64", Variant: "v8"}, Digest: dB},
+		{Platform: oci.Platform{OS: "linux", Architecture: "arm64", Variant: "v8", OSVersion: "1"}, Digest: dA},
+		{Platform: oci.Platform{OS: "linux", Architecture: "arm64/v8"}, Digest: dA},
+		{Platform: oci.Platform{OS: "linux/arm64", Architecture: "v8"}, Digest: dA},
+	}
+	for i := range ordered {
+		if comparePlatformImage(ordered[i], ordered[i]) != 0 {
+			t.Fatalf("comparePlatformImage(%+v, self) != 0", ordered[i])
+		}
+		for j := i + 1; j < len(ordered); j++ {
+			if comparePlatformImage(ordered[i], ordered[j]) >= 0 || comparePlatformImage(ordered[j], ordered[i]) <= 0 {
+				t.Fatalf("comparePlatformImage strict order violated for [%d]=%+v vs [%d]=%+v", i, ordered[i], j, ordered[j])
 			}
 		}
 	}

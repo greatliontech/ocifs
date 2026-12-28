@@ -12,6 +12,8 @@ import (
 
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/types"
+
+	"github.com/greatliontech/ocifs/internal/oci"
 )
 
 // ArchiveForm is the form of an archive a daemon's image store loads.
@@ -46,64 +48,66 @@ const (
 // epoch. A failure after the first byte — the context's end, the
 // writer's refusal — leaves the writer holding a partial archive,
 // as any stream does.
-func (s *Store) Archive(ctx context.Context, img *Image, w io.Writer, form ArchiveForm) (v1.Hash, error) {
+func (s *Store) Archive(ctx context.Context, img *Image, w io.Writer, form ArchiveForm) (oci.Digest, error) {
 	if form != DockerArchive && form != OCILayout {
-		return v1.Hash{}, fmt.Errorf("archive %s: no archive form %d", img.h, form)
+		return oci.Digest{}, fmt.Errorf("archive %s: no archive form %d", img.h, form)
 	}
-	opClaim, err := s.BeginOp(ctx, opKindArchive, []v1.Hash{img.h}, nil)
+	opClaim, err := s.BeginOp(ctx, opKindArchive, []oci.Digest{img.h}, nil)
 	if err != nil {
 		if errors.Is(err, ErrCondemned) {
-			return v1.Hash{}, fmt.Errorf("archive %s: %w", img.h, ErrGone)
+			return oci.Digest{}, fmt.Errorf("archive %s: %w", img.h, ErrGone)
 		}
-		return v1.Hash{}, err
+		return oci.Digest{}, err
 	}
 	defer func() { _ = s.EndOp(context.WithoutCancel(ctx), opClaim) }()
 	m, raw, err := s.retainedManifest(img.h)
 	if err != nil {
-		return v1.Hash{}, fmt.Errorf("archive %s: the manifest: %w", img.h, err)
+		return oci.Digest{}, fmt.Errorf("archive %s: the manifest: %w", img.h, err)
 	}
-	blobs := []v1.Hash{m.Config.Digest}
+	cfgDigest := oci.FromV1Hash(m.Config.Digest)
+	blobs := []oci.Digest{cfgDigest}
 	for _, l := range m.Layers {
-		blobs = append(blobs, l.Digest)
+		blobs = append(blobs, oci.FromV1Hash(l.Digest))
 	}
 	for _, h := range blobs {
 		if _, err := os.Stat(s.ociBlobPath(h)); err != nil {
-			return v1.Hash{}, fmt.Errorf("archive %s: blob %s: %w", img.h, h, blobErr(err))
+			return oci.Digest{}, fmt.Errorf("archive %s: blob %s: %w", img.h, h, blobErr(err))
 		}
 	}
 	tw := tar.NewWriter(&ctxWriter{ctx: ctx, w: w})
-	var id v1.Hash
+	var id oci.Digest
 	switch form {
 	case DockerArchive:
 		entry := struct {
 			Config   string   `json:"Config"`
 			RepoTags []string `json:"RepoTags"`
 			Layers   []string `json:"Layers"`
-		}{Config: m.Config.Digest.Hex + ".json"}
+		}{Config: cfgDigest.Hex + ".json"}
 		for _, l := range m.Layers {
 			entry.Layers = append(entry.Layers, l.Digest.Hex+"/layer.tar")
 		}
 		manifest, err := json.Marshal([]any{entry})
 		if err != nil {
-			return v1.Hash{}, err
+			return oci.Digest{}, err
 		}
 		if err := writeBytes(tw, "manifest.json", manifest); err != nil {
-			return v1.Hash{}, err
+			return oci.Digest{}, err
 		}
-		if err := s.writeBlob(tw, entry.Config, m.Config.Digest); err != nil {
-			return v1.Hash{}, fmt.Errorf("archive %s: blob %s: %w", img.h, m.Config.Digest, err)
+		if err := s.writeBlob(tw, entry.Config, cfgDigest); err != nil {
+			return oci.Digest{}, fmt.Errorf("archive %s: blob %s: %w", img.h, cfgDigest, err)
 		}
-		writtenLayers := make(map[v1.Hash]struct{}, len(m.Layers))
+		writtenLayers := make(map[oci.Digest]struct{}, len(m.Layers))
 		for i, l := range m.Layers {
-			if _, seen := writtenLayers[l.Digest]; seen {
+			ld := oci.FromV1Hash(l.Digest)
+			if _, seen := writtenLayers[ld]; seen {
 				continue
 			}
-			writtenLayers[l.Digest] = struct{}{}
-			if err := s.writeBlob(tw, entry.Layers[i], l.Digest); err != nil {
-				return v1.Hash{}, fmt.Errorf("archive %s: blob %s: %w", img.h, l.Digest, err)
+			writtenLayers[ld] = struct{}{}
+			if err := s.writeBlob(tw, entry.Layers[i], ld); err != nil {
+				return oci.Digest{}, fmt.Errorf("archive %s: blob %s: %w", img.h, ld, err)
 			}
 		}
-		id = m.Config.Digest
+		id = cfgDigest
 	case OCILayout:
 		mediaType := string(m.MediaType)
 		if mediaType == "" {
@@ -123,38 +127,38 @@ func (s *Store) Archive(ctx context.Context, img *Image, w io.Writer, form Archi
 			"manifests":     []map[string]any{{"mediaType": mediaType, "digest": img.h.String(), "size": len(raw), "platform": platform}},
 		})
 		if err != nil {
-			return v1.Hash{}, err
+			return oci.Digest{}, err
 		}
 		if err := writeBytes(tw, "oci-layout", []byte(`{"imageLayoutVersion":"1.0.0"}`)); err != nil {
-			return v1.Hash{}, err
+			return oci.Digest{}, err
 		}
 		if err := writeBytes(tw, "index.json", index); err != nil {
-			return v1.Hash{}, err
+			return oci.Digest{}, err
 		}
 		if err := writeBytes(tw, "blobs/"+img.h.Algorithm+"/"+img.h.Hex, raw); err != nil {
-			return v1.Hash{}, err
+			return oci.Digest{}, err
 		}
-		writtenBlobs := map[v1.Hash]struct{}{img.h: {}}
+		writtenBlobs := map[oci.Digest]struct{}{img.h: {}}
 		for _, h := range blobs {
 			if _, seen := writtenBlobs[h]; seen {
 				continue
 			}
 			writtenBlobs[h] = struct{}{}
 			if err := s.writeBlob(tw, "blobs/"+h.Algorithm+"/"+h.Hex, h); err != nil {
-				return v1.Hash{}, fmt.Errorf("archive %s: blob %s: %w", img.h, h, err)
+				return oci.Digest{}, fmt.Errorf("archive %s: blob %s: %w", img.h, h, err)
 			}
 		}
 		id = img.h
 	}
 	if err := tw.Close(); err != nil {
-		return v1.Hash{}, err
+		return oci.Digest{}, err
 	}
 	return id, nil
 }
 
 // retainedManifest reads the manifest retained under oci/ at h, the
 // bytes and their parse.
-func (s *Store) retainedManifest(h v1.Hash) (*v1.Manifest, []byte, error) {
+func (s *Store) retainedManifest(h oci.Digest) (*v1.Manifest, []byte, error) {
 	raw, err := os.ReadFile(s.ociBlobPath(h))
 	if err != nil {
 		return nil, nil, blobErr(err)
@@ -167,7 +171,7 @@ func (s *Store) retainedManifest(h v1.Hash) (*v1.Manifest, []byte, error) {
 }
 
 // writeBlob writes the retained blob at h as the archive entry name.
-func (s *Store) writeBlob(tw *tar.Writer, name string, h v1.Hash) error {
+func (s *Store) writeBlob(tw *tar.Writer, name string, h oci.Digest) error {
 	f, err := os.Open(s.ociBlobPath(h))
 	if err != nil {
 		return blobErr(err)

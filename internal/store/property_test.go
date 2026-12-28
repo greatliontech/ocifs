@@ -15,6 +15,8 @@ import (
 
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"pgregory.net/rapid"
+
+	"github.com/greatliontech/ocifs/internal/oci"
 )
 
 // TestPropertyTamperRejected pins REQ-store-ingest-verified as a
@@ -159,8 +161,8 @@ func TestPropertySelectChildExactlyOneMatch(t *testing.T) {
 			OSVersion:    osvGen.Draw(rt, "osversion"),
 		}
 	})
-	reqGen := rapid.Custom(func(rt *rapid.T) v1.Platform {
-		p := platGen.Draw(rt, "base")
+	reqGen := rapid.Custom(func(rt *rapid.T) oci.Platform {
+		p := oci.FromV1Platform(platGen.Draw(rt, "base"))
 		// A request may leave any field unspecified.
 		if rapid.Bool().Draw(rt, "dropOS") {
 			p.OS = ""

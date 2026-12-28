@@ -8,11 +8,11 @@ import (
 	"io"
 	"os"
 
-	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/hanwen/go-fuse/v2/fs"
 	"github.com/hanwen/go-fuse/v2/fuse"
 
 	"github.com/greatliontech/ocifs/internal/layer"
+	"github.com/greatliontech/ocifs/internal/oci"
 	"github.com/greatliontech/ocifs/internal/projection"
 	"github.com/greatliontech/ocifs/internal/store"
 	"github.com/greatliontech/ocifs/internal/upper"
@@ -66,7 +66,7 @@ func platformMount(im *ImageMount, _ string, _ *store.Image, view *layer.View, m
 		if err := upper.Sweep(upperRoot); err != nil {
 			return nil, err
 		}
-		m, err := projection.NewMergedWritable(proj, upperRoot, func(h v1.Hash) (io.ReadCloser, error) {
+		m, err := projection.NewMergedWritable(proj, upperRoot, func(h oci.Digest) (io.ReadCloser, error) {
 			return os.Open(im.st.BlobPath(h))
 		})
 		if err != nil {

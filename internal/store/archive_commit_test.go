@@ -8,6 +8,8 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
+
+	"github.com/greatliontech/ocifs/internal/oci"
 )
 
 // TestArchiveCommittedImage pins REQ-api-archive for a committed
@@ -21,7 +23,7 @@ func TestArchiveCommittedImage(t *testing.T) {
 		t.Fatal(err)
 	}
 	offline := newStoreAt(t, dir, PullIfNotPresent, linuxAMD64, cutTransport(t))
-	committed, err := offline.Image(context.Background(), LocalRef(digest), nil)
+	committed, err := offline.Image(context.Background(), oci.LocalRef(digest), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -6,15 +6,15 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"runtime"
-
-	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"strconv"
+	"strings"
 
 	"github.com/greatliontech/ocifs/internal/layer"
+	"github.com/greatliontech/ocifs/internal/oci"
 )
 
 // ErrDirtyExport classifies any discrepancy between an on-disk export
@@ -22,6 +22,140 @@ import (
 // types, symlink targets, permissions, sizes, or regular-file SHA-256
 // content digests).
 const ErrDirtyExport Error = "cached export does not match unified view"
+
+// DirtyExportKind classifies an on-disk discrepancy or inspection failure
+// observed while verifying a cached export directory against a unified view.
+type DirtyExportKind uint8
+
+const (
+	// DirtyIO reports an OS stat, open, read, readdir, or readlink failure
+	// while inspecting the export tree.
+	DirtyIO DirtyExportKind = iota
+	// DirtyRestoreMode reports a failure restoring temporarily lifted permissions.
+	DirtyRestoreMode
+	// DirtyUnexpectedEntry reports an on-disk entry absent from the unified view.
+	DirtyUnexpectedEntry
+	// DirtyMissingEntry reports a unified-view entry missing from the export tree.
+	DirtyMissingEntry
+	// DirtyKindMismatch reports an on-disk node whose file type differs from the view.
+	DirtyKindMismatch
+	// DirtyModeMismatch reports an on-disk permission or special-bit mismatch.
+	DirtyModeMismatch
+	// DirtySymlinkTarget reports a symbolic link whose target differs from the view.
+	DirtySymlinkTarget
+	// DirtySizeMismatch reports a regular file whose size or read byte count differs from the view.
+	DirtySizeMismatch
+	// DirtyDigestMismatch reports a regular file whose SHA-256 content digest differs from the view.
+	DirtyDigestMismatch
+	// DirtyInvalidDigest reports a regular-file view entry with a missing or unsupported SHA-256 digest.
+	DirtyInvalidDigest
+	// DirtyUnsupportedType reports a view entry carrying an unsupported tar typeflag.
+	DirtyUnsupportedType
+)
+
+// String returns a stable symbolic name for k.
+func (k DirtyExportKind) String() string {
+	switch k {
+	case DirtyIO:
+		return "io"
+	case DirtyRestoreMode:
+		return "restore_mode"
+	case DirtyUnexpectedEntry:
+		return "unexpected_entry"
+	case DirtyMissingEntry:
+		return "missing_entry"
+	case DirtyKindMismatch:
+		return "kind_mismatch"
+	case DirtyModeMismatch:
+		return "mode_mismatch"
+	case DirtySymlinkTarget:
+		return "symlink_target"
+	case DirtySizeMismatch:
+		return "size_mismatch"
+	case DirtyDigestMismatch:
+		return "digest_mismatch"
+	case DirtyInvalidDigest:
+		return "invalid_digest"
+	case DirtyUnsupportedType:
+		return "unsupported_type"
+	default:
+		return "dirty_export_kind(" + strconv.FormatUint(uint64(k), 10) + ")"
+	}
+}
+
+// DirtyExportError reports a structured cached-export verification mismatch
+// or inspection failure.
+type DirtyExportError struct {
+	Kind   DirtyExportKind
+	Path   string
+	Err    error
+	detail string
+}
+
+// Error formats the verification failure deterministically from Kind, Path,
+// detail, and Err.
+func (e *DirtyExportError) Error() string {
+	if e == nil {
+		return string(ErrDirtyExport)
+	}
+	var b strings.Builder
+	b.WriteString("export verify: ")
+	switch e.Kind {
+	case DirtyIO:
+		b.WriteString("inspection i/o failure")
+	case DirtyRestoreMode:
+		b.WriteString("restore mode failure")
+	case DirtyUnexpectedEntry:
+		b.WriteString("unexpected entry")
+	case DirtyMissingEntry:
+		b.WriteString("missing entry")
+	case DirtyKindMismatch:
+		b.WriteString("entry kind mismatch")
+	case DirtyModeMismatch:
+		b.WriteString("entry mode mismatch")
+	case DirtySymlinkTarget:
+		b.WriteString("symlink target mismatch")
+	case DirtySizeMismatch:
+		b.WriteString("regular file size mismatch")
+	case DirtyDigestMismatch:
+		b.WriteString("regular file digest mismatch")
+	case DirtyInvalidDigest:
+		b.WriteString("missing or unsupported sha256 digest")
+	case DirtyUnsupportedType:
+		b.WriteString("unsupported entry type")
+	default:
+		b.WriteString(e.Kind.String())
+	}
+	if e.Path != "" {
+		b.WriteString(": path ")
+		b.WriteString(strconv.Quote(e.Path))
+	}
+	if e.detail != "" {
+		b.WriteString(": ")
+		b.WriteString(e.detail)
+	}
+	if e.Err != nil {
+		b.WriteString(": ")
+		b.WriteString(e.Err.Error())
+	}
+	return b.String()
+}
+
+// Unwrap returns the underlying causal error, if any.
+func (e *DirtyExportError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// Is matches ErrDirtyExport for every non-nil DirtyExportError.
+func (e *DirtyExportError) Is(target error) bool {
+	if e == nil {
+		return false
+	}
+	return target == ErrDirtyExport
+}
 
 // Verify checks that root holds an exact materialization of view:
 // every materializable entry in view exists at its path with matching
@@ -69,10 +203,10 @@ func verify(ctx context.Context, root *os.Root, view *layer.View, allowChmod boo
 
 	rootInfo, err := root.Lstat(".")
 	if err != nil {
-		return fmt.Errorf("%w: stat root: %v", ErrDirtyExport, err)
+		return &DirtyExportError{Kind: DirtyIO, Path: ".", Err: err, detail: "lstat"}
 	}
 	if !rootInfo.IsDir() {
-		return fmt.Errorf("%w: root is not a directory", ErrDirtyExport)
+		return &DirtyExportError{Kind: DirtyKindMismatch, Path: ".", detail: "not a directory"}
 	}
 	liveRootMode := rootInfo.Mode() & (fs.ModePerm | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky)
 	checkRootMode := liveRootMode
@@ -82,7 +216,11 @@ func verify(ctx context.Context, root *os.Root, view *layer.View, allowChmod boo
 	if dotEntry != nil && runtime.GOOS != "windows" {
 		wantMode := dotEntry.Header.FileInfo().Mode().Perm() | modeSpecial(dotEntry)
 		if checkRootMode != wantMode {
-			return fmt.Errorf("%w: root mode %v, want %v", ErrDirtyExport, checkRootMode, wantMode)
+			return &DirtyExportError{
+				Kind:   DirtyModeMismatch,
+				Path:   ".",
+				detail: "got " + checkRootMode.String() + ", want " + wantMode.String(),
+			}
 		}
 	}
 
@@ -111,7 +249,7 @@ func verify(ctx context.Context, root *os.Root, view *layer.View, allowChmod boo
 		defer func() {
 			if lifted {
 				if rerr := root.Chmod(dir, dirMode); rerr != nil && retErr == nil {
-					retErr = fmt.Errorf("%w: restore dir %q mode: %v", ErrDirtyExport, dir, rerr)
+					retErr = &DirtyExportError{Kind: DirtyRestoreMode, Path: dir, Err: rerr}
 				}
 			}
 		}()
@@ -121,7 +259,7 @@ func verify(ctx context.Context, root *os.Root, view *layer.View, allowChmod boo
 			df, err = root.Open(dir)
 		}
 		if err != nil {
-			return fmt.Errorf("%w: open dir %q: %v", ErrDirtyExport, dir, err)
+			return &DirtyExportError{Kind: DirtyIO, Path: dir, Err: err, detail: "open directory"}
 		}
 		dirEntries, readErr := df.ReadDir(-1)
 		_ = df.Close()
@@ -132,7 +270,7 @@ func verify(ctx context.Context, root *os.Root, view *layer.View, allowChmod boo
 			}
 		}
 		if readErr != nil {
-			return fmt.Errorf("%w: readdir %q: %v", ErrDirtyExport, dir, readErr)
+			return &DirtyExportError{Kind: DirtyIO, Path: dir, Err: readErr, detail: "read directory"}
 		}
 		// A readable-but-non-searchable directory (e.g. 0400/0600/0644) may let
 		// Open and ReadDir succeed via d_type while failing child Lstat with EACCES.
@@ -149,7 +287,7 @@ func verify(ctx context.Context, root *os.Root, view *layer.View, allowChmod boo
 			}
 			idx, ok := expected[rel]
 			if !ok {
-				return fmt.Errorf("%w: unexpected entry %q", ErrDirtyExport, rel)
+				return &DirtyExportError{Kind: DirtyUnexpectedEntry, Path: rel}
 			}
 			if !seen[idx] {
 				seen[idx] = true
@@ -175,7 +313,7 @@ func verify(ctx context.Context, root *os.Root, view *layer.View, allowChmod boo
 	if seenCount != len(expected) {
 		for rel, idx := range expected {
 			if !seen[idx] {
-				return fmt.Errorf("%w: missing entry %q", ErrDirtyExport, rel)
+				return &DirtyExportError{Kind: DirtyMissingEntry, Path: rel}
 			}
 		}
 	}
@@ -185,7 +323,7 @@ func verify(ctx context.Context, root *os.Root, view *layer.View, allowChmod boo
 func verifyEntry(ctx context.Context, root *os.Root, rel string, exp *layer.Entry, allowChmod bool, scratch *copyScratch) (fs.FileMode, error) {
 	fi, err := root.Lstat(rel)
 	if err != nil {
-		return 0, fmt.Errorf("%w: lstat %q: %v", ErrDirtyExport, rel, err)
+		return 0, &DirtyExportError{Kind: DirtyIO, Path: rel, Err: err, detail: "lstat"}
 	}
 	mode := fi.Mode()
 	fullMode := mode & (fs.ModePerm | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky)
@@ -193,84 +331,116 @@ func verifyEntry(ctx context.Context, root *os.Root, rel string, exp *layer.Entr
 	switch exp.Header.Typeflag {
 	case tar.TypeDir:
 		if !mode.IsDir() {
-			return 0, fmt.Errorf("%w: %q is not a directory", ErrDirtyExport, rel)
+			return 0, &DirtyExportError{Kind: DirtyKindMismatch, Path: rel, detail: "not a directory"}
 		}
 		if runtime.GOOS != "windows" {
 			want := exp.Header.FileInfo().Mode().Perm() | modeSpecial(exp)
 			if fullMode != want {
-				return 0, fmt.Errorf("%w: dir %q mode %v, want %v", ErrDirtyExport, rel, fullMode, want)
+				return 0, &DirtyExportError{
+					Kind:   DirtyModeMismatch,
+					Path:   rel,
+					detail: "got " + fullMode.String() + ", want " + want.String(),
+				}
 			}
 		}
 		return fullMode, nil
 
 	case tar.TypeSymlink:
 		if mode&fs.ModeSymlink == 0 {
-			return 0, fmt.Errorf("%w: %q is not a symlink", ErrDirtyExport, rel)
+			return 0, &DirtyExportError{Kind: DirtyKindMismatch, Path: rel, detail: "not a symlink"}
 		}
 		if runtime.GOOS == "darwin" {
 			want := exp.Header.FileInfo().Mode().Perm()
 			if mode.Perm() != want {
-				return 0, fmt.Errorf("%w: symlink %q mode %v, want %v", ErrDirtyExport, rel, mode.Perm(), want)
+				return 0, &DirtyExportError{
+					Kind:   DirtyModeMismatch,
+					Path:   rel,
+					detail: "got " + mode.Perm().String() + ", want " + want.String(),
+				}
 			}
 		}
 		target, err := root.Readlink(rel)
 		if err != nil {
-			return 0, fmt.Errorf("%w: readlink %q: %v", ErrDirtyExport, rel, err)
+			return 0, &DirtyExportError{Kind: DirtyIO, Path: rel, Err: err, detail: "readlink"}
 		}
 		if target != exp.Header.Linkname {
-			return 0, fmt.Errorf("%w: symlink %q target %q, want %q", ErrDirtyExport, rel, target, exp.Header.Linkname)
+			return 0, &DirtyExportError{
+				Kind:   DirtySymlinkTarget,
+				Path:   rel,
+				detail: "got " + strconv.Quote(target) + ", want " + strconv.Quote(exp.Header.Linkname),
+			}
 		}
 		return fullMode, nil
 
 	case tar.TypeFifo:
 		if mode&fs.ModeNamedPipe == 0 {
-			return 0, fmt.Errorf("%w: %q is not a FIFO", ErrDirtyExport, rel)
+			return 0, &DirtyExportError{Kind: DirtyKindMismatch, Path: rel, detail: "not a FIFO"}
 		}
 		if runtime.GOOS != "windows" {
 			want := exp.Header.FileInfo().Mode().Perm() | modeSpecial(exp)
 			if fullMode != want {
-				return 0, fmt.Errorf("%w: fifo %q mode %v, want %v", ErrDirtyExport, rel, fullMode, want)
+				return 0, &DirtyExportError{
+					Kind:   DirtyModeMismatch,
+					Path:   rel,
+					detail: "got " + fullMode.String() + ", want " + want.String(),
+				}
 			}
 		}
 		return fullMode, nil
 
 	case tar.TypeReg, tar.TypeLink:
 		if !mode.IsRegular() {
-			return 0, fmt.Errorf("%w: %q is not a regular file", ErrDirtyExport, rel)
+			return 0, &DirtyExportError{Kind: DirtyKindMismatch, Path: rel, detail: "not a regular file"}
 		}
 		if fi.Size() != exp.Header.Size {
-			return 0, fmt.Errorf("%w: %q size %d, want %d", ErrDirtyExport, rel, fi.Size(), exp.Header.Size)
+			return 0, &DirtyExportError{
+				Kind:   DirtySizeMismatch,
+				Path:   rel,
+				detail: "got " + strconv.FormatInt(fi.Size(), 10) + ", want " + strconv.FormatInt(exp.Header.Size, 10),
+			}
 		}
 		if runtime.GOOS != "windows" {
 			want := exp.Header.FileInfo().Mode().Perm() | modeSpecial(exp)
 			if fullMode != want {
-				return 0, fmt.Errorf("%w: file %q mode %v, want %v", ErrDirtyExport, rel, fullMode, want)
+				return 0, &DirtyExportError{
+					Kind:   DirtyModeMismatch,
+					Path:   rel,
+					detail: "got " + fullMode.String() + ", want " + want.String(),
+				}
 			}
 		}
 		return fullMode, verifyRootFileDigest(ctx, root, rel, exp.Header.Size, exp.Digest, fullMode, allowChmod, scratch)
 
 	default:
-		return 0, fmt.Errorf("%w: unsupported entry type %q for %q", ErrDirtyExport, exp.Header.Typeflag, rel)
+		return 0, &DirtyExportError{
+			Kind:   DirtyUnsupportedType,
+			Path:   rel,
+			detail: strconv.QuoteRuneToASCII(rune(exp.Header.Typeflag)),
+		}
 	}
 }
 
-func verifyRootFileDigest(ctx context.Context, root *os.Root, rel string, wantSize int64, want v1.Hash, fileMode fs.FileMode, allowChmod bool, scratch *copyScratch) (retErr error) {
-	if want.Algorithm != "sha256" || want.Hex == "" {
-		return fmt.Errorf("%w: missing or unsupported sha256 digest %q for %q", ErrDirtyExport, want, rel)
+func verifyRootFileDigest(ctx context.Context, root *os.Root, rel string, wantSize int64, want oci.Digest, fileMode fs.FileMode, allowChmod bool, scratch *copyScratch) (retErr error) {
+	if !want.Valid() {
+		return &DirtyExportError{
+			Kind:   DirtyInvalidDigest,
+			Path:   rel,
+			detail: strconv.Quote(want.String()),
+		}
 	}
 	f, err := root.Open(rel)
 	if err != nil && errors.Is(err, fs.ErrPermission) && allowChmod && runtime.GOOS != "windows" && fileMode&0o400 == 0 {
 		if cerr := root.Chmod(rel, fileMode|0o400); cerr == nil {
 			defer func() {
 				if rerr := root.Chmod(rel, fileMode); rerr != nil && retErr == nil {
-					retErr = fmt.Errorf("%w: restore file %q mode: %v", ErrDirtyExport, rel, rerr)
+					retErr = &DirtyExportError{Kind: DirtyRestoreMode, Path: rel, Err: rerr}
 				}
 			}()
 			f, err = root.Open(rel)
 		}
 	}
 	if err != nil {
-		return fmt.Errorf("%w: open %q: %v", ErrDirtyExport, rel, err)
+		return &DirtyExportError{Kind: DirtyIO, Path: rel, Err: err, detail: "open"}
 	}
 	defer f.Close()
 
@@ -295,15 +465,23 @@ func verifyRootFileDigest(ctx context.Context, root *os.Root, rel string, wantSi
 			if rerr == io.EOF {
 				break
 			}
-			return fmt.Errorf("%w: read %q: %v", ErrDirtyExport, rel, rerr)
+			return &DirtyExportError{Kind: DirtyIO, Path: rel, Err: rerr, detail: "read"}
 		}
 	}
 	if total != wantSize {
-		return fmt.Errorf("%w: %q read %d bytes, want %d", ErrDirtyExport, rel, total, wantSize)
+		return &DirtyExportError{
+			Kind:   DirtySizeMismatch,
+			Path:   rel,
+			detail: "read " + strconv.FormatInt(total, 10) + ", want " + strconv.FormatInt(wantSize, 10),
+		}
 	}
 	hex.Encode(scratch.hexBuf[:], h.Sum(scratch.sum[:0]))
 	if string(scratch.hexBuf[:]) != want.Hex {
-		return fmt.Errorf("%w: %q digest sha256:%s, want %s", ErrDirtyExport, rel, string(scratch.hexBuf[:]), want)
+		return &DirtyExportError{
+			Kind:   DirtyDigestMismatch,
+			Path:   rel,
+			detail: "got sha256:" + string(scratch.hexBuf[:]) + ", want " + want.String(),
+		}
 	}
 	return nil
 }

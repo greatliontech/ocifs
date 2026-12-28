@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/greatliontech/ocifs/internal/oci"
 )
 
 // The crash harness: child processes churn a SHARED store —
@@ -39,7 +39,7 @@ func soakChild(t *testing.T) {
 	if mode == "ingest" {
 		rt = remoteTransport(os.Getenv(soakServerEnv))
 	}
-	s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullIfNotPresent, AutoGC: true, Transport: rt})
+	s, err := NewStore(Config{Path: dir, PullPolicy: PullIfNotPresent, AutoGC: true, Transport: rt})
 	if err != nil {
 		fmt.Println("child:", err)
 		os.Exit(1)
@@ -98,7 +98,7 @@ func TestCrashStormSharedStore(t *testing.T) {
 	push(t, reg, anchor, makeImage(t, newRawLayer(t, tarBytes(t, tfile("precious", "must-survive")))))
 
 	dir := scratchDir(t)
-	s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullIfNotPresent, AutoGC: true, Transport: handlerTransport{h: reg.h}})
+	s, err := NewStore(Config{Path: dir, PullPolicy: PullIfNotPresent, AutoGC: true, Transport: handlerTransport{h: reg.h}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -196,7 +196,7 @@ func TestCrashStormSharedStore(t *testing.T) {
 	if _, err := s.Collect(context.Background(), CollectOpts{Grace: -1}); err != nil {
 		t.Fatal(err)
 	}
-	offline := newStoreAt(t, dir, PullNever, v1.Platform{}, cutTransport(t))
+	offline := newStoreAt(t, dir, PullNever, oci.Platform{}, cutTransport(t))
 	img, err := offline.Image(context.Background(), anchor, nil)
 	if err != nil {
 		t.Fatalf("anchor lost offline after the storm: %v", err)
@@ -218,7 +218,7 @@ func TestReadersSurviveCollection(t *testing.T) {
 	keep := testHost + "/soak/keeper:v1"
 	push(t, reg, keep, makeImage(t, newRawLayer(t, tarBytes(t, tfile("k", "keeper-bytes")))))
 	dir := scratchDir(t)
-	s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullIfNotPresent, AutoGC: true, Transport: reg})
+	s, err := NewStore(Config{Path: dir, PullPolicy: PullIfNotPresent, AutoGC: true, Transport: reg})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -230,7 +230,7 @@ func TestReadersSurviveCollection(t *testing.T) {
 	// The reader is a second handle — cross-process semantics over
 	// pando coordination (distinct CrossProcess handles coordinate
 	// through bookkeeping/db.lock).
-	reader, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	reader, err := NewStore(Config{Path: dir, PullPolicy: PullNever})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -33,7 +33,7 @@ package layer
 import (
 	"archive/tar"
 
-	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/greatliontech/ocifs/internal/oci"
 )
 
 // Entry is one filesystem object in a layer or in the unified view.
@@ -46,7 +46,7 @@ type Entry struct {
 	Header tar.Header
 	// Digest is the content-CAS key of the entry's bytes, zero for
 	// anything but regular files.
-	Digest v1.Hash
+	Digest oci.Digest
 }
 
 // Layer is one layer's recorded filesystem entries in tar order.

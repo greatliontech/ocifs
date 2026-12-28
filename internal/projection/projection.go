@@ -23,9 +23,8 @@ import (
 	"slices"
 	"strings"
 
-	v1 "github.com/google/go-containerregistry/pkg/v1"
-
 	"github.com/greatliontech/ocifs/internal/layer"
+	"github.com/greatliontech/ocifs/internal/oci"
 )
 
 // ID is a projected entry's numeric identity (inode number, FSKit
@@ -128,7 +127,7 @@ type Entry struct {
 	id       ID
 	kind     Kind
 	header   tar.Header
-	digest   v1.Hash
+	digest   oci.Digest
 	parent   *Entry
 	children []*Entry // comparator-sorted, nil unless KindDir
 }
@@ -165,7 +164,7 @@ func (e *Entry) LinkTarget() string { return e.header.Linkname }
 // ContentDigest returns a regular file's content-CAS key — the bytes
 // the projection must serve (REQ-proj-content) and the value for a
 // backend's content-versioning slot (ProjFS ContentID).
-func (e *Entry) ContentDigest() v1.Hash { return e.digest }
+func (e *Entry) ContentDigest() oci.Digest { return e.digest }
 
 // Size returns the entry's recorded size.
 func (e *Entry) Size() int64 { return e.header.Size }
@@ -455,10 +454,10 @@ func New(view *layer.View, extraDirs []string, caps Capabilities) (*Projection, 
 			// children as a directory (layer-semantics.md). A missing
 			// parent is a violated input contract, never presentable
 			// state.
-			return nil, fmt.Errorf("view entry %q: parent %q missing from view", name, dir)
+			return nil, &ProjectionError{Kind: ProjInvalidViewParent, Path: name}
 		}
 		if parent.kind != KindDir {
-			return nil, fmt.Errorf("view entry %q: parent %q is not a directory", name, dir)
+			return nil, &ProjectionError{Kind: ProjInvalidViewParent, Path: name}
 		}
 
 		if caps.ValidName != nil && !caps.ValidName(base) {
@@ -571,7 +570,7 @@ func (p *Projection) addExtraDirs(extraDirs []string, viewNonDirs map[string][]s
 			continue
 		}
 		if path.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, "../") {
-			return fmt.Errorf("extra directory %q escapes the mount root", d)
+			return &ProjectionError{Kind: ProjExtraDirEscape, ExtraDir: d, Path: clean}
 		}
 		if p.caps.ValidName != nil {
 			for _, part := range strings.Split(clean, "/") {
@@ -579,7 +578,7 @@ func (p *Projection) addExtraDirs(extraDirs []string, viewNonDirs map[string][]s
 					// Same configuration-error class as a view
 					// conflict: the platform namespace cannot hold
 					// the configured name (REQ-proj-fidelity).
-					return fmt.Errorf("extra directory %q: %q is not representable on this platform: %w", d, part, ErrNotDir)
+					return &ProjectionError{Kind: ProjExtraDirUnrepresentable, ExtraDir: d, Path: part, Err: ErrNotDir}
 				}
 			}
 		}
@@ -612,15 +611,16 @@ func (p *Projection) addExtraDirs(extraDirs []string, viewNonDirs map[string][]s
 					continue
 				}
 				if p.caps.compare(nonDirName, part) == 0 {
-					return fmt.Errorf("extra directory %q: %q in %q exists as a non-directory in the view: %w", d, nonDirName, cur.path, ErrNotDir)
+					conflictPath := nonDirName
+					if cur.path != "." {
+						conflictPath = cur.path + "/" + nonDirName
+					}
+					return &ProjectionError{Kind: ProjExtraDirConflict, ExtraDir: d, Path: conflictPath, Err: ErrNotDir}
 				}
 			}
 			i, exists := searchChildren(cur.children, part, p.caps.Compare)
 			if exists {
 				next := cur.children[i]
-				if next.kind != KindDir {
-					return fmt.Errorf("extra directory %q: %q exists as a %s in the view: %w", d, next.path, next.kind, ErrNotDir)
-				}
 				// Continue under the canonical stored spelling, which
 				// on a case-folding comparator may differ from the
 				// configured one.

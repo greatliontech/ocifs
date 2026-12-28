@@ -11,19 +11,19 @@ import (
 	"testing"
 	"time"
 
-	v1 "github.com/google/go-containerregistry/pkg/v1"
 	fskit "github.com/greatliontech/fskit-go"
 
 	"github.com/greatliontech/ocifs/internal/layer"
+	"github.com/greatliontech/ocifs/internal/oci"
 	"github.com/greatliontech/ocifs/internal/projection"
 	"github.com/greatliontech/ocifs/internal/scratchtest"
 )
 
 var fixtureMtime = time.Date(2022, 7, 8, 9, 10, 11, 0, time.UTC)
 
-func digestFor(content []byte) v1.Hash {
+func digestFor(content []byte) oci.Digest {
 	sum := sha256.Sum256(content)
-	return v1.Hash{Algorithm: "sha256", Hex: hex.EncodeToString(sum[:])}
+	return oci.Digest{Algorithm: "sha256", Hex: hex.EncodeToString(sum[:])}
 }
 
 // fixtureVolume builds a volume over a crafted view, backing regular
@@ -66,7 +66,7 @@ func fixtureVolume(t *testing.T) *Volume {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return New(proj, func(h v1.Hash) string { return filepath.Join(blobDir, h.Hex) })
+	return New(proj, func(h oci.Digest) string { return filepath.Join(blobDir, h.Hex) })
 }
 
 func rootOf(t *testing.T, vol *Volume) fskit.Item {
@@ -454,7 +454,7 @@ func TestXattrs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	vol := New(proj, func(h v1.Hash) string { return filepath.Join(blobDir, h.Hex) })
+	vol := New(proj, func(h oci.Digest) string { return filepath.Join(blobDir, h.Hex) })
 	root := rootOf(t, vol)
 	tagged := lookup(t, vol, root, "tagged")
 	plain := lookup(t, vol, root, "plain")

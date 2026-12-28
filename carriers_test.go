@@ -25,6 +25,8 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/static"
 	"github.com/google/go-containerregistry/pkg/v1/types"
+
+	"github.com/greatliontech/ocifs/internal/oci"
 )
 
 var (
@@ -321,7 +323,7 @@ func TestDiscoverCarriersDeterministicOrderLazyFetchAndBounds(t *testing.T) {
 			// 1. Lazy early stop: stopping at the first valid bundle carrier must NOT fetch .sig tag.
 			sigTagHits.Store(0)
 			gotFirst := false
-			for c, cerr := range ofs.DiscoverCarriers(context.Background(), repoStr+":v1.0.0", subjectDigest) {
+			for c, cerr := range ofs.DiscoverCarriers(context.Background(), repoStr+":v1.0.0", oci.FromV1Hash(subjectDigest)) {
 				if cerr != nil {
 					if errors.Is(cerr, ErrRejectedCarrier) {
 						continue
@@ -345,7 +347,7 @@ func TestDiscoverCarriersDeterministicOrderLazyFetchAndBounds(t *testing.T) {
 			//    and oversized .sig layer surfaced as ErrRejectedCarrier without poisoning valid siblings.
 			var valid []Carrier
 			var rejected int
-			for c, cerr := range ofs.DiscoverCarriers(context.Background(), repoStr, subjectDigest) {
+			for c, cerr := range ofs.DiscoverCarriers(context.Background(), repoStr, oci.FromV1Hash(subjectDigest)) {
 				if cerr != nil {
 					if errors.Is(cerr, ErrRejectedCarrier) {
 						rejected++
@@ -425,7 +427,7 @@ func TestDiscoverCarriersRejectsMalformedInputsWithoutPanicOrPoisoning(t *testin
 	}
 	defer ofsLocal.Close()
 
-	validHash := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("a", 64)}
+	validHash := Digest{Algorithm: "sha256", Hex: strings.Repeat("a", 64)}
 	var gotLocalErr error
 	for _, cerr := range ofsLocal.DiscoverCarriers(context.Background(), "ocifs.local/commits:v1", validHash) {
 		gotLocalErr = cerr
@@ -437,7 +439,7 @@ func TestDiscoverCarriersRejectsMalformedInputsWithoutPanicOrPoisoning(t *testin
 	// 2. Invalid or unsupported caller digests (short sha256 or sha512) must return
 	//    errors cleanly without panicking or dialing.
 	noDialReg := NewRegistry(WithTransport(failOnDialTransport{t: t}))
-	for _, badSubj := range []v1.Hash{
+	for _, badSubj := range []Digest{
 		{Algorithm: "sha256", Hex: "abcd"},
 		{Algorithm: "sha512", Hex: strings.Repeat("e", 128)},
 	} {
@@ -600,7 +602,7 @@ func TestDiscoverCarriersRejectsMalformedInputsWithoutPanicOrPoisoning(t *testin
 		}))
 		var valid []Carrier
 		var rejected int
-		for c, cerr := range standaloneReg.DiscoverCarriers(context.Background(), tc.repo, subjectDigest) {
+		for c, cerr := range standaloneReg.DiscoverCarriers(context.Background(), tc.repo, oci.FromV1Hash(subjectDigest)) {
 			if cerr != nil {
 				if errors.Is(cerr, ErrRejectedCarrier) {
 					rejected++
@@ -764,7 +766,7 @@ func TestDiscoverCarriersMismatchedReferrerContentSizeAndDigestContinuesToSigTag
 	client := NewRegistry(WithGetenv(func(string) string { return "" }))
 	var valid []Carrier
 	var rejected int
-	for c, cerr := range client.DiscoverCarriers(context.Background(), repoStr, subjectDigest) {
+	for c, cerr := range client.DiscoverCarriers(context.Background(), repoStr, oci.FromV1Hash(subjectDigest)) {
 		if cerr != nil {
 			if !errors.Is(cerr, ErrRejectedCarrier) {
 				t.Fatalf("expected ErrRejectedCarrier on mismatched carrier, got: %v", cerr)
@@ -791,7 +793,7 @@ func TestDiscoverCarriersMismatchedReferrerContentSizeAndDigestContinuesToSigTag
 	injectServer500.Store(true)
 	sigHits.Store(0)
 	var sawTransport500 bool
-	for _, cerr := range client.DiscoverCarriers(context.Background(), repoStr, subjectDigest) {
+	for _, cerr := range client.DiscoverCarriers(context.Background(), repoStr, oci.FromV1Hash(subjectDigest)) {
 		if cerr == nil {
 			t.Fatal("expected iteration to halt before .sig carrier on HTTP 500")
 		}
@@ -819,7 +821,7 @@ func TestDiscoverCarriersMismatchedReferrerContentSizeAndDigestContinuesToSigTag
 		injectHugeErrorStatus.Store(int32(errStatus))
 		sigHits.Store(0)
 		var sawHugeTransportErr bool
-		for _, cerr := range client.DiscoverCarriers(context.Background(), repoStr, subjectDigest) {
+		for _, cerr := range client.DiscoverCarriers(context.Background(), repoStr, oci.FromV1Hash(subjectDigest)) {
 			if cerr == nil {
 				t.Fatalf("HTTP %d >64KiB body: expected iteration to halt before .sig carrier", errStatus)
 			}

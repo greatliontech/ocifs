@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 
-	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/greatliontech/ocifs/internal/oci"
 )
 
 // ResolvedIdentity is the verification seam's input
@@ -21,7 +21,7 @@ type ResolvedIdentity struct {
 	// form, unresolved and unnormalized.
 	Reference string
 	// Digest is the resolved top-level digest.
-	Digest v1.Hash
+	Digest oci.Digest
 	// Artifact is the top-level artifact's bytes as retained: an
 	// image index for a multi-platform image, otherwise the image
 	// manifest. Network-fetched bytes were digest-verified on
@@ -51,7 +51,7 @@ type VerificationError struct {
 	// Reference is the rejected request's reference as requested.
 	Reference string
 	// Digest is the resolved top-level digest the verifier rejected.
-	Digest v1.Hash
+	Digest oci.Digest
 	// Err is the verifier's error.
 	Err error
 }
@@ -70,7 +70,7 @@ func (e *VerificationError) Unwrap() error { return e.Err }
 // the fetch branch below covers the rest — a digest-form request's
 // first contact as much as a damaged retained copy — by digest under
 // the ingest lock.
-func (s *Store) verify(ctx context.Context, req request, top v1.Hash, lg *leaseGuard) error {
+func (s *Store) verify(ctx context.Context, req request, top oci.Digest, lg *leaseGuard) error {
 	if s.verifier == nil {
 		return nil
 	}

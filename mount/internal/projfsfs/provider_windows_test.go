@@ -16,10 +16,10 @@ import (
 	"testing"
 	"time"
 
-	v1 "github.com/google/go-containerregistry/pkg/v1"
 	projfs "github.com/greatliontech/projfs-go"
 
 	"github.com/greatliontech/ocifs/internal/layer"
+	"github.com/greatliontech/ocifs/internal/oci"
 	"github.com/greatliontech/ocifs/internal/projection"
 )
 
@@ -39,9 +39,9 @@ type fixture struct {
 }
 
 // digestFor derives the content key the store would derive.
-func digestFor(content []byte) v1.Hash {
+func digestFor(content []byte) oci.Digest {
 	sum := sha256.Sum256(content)
-	return v1.Hash{Algorithm: "sha256", Hex: hex.EncodeToString(sum[:])}
+	return oci.Digest{Algorithm: "sha256", Hex: hex.EncodeToString(sum[:])}
 }
 
 type fileSpec struct {
@@ -104,7 +104,7 @@ func serveFixture(t *testing.T, specs []fileSpec) *fixture {
 	if err := sink(proj.Report()); err != nil {
 		t.Fatal(err)
 	}
-	blobPath := func(h v1.Hash) string { return filepath.Join(blobDir, h.Hex) }
+	blobPath := func(h oci.Digest) string { return filepath.Join(blobDir, h.Hex) }
 	srv, err := Serve(proj, blobPath, sink, root)
 	if err != nil {
 		t.Fatalf("Serve: %v", err)

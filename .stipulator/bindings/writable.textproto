@@ -138,7 +138,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/ocifs/internal/store.Store.CommitUpper"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "718fe4eaa8b55826a3df88b706a7480ff92a36a6b7d95c156128ee9593e5f471"
+  shape_hash: "00784ff8084964ae4f4fc218341db24550b087322790bd9bea641e5036add72e"
 }
 
 bindings {
@@ -168,7 +168,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/ocifs/internal/store.Store.NewUpper"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "d216397fbe07ad5e04d5c077c32b69d1aae2dcfd24bc52d1f639c4a8f0f0a13d"
+  shape_hash: "40fce1356a83a21691bc7949ac54a08f358a5f7c22b88696f19f18c45a7d529c"
 }
 
 bindings {
@@ -508,7 +508,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/ocifs/internal/store.bookkeeping.UpperBind"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "3e14f3299a3c607f80326faa54120790f1755d910bd032e1c2788910fe547e67"
+  shape_hash: "25ffd94bd8e8d9b7593615b078bfdaa26c5b7d697b2e4edbcaf0eacc8cdbe138"
 }
 
 bindings {

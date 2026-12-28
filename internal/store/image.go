@@ -1,9 +1,8 @@
 package store
 
 import (
-	v1 "github.com/google/go-containerregistry/pkg/v1"
-
 	"github.com/greatliontech/ocifs/internal/layer"
+	"github.com/greatliontech/ocifs/internal/oci"
 )
 
 // Image is a materialized image: its manifest digest, config, and
@@ -11,20 +10,23 @@ import (
 // platform-selected manifest's, never an index's
 // (REQ-store-platform-serves-child).
 type Image struct {
-	h      v1.Hash
-	conf   *v1.ConfigFile
+	h      oci.Digest
+	conf   *oci.ConfigFile
 	layers []layer.Layer
 }
 
-func (i *Image) Hash() v1.Hash {
+func (i *Image) Hash() oci.Digest {
+	if i == nil {
+		return oci.Digest{}
+	}
 	return i.h
 }
 
-func (i *Image) ConfigFile() *v1.ConfigFile {
-	if i.conf == nil {
+func (i *Image) ConfigFile() *oci.ConfigFile {
+	if i == nil {
 		return nil
 	}
-	return i.conf.DeepCopy()
+	return i.conf.Clone()
 }
 
 // Layers returns the image's recorded layer entries, base to top.

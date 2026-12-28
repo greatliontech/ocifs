@@ -7,11 +7,10 @@ import (
 	"net/http"
 	"slices"
 
-	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
-	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 
+	"github.com/greatliontech/ocifs/internal/oci"
 	"github.com/greatliontech/ocifs/internal/store"
 )
 
@@ -23,7 +22,7 @@ const ErrTagTaken Error = "ocifs: tag already names another artifact"
 // opening a store on disk or retrieved from a constructed store via
 // OCIFS.Registry (api.md REQ-api-registry).
 type Registry struct {
-	authn     authn.Keychain
+	authn     Keychain
 	transport http.RoundTripper
 }
 
@@ -33,7 +32,7 @@ type Registry struct {
 // REQ-api-registry).
 func NewRegistry(opts ...Option) *Registry {
 	cfg := settings{
-		creds: make(map[string]authn.AuthConfig),
+		creds: make(map[string]AuthConfig),
 	}
 	cfg.apply(opts)
 	return &Registry{
@@ -43,7 +42,7 @@ func NewRegistry(opts ...Option) *Registry {
 }
 
 // Keychain returns the registry client's configured credential resolver.
-func (r *Registry) Keychain() authn.Keychain {
+func (r *Registry) Keychain() Keychain {
 	if r == nil {
 		return nil
 	}
@@ -60,13 +59,9 @@ func (r *Registry) Transport() http.RoundTripper {
 }
 
 func (r *Registry) remoteOpts(ctx context.Context) []remote.Option {
-	kc := r.authn
-	if kc == nil {
-		kc = &ocifsKeychain{}
-	}
 	opts := []remote.Option{
 		remote.WithContext(ctx),
-		remote.WithAuthFromKeychain(kc),
+		remote.WithAuthFromKeychain(oci.GGCRKeychain(r.authn)),
 	}
 	if r.transport != nil {
 		opts = append(opts, remote.WithTransport(r.transport))
@@ -78,28 +73,29 @@ func (r *Registry) remoteOpts(ctx context.Context) []remote.Option {
 // top-level digest via an HTTP HEAD request, refusing implicit
 // registries, implicit tags, and the reserved ocifs.local namespace
 // (api.md REQ-api-registry).
-func (r *Registry) Resolve(ctx context.Context, reference string) (v1.Hash, error) {
+func (r *Registry) Resolve(ctx context.Context, reference string) (Digest, error) {
 	if r == nil {
-		return v1.Hash{}, errors.New("ocifs: nil Registry")
+		return Digest{}, errors.New("ocifs: nil Registry")
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return v1.Hash{}, err
+		return Digest{}, err
 	}
-	ref, err := name.ParseReference(reference, name.StrictValidation)
+	parsed, err := oci.ParseRemoteReference(reference)
 	if err != nil {
-		return v1.Hash{}, fmt.Errorf("resolve: reference %q: %w", reference, err)
+		return Digest{}, fmt.Errorf("resolve: reference %q: %w", reference, err)
 	}
-	if store.IsLocalRegistry(ref.Context().RegistryStr()) {
-		return v1.Hash{}, fmt.Errorf("resolve: reference %q uses reserved local namespace %s", reference, store.LocalRegistry)
+	ref, err := oci.ToGGCRReference(parsed)
+	if err != nil {
+		return Digest{}, fmt.Errorf("resolve: reference %q: %w", reference, err)
 	}
 	desc, err := remote.Head(ref, r.remoteOpts(ctx)...)
 	if err != nil {
-		return v1.Hash{}, fmt.Errorf("resolve %s: %w", reference, store.WrapRegistryError(err))
+		return Digest{}, fmt.Errorf("resolve %s: %w", reference, store.WrapRegistryError(err))
 	}
-	return desc.Digest, nil
+	return oci.FromV1Hash(desc.Digest), nil
 }
 
 // ListTags enumerates tags for an explicit `<registry>/<repository>`
@@ -116,12 +112,13 @@ func (r *Registry) ListTags(ctx context.Context, repository string) ([]string, e
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	repo, err := name.NewRepository(repository, name.StrictValidation)
+	parsed, err := oci.ParseRepository(repository)
 	if err != nil {
 		return nil, fmt.Errorf("list tags: repository %q: %w", repository, err)
 	}
-	if store.IsLocalRegistry(repo.RegistryStr()) {
-		return nil, fmt.Errorf("list tags: repository %q uses reserved local namespace %s", repository, store.LocalRegistry)
+	repo, err := name.NewRepository(parsed.RepositoryName(), name.StrictValidation)
+	if err != nil {
+		return nil, fmt.Errorf("list tags: repository %q: %w", repository, err)
 	}
 	tags, err := remote.List(repo, r.remoteOpts(ctx)...)
 	if err != nil {
@@ -152,7 +149,7 @@ func PushWithForce() PushOption {
 // tag reference.
 type Pushed struct {
 	Reference string
-	Digest    v1.Hash
+	Digest    Digest
 	Platforms []PlatformImage
 	// Unchanged is true when Reference already resolved to Digest, in
 	// which case no upload was performed.
@@ -182,12 +179,13 @@ func (r *Registry) Push(ctx context.Context, reference string, idx *Index, opts 
 			opt(&cfg)
 		}
 	}
-	tag, err := name.NewTag(reference, name.StrictValidation)
+	parsedTag, err := oci.ParseTag(reference)
 	if err != nil {
 		return nil, fmt.Errorf("push: reference %q: %w", reference, err)
 	}
-	if store.IsLocalRegistry(tag.Context().RegistryStr()) {
-		return nil, fmt.Errorf("push: reference %q uses reserved local namespace %s", reference, store.LocalRegistry)
+	tag, err := name.NewTag(parsedTag.String(), name.StrictValidation)
+	if err != nil {
+		return nil, fmt.Errorf("push: reference %q: %w", reference, err)
 	}
 
 	remoteOpts := r.remoteOpts(ctx)
@@ -200,7 +198,7 @@ func (r *Registry) Push(ctx context.Context, reference string, idx *Index, opts 
 
 	held, err := remote.Head(tag, remoteOpts...)
 	if err == nil {
-		if held.Digest == digest {
+		if oci.FromV1Hash(held.Digest) == digest {
 			out.Unchanged = true
 			return out, nil
 		}
@@ -214,7 +212,7 @@ func (r *Registry) Push(ctx context.Context, reference string, idx *Index, opts 
 		}
 	}
 
-	if err := remote.WriteIndex(tag, idx.ImageIndex(), remoteOpts...); err != nil {
+	if err := remote.WriteIndex(tag, idx.imageIndex(), remoteOpts...); err != nil {
 		return nil, fmt.Errorf("push: pushing %s: %w", reference, store.WrapRegistryError(err))
 	}
 	return out, nil

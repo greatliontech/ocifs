@@ -58,7 +58,7 @@ func TestVerifiedCachedExportHealsTamperingAndRefusesCorruptCAS(t *testing.T) {
 	}
 	rawTar := buf.Bytes()
 
-	amd64 := v1.Platform{OS: "linux", Architecture: "amd64"}
+	amd64 := Platform{OS: "linux", Architecture: "amd64"}
 	lyr, err := tarball.LayerFromOpener(func() (io.ReadCloser, error) {
 		return io.NopCloser(bytes.NewReader(rawTar)), nil
 	})
@@ -225,7 +225,7 @@ func TestConcurrentExportVerifiedAndReadOnlyTempCleanup(t *testing.T) {
 	}
 	rawTar := buf.Bytes()
 
-	amd64 := v1.Platform{OS: "linux", Architecture: "amd64"}
+	amd64 := Platform{OS: "linux", Architecture: "amd64"}
 	lyr, err := tarball.LayerFromOpener(func() (io.ReadCloser, error) {
 		return io.NopCloser(bytes.NewReader(rawTar)), nil
 	})

@@ -1,5 +1,10 @@
 package store
 
+import "github.com/greatliontech/ocifs/internal/oci"
+
+// Error is an immutable sentinel error returned by package store.
+type Error = oci.Error
+
 type PullPolicy int
 
 func (s PullPolicy) String() string {

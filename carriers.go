@@ -13,6 +13,7 @@ import (
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 
+	"github.com/greatliontech/ocifs/internal/oci"
 	"github.com/greatliontech/ocifs/internal/store"
 )
 
@@ -80,7 +81,7 @@ type Carrier struct {
 // repository named by imageRefOrRepo (either a full tag/digest
 // reference or a repository path), using the store's configured
 // transport and keychain (api.md REQ-api-carriers).
-func (o *OCIFS) DiscoverCarriers(ctx context.Context, imageRefOrRepo string, digest v1.Hash) iter.Seq2[Carrier, error] {
+func (o *OCIFS) DiscoverCarriers(ctx context.Context, imageRefOrRepo string, digest Digest) iter.Seq2[Carrier, error] {
 	if o == nil || o.store == nil {
 		return singleCarrierError(ErrNilStore)
 	}
@@ -95,22 +96,19 @@ func (o *OCIFS) DiscoverCarriers(ctx context.Context, imageRefOrRepo string, dig
 // fetching each lazily so an existential verifier stops at the first
 // accepted carrier without downloading later ones (api.md
 // REQ-api-carriers, REQ-api-registry).
-func (r *Registry) DiscoverCarriers(ctx context.Context, imageRefOrRepo string, digest v1.Hash) iter.Seq2[Carrier, error] {
+func (r *Registry) DiscoverCarriers(ctx context.Context, imageRefOrRepo string, digest Digest) iter.Seq2[Carrier, error] {
 	if r == nil {
 		return singleCarrierError(errors.New("ocifs: nil Registry"))
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	repo, err := parseCarrierRepository(imageRefOrRepo)
+	repo, err := oci.ParseCarrierGGCRRepository(imageRefOrRepo)
 	if err != nil {
 		return singleCarrierError(err)
 	}
-	if store.IsLocalRegistry(repo.RegistryStr()) {
-		return singleCarrierError(fmt.Errorf("ocifs: %s uses reserved local namespace %s", repo.Name(), store.LocalRegistry))
-	}
-	if digest.Algorithm == "" || digest.Hex == "" {
-		return singleCarrierError(fmt.Errorf("ocifs: invalid digest %q", digest))
+	if !digest.Valid() {
+		return singleCarrierError(oci.NewReferenceError(RefInvalidDigest, digest.String(), ""))
 	}
 	nameOpts := repoNameOpts(repo)
 	subjectRef, err := name.NewDigest(repo.Name()+"@"+digest.String(), nameOpts...)
@@ -219,20 +217,6 @@ func (r *Registry) DiscoverCarriers(ctx context.Context, imageRefOrRepo string, 
 		}
 		yieldSimpleSigningLayers(ctx, img, m, where, yield)
 	}
-}
-
-func parseCarrierRepository(raw string) (name.Repository, error) {
-	if strings.TrimSpace(raw) == "" {
-		return name.Repository{}, errors.New("ocifs: empty repository or image reference")
-	}
-	if ref, err := name.ParseReference(raw); err == nil {
-		return ref.Context(), nil
-	}
-	repo, err := name.NewRepository(raw)
-	if err != nil {
-		return name.Repository{}, fmt.Errorf("ocifs: invalid repository %q: %w", raw, err)
-	}
-	return repo, nil
 }
 
 func singleCarrierError(err error) iter.Seq2[Carrier, error] {

@@ -2,23 +2,19 @@ package projection
 
 import (
 	"archive/tar"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
 
-	v1 "github.com/google/go-containerregistry/pkg/v1"
-
 	"github.com/greatliontech/ocifs/internal/layer"
+	"github.com/greatliontech/ocifs/internal/oci"
 )
 
 // fakeDigest derives a syntactically valid content key from a path;
 // the kernel treats digests as opaque names.
-func fakeDigest(p string) v1.Hash {
-	sum := sha256.Sum256([]byte(p))
-	return v1.Hash{Algorithm: "sha256", Hex: hex.EncodeToString(sum[:])}
+func fakeDigest(p string) oci.Digest {
+	return oci.SHA256Bytes([]byte(p))
 }
 
 func lfile(name string) layer.Entry {
@@ -399,22 +395,38 @@ func TestDeviceNumbersZeroed(t *testing.T) {
 
 func TestExtraDirEscapeRejected(t *testing.T) {
 	view := mustView(t, lfile("f"))
-	for _, bad := range []string{"../boot", "..", "a/../../b", "/abs"} {
-		if _, err := New(view, []string{bad}, capsFull); err == nil {
-			t.Fatalf("escaping extra directory %q accepted", bad)
+	for _, tc := range []struct {
+		raw       string
+		cleanPath string
+	}{
+		{raw: "../boot", cleanPath: "../boot"},
+		{raw: "..", cleanPath: ".."},
+		{raw: "a/../../b", cleanPath: "../b"},
+		{raw: "/abs", cleanPath: "/abs"},
+	} {
+		_, err := New(view, []string{tc.raw}, capsFull)
+		var pe *ProjectionError
+		if !errors.Is(err, ErrInvalidExtraDir) || !errors.As(err, &pe) || pe.Kind != ProjExtraDirEscape || pe.ExtraDir != tc.raw || pe.Path != tc.cleanPath {
+			t.Fatalf("New(extra=%q) = %v, want ProjExtraDirEscape(ExtraDir=%q, Path=%q)", tc.raw, err, tc.raw, tc.cleanPath)
 		}
 	}
 }
 
 func TestExtraDirConflictWrapsErrNotDir(t *testing.T) {
 	view := mustView(t, ldir("etc"), lfile("etc/hosts"))
-	_, err := New(view, []string{"etc/hosts"}, capsFull)
-	if err == nil {
-		t.Fatal("conflict accepted")
-	}
-	var e Errno
-	if !errorsAs(err, &e) || e != ErrNotDir {
-		t.Fatalf("conflict error not classified as ErrNotDir: %v", err)
+	for _, extra := range []string{"etc/hosts", "etc/hosts/sub"} {
+		_, err := New(view, []string{extra}, capsFull)
+		if err == nil {
+			t.Fatalf("conflict %q accepted", extra)
+		}
+		var e Errno
+		if !errorsAs(err, &e) || e != ErrNotDir {
+			t.Fatalf("conflict error %q not classified as ErrNotDir: %v", extra, err)
+		}
+		var pe *ProjectionError
+		if !errors.Is(err, ErrInvalidExtraDir) || !errors.As(err, &pe) || pe.Kind != ProjExtraDirConflict || pe.ExtraDir != extra || pe.Path != "etc/hosts" {
+			t.Fatalf("New(extra=%q) = %v, want ProjExtraDirConflict(ExtraDir=%q, Path=%q)", extra, err, extra, "etc/hosts")
+		}
 	}
 }
 
@@ -541,11 +553,19 @@ func TestExtraDirUnrepresentableNameRejected(t *testing.T) {
 	view := mustView(t, lfile("ok"))
 	caps := capsFull
 	caps.ValidName = func(name string) bool { return !strings.ContainsAny(name, ":") }
-	if _, err := New(view, []string{"bad:extra"}, caps); err == nil {
-		t.Fatal("unrepresentable extra dir accepted")
-	}
-	if _, err := New(view, []string{"nested/bad:part"}, caps); err == nil {
-		t.Fatal("unrepresentable nested extra component accepted")
+	for _, tc := range []struct {
+		extra   string
+		badPart string
+	}{
+		{extra: "bad:extra", badPart: "bad:extra"},
+		{extra: "nested/bad:part", badPart: "bad:part"},
+	} {
+		_, err := New(view, []string{tc.extra}, caps)
+		var eno Errno
+		var pe *ProjectionError
+		if !errors.Is(err, ErrInvalidExtraDir) || !errorsAs(err, &eno) || eno != ErrNotDir || !errors.As(err, &pe) || pe.Kind != ProjExtraDirUnrepresentable || pe.ExtraDir != tc.extra || pe.Path != tc.badPart {
+			t.Fatalf("New(extra=%q) = %v, want ProjExtraDirUnrepresentable(ExtraDir=%q, Path=%q)", tc.extra, err, tc.extra, tc.badPart)
+		}
 	}
 	if _, err := New(view, []string{"fine"}, caps); err != nil {
 		t.Fatalf("valid extra rejected: %v", err)

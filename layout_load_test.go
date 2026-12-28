@@ -29,6 +29,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/klauspost/compress/zstd"
 
+	"github.com/greatliontech/ocifs/internal/oci"
 	"github.com/greatliontech/ocifs/internal/scratchtest"
 	"github.com/greatliontech/ocifs/internal/store"
 )
@@ -49,9 +50,9 @@ func TestLayoutWriteAndReadVerification(t *testing.T) {
 			Env:                       []string{"LAYOUT_TEST=1"},
 		},
 		Annotations: map[string]string{"org.example.layout": "roundtrip"},
-		Platforms: map[string]PlatformSpec{
-			"linux/amd64":  {Layers: []LayerSource{{Dir: treeAmd}}},
-			"linux/arm/v7": {Layers: []LayerSource{{Dir: treeArm}}},
+		Platforms: map[Platform]PlatformSpec{
+			{OS: "linux", Architecture: "amd64"}:              {Layers: []LayerSource{{Dir: treeAmd}}},
+			{OS: "linux", Architecture: "arm", Variant: "v7"}: {Layers: []LayerSource{{Dir: treeArm}}},
 		},
 	})
 	if err != nil {
@@ -160,11 +161,11 @@ func TestLayoutWriteAndReadVerification(t *testing.T) {
 	// 1. Corrupted blob bytes (SHA-256 mismatch).
 	corruptBlobDir := filepath.Join(scratch, "corrupt-blob")
 	copyDirForTest(t, relocatedDir, corruptBlobDir)
-	im, err := readBack.ImageIndex().IndexManifest()
+	im, err := readBack.imageIndex().IndexManifest()
 	if err != nil {
 		t.Fatal(err)
 	}
-	firstChild, err := readBack.ImageIndex().Image(im.Manifests[0].Digest)
+	firstChild, err := readBack.imageIndex().Image(im.Manifests[0].Digest)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -276,9 +277,9 @@ func TestStoreLoadLoadIndexAndSymmetricIndexExport(t *testing.T) {
 			Entrypoint:                []string{"/bin/app"},
 			RequireEntrypointInLayers: true,
 		},
-		Platforms: map[string]PlatformSpec{
-			"linux/amd64": {Layers: []LayerSource{{Dir: treeAmd}}},
-			"linux/arm64": {Layers: []LayerSource{{Dir: treeArm}}},
+		Platforms: map[Platform]PlatformSpec{
+			{OS: "linux", Architecture: "amd64"}: {Layers: []LayerSource{{Dir: treeAmd}}},
+			{OS: "linux", Architecture: "arm64"}: {Layers: []LayerSource{{Dir: treeArm}}},
 		},
 	})
 	if err != nil {
@@ -289,7 +290,7 @@ func TestStoreLoadLoadIndexAndSymmetricIndexExport(t *testing.T) {
 	offlineStore, err := New(
 		WithWorkDir(filepath.Join(scratch, "store-offline")),
 		WithPullPolicy(PullNever),
-		WithDefaultPlatform(v1.Platform{OS: "linux", Architecture: "amd64"}),
+		WithDefaultPlatform(Platform{OS: "linux", Architecture: "amd64"}),
 		WithVerifyCachedExports(),
 		WithTransport(failOnDialTransport{t: t}),
 	)
@@ -318,7 +319,7 @@ func TestStoreLoadLoadIndexAndSymmetricIndexExport(t *testing.T) {
 	if err != nil || string(gotBody) != "hello-amd64" {
 		t.Fatalf("exported bin/app = %q (%v), want hello-amd64", gotBody, err)
 	}
-	pulledArm, err := offlineStore.Pull(ctx, LocalRef(loadedDigest), PullWithPlatform(v1.Platform{OS: "linux", Architecture: "arm64"}))
+	pulledArm, err := offlineStore.Pull(ctx, LocalRef(loadedDigest), PullWithPlatform(Platform{OS: "linux", Architecture: "arm64"}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -345,7 +346,7 @@ func TestStoreLoadLoadIndexAndSymmetricIndexExport(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Image.Index() failed: %v", err)
 	}
-	if len(singleIdx.Platforms()) != 1 || singleIdx.Platforms()[0].Platform != "linux/arm64" || singleIdx.Platforms()[0].Digest != pulledArm.Digest() {
+	if len(singleIdx.Platforms()) != 1 || singleIdx.Platforms()[0].Platform != (Platform{OS: "linux", Architecture: "arm64"}) || singleIdx.Platforms()[0].Digest != pulledArm.Digest() {
 		t.Fatalf("singleIdx.Platforms() = %+v, want [linux/arm64 %s]", singleIdx.Platforms(), pulledArm.Digest())
 	}
 
@@ -383,7 +384,7 @@ func TestStoreLoadLoadIndexAndSymmetricIndexExport(t *testing.T) {
 	store2, err := New(
 		WithWorkDir(filepath.Join(scratch, "store-2")),
 		WithPullPolicy(PullNever),
-		WithDefaultPlatform(v1.Platform{OS: "linux", Architecture: "amd64"}),
+		WithDefaultPlatform(Platform{OS: "linux", Architecture: "amd64"}),
 		WithTransport(failOnDialTransport{t: t}),
 	)
 	if err != nil {
@@ -409,7 +410,7 @@ func TestStoreLoadLoadIndexAndSymmetricIndexExport(t *testing.T) {
 	store3, err := New(
 		WithWorkDir(filepath.Join(scratch, "store-3")),
 		WithPullPolicy(PullNever),
-		WithDefaultPlatform(v1.Platform{OS: "linux", Architecture: "arm64"}),
+		WithDefaultPlatform(Platform{OS: "linux", Architecture: "arm64"}),
 		WithTransport(failOnDialTransport{t: t}),
 	)
 	if err != nil {
@@ -435,7 +436,7 @@ func TestStoreLoadLoadIndexAndSymmetricIndexExport(t *testing.T) {
 	store3Zst, err := New(
 		WithWorkDir(filepath.Join(scratch, "store-3-zst")),
 		WithPullPolicy(PullNever),
-		WithDefaultPlatform(v1.Platform{OS: "linux", Architecture: "amd64"}),
+		WithDefaultPlatform(Platform{OS: "linux", Architecture: "amd64"}),
 		WithTransport(failOnDialTransport{t: t}),
 	)
 	if err != nil {
@@ -447,7 +448,7 @@ func TestStoreLoadLoadIndexAndSymmetricIndexExport(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load(oci-layout.tar.zst) failed: %v", err)
 	}
-	if tarZstDigest != normDigest || !slices.EqualFunc(tarZstPlats, normPlatforms, func(a, b v1.Platform) bool { return a.Equals(b) }) {
+	if tarZstDigest != normDigest || !slices.EqualFunc(tarZstPlats, normPlatforms, func(a, b Platform) bool { return a.Equals(b) }) {
 		t.Fatalf("Load(oci-layout.tar.zst) = (%s, %+v), want (%s, %+v)", tarZstDigest, tarZstPlats, normDigest, normPlatforms)
 	}
 	zstImg, err := store3Zst.Pull(ctx, LocalRef(tarZstDigest))
@@ -478,7 +479,7 @@ func TestStoreLoadLoadIndexAndSymmetricIndexExport(t *testing.T) {
 
 	store4, err := New(
 		WithWorkDir(filepath.Join(scratch, "store-4")),
-		WithDefaultPlatform(v1.Platform{OS: "linux", Architecture: "amd64"}),
+		WithDefaultPlatform(Platform{OS: "linux", Architecture: "amd64"}),
 		WithGetenv(func(string) string { return "" }),
 	)
 	if err != nil {
@@ -526,14 +527,14 @@ func TestStoreLoadLoadIndexAndSymmetricIndexExport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := offlineStore.RemoveImage(ctx, loadedDigest.String()); err == nil || !strings.Contains(err.Error(), "served by live mount") {
+	if err := offlineStore.RemoveImage(ctx, loadedDigest); err == nil || !strings.Contains(err.Error(), "served by live mount") {
 		t.Fatalf("RemoveImage on mounted multi-platform local index = %v, want live-mount refusal", err)
 	}
 	kept, err := offlineStore.RemoveAll(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(kept, []string{pulledArm.Digest().String()}) {
+	if !slices.Equal(kept, []Digest{pulledArm.Digest()}) {
 		t.Fatalf("RemoveAll kept = %v, want [%s]", kept, pulledArm.Digest())
 	}
 	if err := st.DeregisterMount(ctx, "live-loaded-child", mountClaim); err != nil {
@@ -1074,7 +1075,7 @@ func TestStoreIndexNormalizesAttestationsConfigVariantAndSingleManifest(t *testi
 
 	ofs, err := New(
 		WithWorkDir(filepath.Join(scratch, "store")),
-		WithDefaultPlatform(v1.Platform{OS: "linux", Architecture: "arm64"}),
+		WithDefaultPlatform(Platform{OS: "linux", Architecture: "arm64"}),
 		WithGetenv(func(string) string { return "" }),
 	)
 	if err != nil {
@@ -1086,14 +1087,14 @@ func TestStoreIndexNormalizesAttestationsConfigVariantAndSingleManifest(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	if resolved.Digest != rawIdxHash {
+	if resolved.Digest != oci.FromV1Hash(rawIdxHash) {
 		t.Fatalf("resolved.Digest = %s, want %s", resolved.Digest, rawIdxHash)
 	}
 	pulledImg, err := ofs.Pull(ctx, u.Host+"/team/attested:v1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if pulledImg.Digest() != armDigest {
+	if pulledImg.Digest() != oci.FromV1Hash(armDigest) {
 		t.Fatalf("pulledImg.Digest() = %s, want %s", pulledImg.Digest(), armDigest)
 	}
 	if _, statErr := os.Stat(filepath.Join(scratch, "store", "oci", "blobs", "sha256", attDigest.Hex)); !errors.Is(statErr, os.ErrNotExist) {
@@ -1106,24 +1107,20 @@ func TestStoreIndexNormalizesAttestationsConfigVariantAndSingleManifest(t *testi
 	if err != nil {
 		t.Fatalf("ofs.Index(store index with attestation) failed: %v", err)
 	}
-	if len(exportedIdx.Platforms()) != 1 || exportedIdx.Platforms()[0].Platform != "linux/arm64/v8" || exportedIdx.Platforms()[0].Variant != "v8" {
+	if len(exportedIdx.Platforms()) != 1 || exportedIdx.Platforms()[0].Platform != (Platform{OS: "linux", Architecture: "arm64", Variant: "v8"}) {
 		t.Fatalf("exportedIdx.Platforms() = %+v, want [linux/arm64/v8]", exportedIdx.Platforms())
 	}
 
 	// Usable directly as BaseSource{Index: exportedIdx} for linux/arm64/v8!
 	derivedFromIdx, err := BuildIndex(ctx, BuildSpec{
-		Platforms: map[string]PlatformSpec{
-			"linux/arm64/v8": {Base: BaseSource{Index: exportedIdx}},
+		Platforms: map[Platform]PlatformSpec{
+			{OS: "linux", Architecture: "arm64", Variant: "v8"}: {Base: BaseSource{Index: exportedIdx}},
 		},
 	})
 	if err != nil {
 		t.Fatalf("BuildIndex over normalized store Index failed: %v", err)
 	}
-	derivedChild, err := derivedFromIdx.ImageIndex().Image(derivedFromIdx.Platforms()[0].Digest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	derivedCF, err := derivedChild.ConfigFile()
+	derivedCF, err := derivedFromIdx.ConfigFile(derivedFromIdx.Platforms()[0].Digest)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1151,16 +1148,17 @@ func TestStoreIndexNormalizesAttestationsConfigVariantAndSingleManifest(t *testi
 
 	// (b) Single-manifest ofs.Index(ctx, armDigest) wraps the manifest in a 1-entry Index
 	//     carrying its ConfigFile platform (linux/arm64/v8, OSVersion 6.1).
-	singleIdx, err := ofs.Index(ctx, armDigest)
+	armDocDigest := oci.FromV1Hash(armDigest)
+	singleIdx, err := ofs.Index(ctx, armDocDigest)
 	if err != nil {
 		t.Fatalf("ofs.Index(single manifest) failed: %v", err)
 	}
-	if len(singleIdx.Platforms()) != 1 || singleIdx.Platforms()[0].Platform != "linux/arm64/v8" || singleIdx.Platforms()[0].Digest != armDigest {
-		t.Fatalf("singleIdx.Platforms() = %+v, want [linux/arm64/v8 %s]", singleIdx.Platforms(), armDigest)
+	if len(singleIdx.Platforms()) != 1 || singleIdx.Platforms()[0].Platform != (Platform{OS: "linux", Architecture: "arm64", Variant: "v8"}) || singleIdx.Platforms()[0].Digest != armDocDigest {
+		t.Fatalf("singleIdx.Platforms() = %+v, want [linux/arm64/v8 %s]", singleIdx.Platforms(), armDocDigest)
 	}
 	if _, err := BuildIndex(ctx, BuildSpec{
-		Platforms: map[string]PlatformSpec{
-			"linux/arm64/v8": {Base: BaseSource{Index: singleIdx}},
+		Platforms: map[Platform]PlatformSpec{
+			{OS: "linux", Architecture: "arm64", Variant: "v8"}: {Base: BaseSource{Index: singleIdx}},
 		},
 	}); err != nil {
 		t.Fatalf("BuildIndex over single-manifest ofs.Index failed: %v", err)
@@ -1187,9 +1185,9 @@ func TestLoadAndIndexSkipEmptyObjectPlatformUnknownAttestationsAndLoadIndexValid
 	writeTree(t, treeArm, map[string]string{"bin/app": "arm64v8-ok"}, 0o644, time.Unix(0, 0))
 
 	built, err := BuildIndex(ctx, BuildSpec{
-		Platforms: map[string]PlatformSpec{
-			"linux/amd64":    {Layers: []LayerSource{{Dir: treeAmd}}},
-			"linux/arm64/v8": {Layers: []LayerSource{{Dir: treeArm}}},
+		Platforms: map[Platform]PlatformSpec{
+			{OS: "linux", Architecture: "amd64"}:                {Layers: []LayerSource{{Dir: treeAmd}}},
+			{OS: "linux", Architecture: "arm64", Variant: "v8"}: {Layers: []LayerSource{{Dir: treeArm}}},
 		},
 	})
 	if err != nil {
@@ -1316,7 +1314,7 @@ func TestLoadAndIndexSkipEmptyObjectPlatformUnknownAttestationsAndLoadIndexValid
 	ofs, err := New(
 		WithWorkDir(filepath.Join(scratch, "store")),
 		WithPullPolicy(PullNever),
-		WithDefaultPlatform(v1.Platform{OS: "linux", Architecture: "amd64"}),
+		WithDefaultPlatform(Platform{OS: "linux", Architecture: "amd64"}),
 		WithTransport(failOnDialTransport{t: t}),
 	)
 	if err != nil {
@@ -1421,13 +1419,10 @@ func TestLoadAndIndexSkipEmptyObjectPlatformUnknownAttestationsAndLoadIndexValid
 		}
 		badWrapped := &Index{
 			idx:    badII,
-			digest: badTopDig,
+			digest: oci.FromV1Hash(badTopDig),
 			platforms: []PlatformImage{{
-				Platform:     store.FormatPlatform(tc.os, tc.arch, tc.vari),
-				OS:           tc.os,
-				Architecture: tc.arch,
-				Variant:      tc.vari,
-				Digest:       badChildDig,
+				Platform: Platform{OS: tc.os, Architecture: tc.arch, Variant: tc.vari},
+				Digest:   oci.FromV1Hash(badChildDig),
 			}},
 		}
 		if _, err := ofs.LoadIndex(ctx, badWrapped); err == nil {
@@ -1436,7 +1431,7 @@ func TestLoadAndIndexSkipEmptyObjectPlatformUnknownAttestationsAndLoadIndexValid
 		if _, err := st.LoadIndex(ctx, badII); err == nil {
 			t.Fatalf("%s: st.LoadIndex succeeded unexpectedly", tc.name)
 		}
-		if _, err := ofs.Index(ctx, badTopDig); err == nil {
+		if _, err := ofs.Index(ctx, oci.FromV1Hash(badTopDig)); err == nil {
 			t.Fatalf("%s: invalid index was ingested into localimages", tc.name)
 		}
 	}
@@ -1444,14 +1439,11 @@ func TestLoadAndIndexSkipEmptyObjectPlatformUnknownAttestationsAndLoadIndexValid
 	// Also verify OCIFS.LoadIndex rejects corrupted PlatformImage tokens on *Index
 	// even if the underlying ImageIndex were valid.
 	corruptMetaIdx := &Index{
-		idx:    built.ImageIndex(),
+		idx:    built.imageIndex(),
 		digest: built.Digest(),
 		platforms: []PlatformImage{{
-			Platform:     "linux/amd64/V8",
-			OS:           "linux",
-			Architecture: "amd64",
-			Variant:      "V8",
-			Digest:       built.Platforms()[0].Digest,
+			Platform: Platform{OS: "linux", Architecture: "amd64", Variant: "V8"},
+			Digest:   built.Platforms()[0].Digest,
 		}},
 	}
 	if _, err := ofs.LoadIndex(ctx, corruptMetaIdx); err == nil {
@@ -1495,8 +1487,8 @@ func TestWriteLayoutAndLoadIndexRejectNegativeDescriptorSizes(t *testing.T) {
 	tree := filepath.Join(scratch, "tree")
 	writeTree(t, tree, map[string]string{"bin/app": "size-check-payload"}, 0o644, time.Unix(0, 0))
 	validBuilt, err := BuildIndex(ctx, BuildSpec{
-		Platforms: map[string]PlatformSpec{
-			"linux/amd64": {Layers: []LayerSource{{Dir: tree}}},
+		Platforms: map[Platform]PlatformSpec{
+			{OS: "linux", Architecture: "amd64"}: {Layers: []LayerSource{{Dir: tree}}},
 		},
 	})
 	if err != nil {
@@ -1508,7 +1500,7 @@ func TestWriteLayoutAndLoadIndexRejectNegativeDescriptorSizes(t *testing.T) {
 	ofs, err := New(
 		WithWorkDir(filepath.Join(scratch, "store")),
 		WithPullPolicy(PullNever),
-		WithDefaultPlatform(v1.Platform{OS: "linux", Architecture: "amd64"}),
+		WithDefaultPlatform(Platform{OS: "linux", Architecture: "amd64"}),
 		WithTransport(failOnDialTransport{t: t}),
 	)
 	if err != nil {
@@ -1520,7 +1512,7 @@ func TestWriteLayoutAndLoadIndexRejectNegativeDescriptorSizes(t *testing.T) {
 		t.Fatalf("valid LoadIndex failed: %v", err)
 	}
 	validChildDig := validBuilt.Platforms()[0].Digest
-	validChild, err := validBuilt.ImageIndex().Image(validChildDig)
+	validChild, err := validBuilt.imageIndex().Image(oci.ToV1Hash(validChildDig))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1563,12 +1555,10 @@ func TestWriteLayoutAndLoadIndexRejectNegativeDescriptorSizes(t *testing.T) {
 		}
 		return &Index{
 			idx:    ii,
-			digest: topDig,
+			digest: oci.FromV1Hash(topDig),
 			platforms: []PlatformImage{{
-				Platform:     "linux/amd64",
-				OS:           "linux",
-				Architecture: "amd64",
-				Digest:       cd,
+				Platform: Platform{OS: "linux", Architecture: "amd64"},
+				Digest:   oci.FromV1Hash(cd),
 			}},
 		}
 	}
@@ -1663,7 +1653,7 @@ func TestWriteLayoutAndLoadIndexRejectNegativeDescriptorSizes(t *testing.T) {
 		images: map[v1.Hash]v1.Image{nsDig: negStreamChild},
 	}
 	nsTopDig, _ := nsII.Digest()
-	nsIdx := &Index{idx: nsII, digest: nsTopDig}
+	nsIdx := &Index{idx: nsII, digest: oci.FromV1Hash(nsTopDig)}
 	if err := nsIdx.WriteLayout(filepath.Join(scratch, "out-unopened-neg-layer")); err == nil {
 		t.Fatal("WriteLayout accepted negative layer size")
 	}
@@ -1679,8 +1669,8 @@ func TestLoadArchiveStagesInWorkDirWithoutAmbientTempDir(t *testing.T) {
 	tree := filepath.Join(scratch, "tree")
 	writeTree(t, tree, map[string]string{"bin/app": "workdir-staged-payload"}, 0o644, time.Unix(0, 0))
 	built, err := BuildIndex(ctx, BuildSpec{
-		Platforms: map[string]PlatformSpec{
-			"linux/amd64": {Layers: []LayerSource{{Dir: tree}}},
+		Platforms: map[Platform]PlatformSpec{
+			{OS: "linux", Architecture: "amd64"}: {Layers: []LayerSource{{Dir: tree}}},
 		},
 	})
 	if err != nil {
@@ -1707,7 +1697,7 @@ func TestLoadArchiveStagesInWorkDirWithoutAmbientTempDir(t *testing.T) {
 	ofs, err := New(
 		WithWorkDir(storeDir),
 		WithPullPolicy(PullNever),
-		WithDefaultPlatform(v1.Platform{OS: "linux", Architecture: "amd64"}),
+		WithDefaultPlatform(Platform{OS: "linux", Architecture: "amd64"}),
 		WithTransport(failOnDialTransport{t: t}),
 	)
 	if err != nil {

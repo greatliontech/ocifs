@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"testing"
 
-	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/greatliontech/ocifs"
 	"github.com/greatliontech/ocifs/internal/scratchtest"
 )
@@ -19,7 +18,7 @@ func TestChurnSoak(t *testing.T) {
 	ofs, refStr := writableFixtureEnv(t, "wchurn", ocifs.WithAutoGC(true), ocifs.WithGCGrace(0))
 	scratch := filepath.Join(".scratch", "ocifs-wchurn")
 
-	var lastCommitted v1.Hash
+	var lastCommitted ocifs.Digest
 	for cycle := 0; cycle < 5; cycle++ {
 		upDir := scratchtest.In(t, filepath.Join(scratch, fmt.Sprintf("up%d", cycle)))
 		im, err := Mount(ofs, refStr, WithUpperDir(upDir))
@@ -48,8 +47,8 @@ func TestChurnSoak(t *testing.T) {
 		if err := cim.Unmount(); err != nil {
 			t.Fatal(err)
 		}
-		if lastCommitted != (v1.Hash{}) {
-			if err := ofs.RemoveImage(t.Context(), lastCommitted.String()); err != nil {
+		if !lastCommitted.IsZero() {
+			if err := ofs.RemoveImage(t.Context(), lastCommitted); err != nil {
 				t.Fatalf("cycle %d remove prior: %v", cycle, err)
 			}
 			if _, err := Mount(ofs, ocifs.LocalRef(lastCommitted)); err == nil {
@@ -59,7 +58,7 @@ func TestChurnSoak(t *testing.T) {
 		lastCommitted = committed.Digest()
 	}
 
-	if err := ofs.RemoveImage(t.Context(), lastCommitted.String()); err != nil {
+	if err := ofs.RemoveImage(t.Context(), lastCommitted); err != nil {
 		t.Fatal(err)
 	}
 	if err := ofs.RemoveRef(t.Context(), refStr); err != nil {

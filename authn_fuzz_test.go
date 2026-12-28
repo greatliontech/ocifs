@@ -14,25 +14,28 @@ func FuzzDockerConfigAndAuthKey(f *testing.F) {
 	f.Add([]byte(`{"auths":{"ghcr.io":{"auth":"not-base64!!!"}}}`), "ghcr.io/a/b", "  GHCR.IO/Org/Repo/  ")
 	f.Add([]byte(`{"auths":{"ghcr.io":{"auth":"bm9jb2xvbg=="}}}`), "ghcr.io/a/b", "docker.io")
 	f.Add([]byte(`{"auths":{"":{"username":"a"}," ":{"username":"b"}},"credHelpers":{"":"h1"," ":"h2"}}`), " ", "")
+	f.Add([]byte(`{"auths":{"https://ghcr.io/org//repo":{"username":"u","password":"p"}}}`), "https://ghcr.io/org//repo", "https:///v1/")
+	f.Add([]byte(`{"auths":{"r.io/team":{"username":"u","password":"p"}}}`), "r.io/team/../other", "r.io/team/..")
+	f.Add([]byte(`{"auths":{"r.io":{"username":"u","password":"p"}}}`), "r.io/ /", "/https://r.io")
+	f.Add([]byte(`{}`), "http://https://r.io", "http://https://r.io")
 	f.Add([]byte(`not json`), "", "")
 
 	f.Fuzz(func(t *testing.T, rawCfg []byte, targetStr, authKey string) {
 		norm := normalizeAuthKey(authKey)
-		// When the normalized key carries neither a scheme prefix,
-		// trailing slash, nor exposed outer whitespace, normalizing
-		// it again must be idempotent.
-		low := strings.ToLower(norm)
-		if strings.TrimSpace(norm) == norm &&
-			!strings.HasPrefix(low, "http://") &&
-			!strings.HasPrefix(low, "https://") &&
-			!strings.HasSuffix(norm, "/") {
-			if again := normalizeAuthKey(norm); again != norm {
-				t.Fatalf("normalizeAuthKey not idempotent on %q -> %q -> %q", authKey, norm, again)
+		if again := normalizeAuthKey(norm); again != norm {
+			t.Fatalf("normalizeAuthKey not idempotent on %q -> %q -> %q", authKey, norm, again)
+		}
+		normTarget := normalizeAuthKey(targetStr)
+		if again := normalizeAuthKey(normTarget); again != normTarget {
+			t.Fatalf("normalizeAuthKey not idempotent on target %q -> %q -> %q", targetStr, normTarget, again)
+		}
+		for _, k := range []string{norm, normTarget} {
+			if k != "" && (strings.Contains(k, "//") || strings.HasPrefix(k, "/") || strings.HasSuffix(k, "/")) {
+				t.Fatalf("normalizeAuthKey produced non-clean key %q", k)
 			}
 		}
 
-		res := testResource(targetStr)
-		prefixes := targetSegmentPrefixes(res)
+		prefixes := targetSegmentPrefixes(targetStr)
 
 		if len(rawCfg) > MaxAuthConfigBytes {
 			return
@@ -61,17 +64,13 @@ func FuzzDockerConfigAndAuthKey(f *testing.F) {
 		// determinism across repeated invocations.
 		cfgNoHelpers := &dockerConfigFile{Auths: cfg.Auths}
 		kc := &ocifsKeychain{}
-		r1, err1 := kc.resolveFromConfig(context.Background(), cfgNoHelpers, res)
-		r2, err2 := kc.resolveFromConfig(context.Background(), cfgNoHelpers, res)
+		r1, err1 := kc.resolveFromConfig(context.Background(), cfgNoHelpers, targetStr)
+		r2, err2 := kc.resolveFromConfig(context.Background(), cfgNoHelpers, targetStr)
 		if (err1 == nil) != (err2 == nil) {
 			t.Fatalf("resolveFromConfig error non-determinism: %v vs %v", err1, err2)
 		}
-		if err1 == nil {
-			ac1, _ := r1.Authorization()
-			ac2, _ := r2.Authorization()
-			if *ac1 != *ac2 {
-				t.Fatalf("resolveFromConfig auth non-determinism: %+v vs %+v", *ac1, *ac2)
-			}
+		if err1 == nil && r1 != r2 {
+			t.Fatalf("resolveFromConfig auth non-determinism: %+v vs %+v", r1, r2)
 		}
 	})
 }

@@ -11,8 +11,12 @@ zero filesystem-mount dependencies, and the nested `mount` module
 (`github.com/greatliontech/ocifs/mount`), providing live filesystem
 projection mounting, mount-report inspection, and the `ocifs`
 (`mount/cmd/ocifs`) and `ocifs-fskit` (`mount/cmd/ocifs-fskit`) CLIs.
-This spec pins the observable behavior of both surfaces. Go shapes
-(option names, signatures) live in the code and its doc comments.
+Both modules expose exclusively `ocifs`-owned domain representations
+for digests, platforms, references, image configurations, and
+registry authentication, with zero third-party registry client types
+in public signatures. This spec pins the observable behavior of both
+surfaces. Go shapes (option names, signatures) live in the code and
+its doc comments.
 
 ## Construction
 
@@ -148,7 +152,8 @@ them, and only those.
 **REQ-api-mount-id** (behavior): A caller-supplied mount id MUST be
 a single path element (no separators, not `.` or `..`) — anything
 else is rejected, so an id cannot place the mount directory outside
-the store's `mounts/` tier.
+the store's `mounts/` tier — while a live mount handle exposes its
+store-arbitrated mount identifier to the consumer.
 
 **REQ-api-extra-dirs** (behavior): Extra directories configured at
 construction MUST appear as directories in every mount — empty
@@ -396,7 +401,11 @@ container `/` (with an option to forbid symbolic links altogether),
 rejecting case-colliding paths by default (with an explicit opt-out),
 refusing host special files and concurrent file size changes, and
 compressing layers deterministically using gzip with zeroed header
-metadata by default, zstd, or uncompressed tar.
+metadata by default, zstd, or uncompressed tar; the resulting verified
+image index exposes its top-level digest, its sorted per-platform
+manifest descriptors, and deep-copied per-platform child image
+configurations looked up by child manifest digest while rejecting
+unknown or non-platform-child digests.
 
 **REQ-api-layout** (behavior): The library MUST support offline OCI
 image-layout directories: atomically staging and writing any verified
@@ -407,7 +416,9 @@ existing layout directory offline while refusing symbolic links
 anywhere in the layout tree, unwrapping a single-entry top-level
 wrapper index when present, and verifying index, child manifest,
 configuration, platform consistency and uniqueness, and layer blob
-SHA-256 digests.
+SHA-256 digests, yielding a verified image index whose per-platform
+child manifest descriptors and deep-copied child image configurations
+are inspectable by child manifest digest.
 
 **REQ-api-load** (behavior): The store MUST offer symmetric local
 image-index ingestion and export: ingesting a verified image index or

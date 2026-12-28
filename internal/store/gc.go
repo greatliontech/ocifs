@@ -17,6 +17,7 @@ import (
 	"github.com/greatliontech/pando"
 
 	"github.com/greatliontech/ocifs/internal/atomicfile"
+	"github.com/greatliontech/ocifs/internal/oci"
 )
 
 // Collection (docs/specs/store.md REQ-store-gc-roots/safe/collect):
@@ -42,7 +43,7 @@ type GCResult struct {
 	// keys), CollectedPaths removed files and directories outside
 	// the digest keyspaces (cached exports, export temporaries,
 	// mount state).
-	CollectedBlobs []v1.Hash
+	CollectedBlobs []oci.Digest
 	CollectedPaths []string
 	// ReclaimedMounts lists dead mount ids reclaimed.
 	ReclaimedMounts []string
@@ -192,7 +193,7 @@ func (s *Store) Collect(ctx context.Context, opts CollectOpts) (*GCResult, error
 		succeededKeys = append(succeededKeys, item.key())
 	}
 	if len(droppedOCI) > 0 {
-		dropSet := make(map[v1.Hash]struct{}, len(droppedOCI))
+		dropSet := make(map[oci.Digest]struct{}, len(droppedOCI))
 		for _, it := range droppedOCI {
 			dropSet[it.digest] = struct{}{}
 		}
@@ -268,7 +269,7 @@ type gcItem struct {
 	// digest items: tier is "oci" or "cas" or "layeridx" or
 	// "export". Path items: tier is "path", path set.
 	tier   string
-	digest v1.Hash
+	digest oci.Digest
 	path   string
 }
 
@@ -287,24 +288,24 @@ func (it gcItem) key() string {
 // and a read transaction should not create lock files).
 type markedMount struct {
 	id      string
-	image   v1.Hash
+	image   oci.Digest
 	foreign bool
 }
 
 // markedOp is an ops row awaiting the same treatment.
 type markedOp struct {
 	id      string
-	pins    []v1.Hash
+	pins    []oci.Digest
 	foreign bool
 }
 
-func snapshotRootRows(rtx *pando.Tx) (roots []v1.Hash, mountRows []markedMount, opRows []markedOp, err error) {
+func snapshotRootRows(rtx *pando.Tx) (roots []oci.Digest, mountRows []markedMount, opRows []markedOp, err error) {
 	refs, err := rtx.Tree(ksRefs)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	if err := walkTree(refs, func(_, v []byte) error {
-		if h, herr := v1.NewHash(string(v)); herr == nil {
+		if h, herr := oci.ParseDigest(string(v)); herr == nil {
 			roots = append(roots, h)
 		}
 		return nil
@@ -341,7 +342,7 @@ func snapshotRootRows(rtx *pando.Tx) (roots []v1.Hash, mountRows []markedMount, 
 		return nil, nil, nil, err
 	}
 	if err := walkTree(uppers, func(_, v []byte) error {
-		if h, herr := v1.NewHash(string(v)); herr == nil {
+		if h, herr := oci.ParseDigest(string(v)); herr == nil {
 			roots = append(roots, h)
 		}
 		return nil
@@ -364,7 +365,7 @@ func snapshotRootRows(rtx *pando.Tx) (roots []v1.Hash, mountRows []markedMount, 
 	return roots, mountRows, opRows, nil
 }
 
-func (s *Store) finishRootSet(roots []v1.Hash, mountRows []markedMount, opRows []markedOp) ([]v1.Hash, []string) {
+func (s *Store) finishRootSet(roots []oci.Digest, mountRows []markedMount, opRows []markedOp) ([]oci.Digest, []string) {
 	var foreignRows []string
 	// Liveness by held lock, judgeable for every row —
 	// foreign-version rows included (the lock has no format). A
@@ -401,12 +402,12 @@ func (s *Store) finishRootSet(roots []v1.Hash, mountRows []markedMount, opRows [
 	return roots, foreignRows
 }
 
-func (s *Store) rootSet(ctx context.Context) ([]v1.Hash, []string, error) {
+func (s *Store) rootSet(ctx context.Context) ([]oci.Digest, []string, error) {
 	if markHook != nil {
 		markHook()
 	}
 	var (
-		roots     []v1.Hash
+		roots     []oci.Digest
 		mountRows []markedMount
 		opRows    []markedOp
 	)
@@ -422,7 +423,7 @@ func (s *Store) rootSet(ctx context.Context) ([]v1.Hash, []string, error) {
 	return roots, foreignRows, nil
 }
 
-func (s *Store) rootSetTx(tx *pando.Tx) ([]v1.Hash, []string, error) {
+func (s *Store) rootSetTx(tx *pando.Tx) ([]oci.Digest, []string, error) {
 	if markHook != nil {
 		markHook()
 	}
@@ -434,12 +435,12 @@ func (s *Store) rootSetTx(tx *pando.Tx) ([]v1.Hash, []string, error) {
 	return roots, foreignRows, nil
 }
 
-func digestFromKey(k []byte) (v1.Hash, bool) {
+func digestFromKey(k []byte) (oci.Digest, bool) {
 	parts := strings.SplitN(string(k), "\x00", 2)
 	if len(parts) != 2 {
-		return v1.Hash{}, false
+		return oci.Digest{}, false
 	}
-	return v1.Hash{Algorithm: parts[0], Hex: parts[1]}, true
+	return oci.Digest{Algorithm: parts[0], Hex: parts[1]}, true
 }
 
 // reachableFrom walks the OCI graph: index → child manifests →
@@ -447,7 +448,7 @@ func digestFromKey(k []byte) (v1.Hash, bool) {
 // (REQ-store-gc-roots). Unreadable pieces terminate their branch —
 // what cannot be enumerated cannot mark, and self-heal territory
 // stays collectable only when unrooted.
-func (s *Store) reachableFrom(ctx context.Context, roots []v1.Hash) (map[string]bool, error) {
+func (s *Store) reachableFrom(ctx context.Context, roots []oci.Digest) (map[string]bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -462,10 +463,10 @@ func (s *Store) reachableFrom(ctx context.Context, roots []v1.Hash) (map[string]
 	return out, nil
 }
 
-func (s *Store) reachableFromTx(tx *pando.Tx, roots []v1.Hash) map[string]bool {
+func (s *Store) reachableFromTx(tx *pando.Tx, roots []oci.Digest) map[string]bool {
 	reachable := map[string]bool{}
-	var walk func(h v1.Hash)
-	walk = func(h v1.Hash) {
+	var walk func(h oci.Digest)
+	walk = func(h oci.Digest) {
 		key := h.Algorithm + "\x00" + h.Hex
 		if reachable["oci\x00"+key] {
 			return
@@ -492,7 +493,7 @@ func (s *Store) reachableFromTx(tx *pando.Tx, roots []v1.Hash) map[string]bool {
 			var idx v1.IndexManifest
 			if err := json.Unmarshal(raw, &idx); err == nil {
 				for _, d := range idx.Manifests {
-					walk(d.Digest)
+					walk(oci.FromV1Hash(d.Digest))
 				}
 			}
 			return
@@ -508,12 +509,12 @@ func (s *Store) reachableFromTx(tx *pando.Tx, roots []v1.Hash) map[string]bool {
 			lkey := ld.Digest.Algorithm + "\x00" + ld.Digest.Hex
 			reachable["oci\x00"+lkey] = true
 			reachable["layeridx\x00"+lkey] = true
-			l, err := layerIdxGetTx(tx, ld.Digest)
+			l, err := layerIdxGetTx(tx, oci.FromV1Hash(ld.Digest))
 			if err != nil {
 				continue
 			}
 			for i := range l {
-				if l[i].Digest != (v1.Hash{}) {
+				if !l[i].Digest.IsZero() {
 					reachable["cas\x00"+l[i].Digest.Algorithm+"\x00"+l[i].Digest.Hex] = true
 				}
 			}
@@ -532,7 +533,7 @@ func (s *Store) reachableFromTx(tx *pando.Tx, roots []v1.Hash) map[string]bool {
 func (s *Store) unreachableItems(ctx context.Context, reachable map[string]bool) ([]gcItem, error) {
 	var items []gcItem
 	// oci blobs.
-	if err := walkDigestTier(filepath.Join(s.path, "oci", "blobs"), func(h v1.Hash) {
+	if err := walkDigestTier(filepath.Join(s.path, "oci", "blobs"), func(h oci.Digest) {
 		if !reachable["oci\x00"+h.Algorithm+"\x00"+h.Hex] {
 			items = append(items, gcItem{tier: "oci", digest: h})
 		}
@@ -540,7 +541,7 @@ func (s *Store) unreachableItems(ctx context.Context, reachable map[string]bool)
 		return nil, err
 	}
 	// content CAS.
-	if err := walkDigestTier(filepath.Join(s.path, "blobs"), func(h v1.Hash) {
+	if err := walkDigestTier(filepath.Join(s.path, "blobs"), func(h oci.Digest) {
 		if !reachable["cas\x00"+h.Algorithm+"\x00"+h.Hex] {
 			items = append(items, gcItem{tier: "cas", digest: h})
 		}
@@ -563,7 +564,7 @@ func (s *Store) unreachableItems(ctx context.Context, reachable map[string]bool)
 					continue
 				}
 				p := filepath.Join(exportsRoot, a.Name(), e.Name())
-				h := v1.Hash{Algorithm: a.Name(), Hex: e.Name()}
+				h := oci.Digest{Algorithm: a.Name(), Hex: e.Name()}
 				if !reachable["export\x00"+h.Algorithm+"\x00"+h.Hex] {
 					// Keyed by path, judged by digest: the re-mark
 					// under the write grant reads the digest, so an
@@ -650,7 +651,7 @@ func (s *Store) unreachableItems(ctx context.Context, reachable map[string]bool)
 	return items, nil
 }
 
-func walkDigestTier(root string, fn func(v1.Hash)) error {
+func walkDigestTier(root string, fn func(oci.Digest)) error {
 	algos, err := os.ReadDir(root)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -665,7 +666,7 @@ func walkDigestTier(root string, fn func(v1.Hash)) error {
 		}
 		for _, e := range entries {
 			if !e.IsDir() && !strings.HasPrefix(e.Name(), ".") {
-				fn(v1.Hash{Algorithm: a.Name(), Hex: e.Name()})
+				fn(oci.Digest{Algorithm: a.Name(), Hex: e.Name()})
 			}
 		}
 	}
@@ -992,7 +993,7 @@ func (s *Store) condemn(ctx context.Context, sweepOp string, due []gcItem) ([]gc
 // condemnedByLiveSweep reports whether the digest is condemned by a
 // LIVE sweeper — the consult every unleased root-publishing write
 // runs (REQ-store-gc-safe).
-func (s *Store) condemnedByLiveSweep(_ context.Context, tx *pando.Tx, h v1.Hash) (bool, error) {
+func (s *Store) condemnedByLiveSweep(_ context.Context, tx *pando.Tx, h oci.Digest) (bool, error) {
 	gcks, err := tx.Tree(ksGC)
 	if err != nil {
 		return false, err
@@ -1378,7 +1379,7 @@ const ErrCondemned Error = "digest condemned by a live sweep; retry from acquisi
 // dropDescriptors removes every digest in drop from oci/index.json in a single
 // pass, skipping the rewrite and fsync when none of the deleted OCI blobs were
 // top-level descriptors listed in index.json.
-func (s *Store) dropDescriptors(drop map[v1.Hash]struct{}) error {
+func (s *Store) dropDescriptors(drop map[oci.Digest]struct{}) error {
 	if len(drop) == 0 {
 		return nil
 	}
@@ -1394,7 +1395,7 @@ func (s *Store) dropDescriptors(drop map[v1.Hash]struct{}) error {
 	origLen := len(idx.Manifests)
 	kept := idx.Manifests[:0]
 	for _, d := range idx.Manifests {
-		if _, rm := drop[d.Digest]; !rm {
+		if _, rm := drop[oci.FromV1Hash(d.Digest)]; !rm {
 			kept = append(kept, d)
 		}
 	}

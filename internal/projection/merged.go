@@ -4,7 +4,6 @@ package projection
 
 import (
 	"archive/tar"
-	"fmt"
 	"maps"
 	"os"
 	"slices"
@@ -12,9 +11,9 @@ import (
 	"strings"
 	"sync"
 
-	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"golang.org/x/sys/unix"
 
+	"github.com/greatliontech/ocifs/internal/oci"
 	"github.com/greatliontech/ocifs/internal/upper"
 )
 
@@ -72,7 +71,7 @@ func NewMerged(inner *Projection, upperRoot string) (*Merged, error) {
 	// not just assumed.
 	c := inner.Capabilities()
 	if c.Compare != nil || c.ValidName != nil || !c.Symlinks || !c.FIFOs || !c.Devices {
-		return nil, fmt.Errorf("merged projection requires an all-presenting byte-order envelope: %w", ErrNotSupported)
+		return nil, ErrNotSupported
 	}
 	m := &Merged{
 		inner:     inner,
@@ -298,9 +297,9 @@ func (n *Node) Xattrs() map[string]string {
 
 // ContentDigest returns a base-presented file's content-CAS key,
 // zero for upper-backed nodes, whose content is HostPath's.
-func (n *Node) ContentDigest() v1.Hash {
+func (n *Node) ContentDigest() oci.Digest {
 	if n.up != nil || n.view == nil {
-		return v1.Hash{}
+		return oci.Digest{}
 	}
 	return n.view.ContentDigest()
 }
@@ -431,14 +430,14 @@ func (m *Merged) materialize(p, name string, ue upper.Entry, idx *upperIndex, pi
 		}
 		f, err := openPin(ue.HostPath, pinKind)
 		if err != nil {
-			return nil, fmt.Errorf("pinning upper %q: %w", p, err)
+			return nil, err
 		}
 		pinFile = f
 		if f != nil {
 			var st unix.Stat_t
 			if err := unix.Fstat(int(f.Fd()), &st); err != nil {
 				f.Close()
-				return nil, fmt.Errorf("pinned upper %q: %w", p, err)
+				return nil, &os.PathError{Op: "fstat", Path: ue.HostPath, Err: err}
 			}
 			pinnedIno = st.Ino
 		}
@@ -486,7 +485,7 @@ func (m *Merged) presentedID(p string, ue upper.Entry, pinnedIno uint64, idx *up
 		ino = pinnedIno
 	}
 	if ino >= uint64(upperIDBase) {
-		return 0, nil, fmt.Errorf("upper inode %d for %q: %w", ino, p, ErrIdentityRange)
+		return 0, nil, ErrIdentityRange
 	}
 	return upperIDBase | ID(ino), nil, nil
 }
@@ -632,13 +631,13 @@ func (m *Merged) OpenDir(dir *Node) (*DirSnapshot, error) {
 					id = ve.ID()
 				} else {
 					if ue.Ino >= uint64(upperIDBase) {
-						return nil, fmt.Errorf("upper inode %d for %q: %w", ue.Ino, p, ErrIdentityRange)
+						return nil, ErrIdentityRange
 					}
 					id = upperIDBase | ID(ue.Ino)
 				}
 			} else {
 				if ue.Ino >= uint64(upperIDBase) {
-					return nil, fmt.Errorf("upper inode %d for %q: %w", ue.Ino, p, ErrIdentityRange)
+					return nil, ErrIdentityRange
 				}
 				id = upperIDBase | ID(ue.Ino)
 			}
@@ -660,7 +659,7 @@ func (m *Merged) OpenDir(dir *Node) (*DirSnapshot, error) {
 				id = ve.ID()
 			} else {
 				if ue.Ino >= uint64(upperIDBase) {
-					return nil, fmt.Errorf("upper inode %d for %q: %w", ue.Ino, p, ErrIdentityRange)
+					return nil, ErrIdentityRange
 				}
 				id = upperIDBase | ID(ue.Ino)
 			}

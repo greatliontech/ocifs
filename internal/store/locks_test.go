@@ -11,9 +11,10 @@ import (
 	"testing"
 	"time"
 
-	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/greatliontech/oslock"
 	"github.com/greatliontech/pando"
+
+	"github.com/greatliontech/ocifs/internal/oci"
 )
 
 // assertLocksTierEmpty fails on any locks-tier entry: claim files
@@ -38,7 +39,7 @@ func assertLocksTierEmpty(t *testing.T, dir string) {
 // retires its own file — at most a deferred probe leftover remains.
 func TestLocksTierCreatedAtInit(t *testing.T) {
 	dir := scratchDir(t)
-	s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	s, err := NewStore(Config{Path: dir, PullPolicy: PullNever})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,7 +56,7 @@ func TestClaimLockPaths(t *testing.T) {
 		"/store/locks/mount-m1":              s.mountLockPath("m1"),
 		"/store/locks/upper-u1":              s.upperLockPath("u1"),
 		"/store/locks/op-op-x":               s.opLockPath("op-x"),
-		"/store/locks/export-sha256-deadbee": s.exportLockPath(v1.Hash{Algorithm: "sha256", Hex: "deadbee"}),
+		"/store/locks/export-sha256-deadbee": s.exportLockPath(oci.Digest{Algorithm: "sha256", Hex: "deadbee"}),
 		"/store/locks/ingest":                s.ingestLockPath(),
 		"/store/locks":                       s.locksDir(),
 	} {
@@ -161,7 +162,7 @@ func TestInitRefusesUnsoundLocking(t *testing.T) {
 	orig := newStoreProbe
 	newStoreProbe = func(string) error { return ErrLockingUnsound }
 	defer func() { newStoreProbe = orig }()
-	_, err := NewStore(Config{Path: scratchDir(t), Auth: anonKeychain{}, PullPolicy: PullNever})
+	_, err := NewStore(Config{Path: scratchDir(t), PullPolicy: PullNever})
 	if !errors.Is(err, ErrLockingUnsound) {
 		t.Fatalf("unsound filesystem adopted: %v", err)
 	}
@@ -203,7 +204,7 @@ func TestProbePathsUnique(t *testing.T) {
 // reclamation deferral shape).
 func TestLockTierSweep(t *testing.T) {
 	dir := scratchDir(t)
-	s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	s, err := NewStore(Config{Path: dir, PullPolicy: PullNever})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -212,8 +213,8 @@ func TestLockTierSweep(t *testing.T) {
 
 	// Stranded, residue-free files: acquire-then-close leaves the
 	// unheld file a crash or refused registration would.
-	strandedExport := s.exportLockPath(v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("aa", 32)})
-	heldExportPath := s.exportLockPath(v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("bb", 32)})
+	strandedExport := s.exportLockPath(oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("aa", 32)})
+	heldExportPath := s.exportLockPath(oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("bb", 32)})
 	for _, p := range []string{s.mountLockPath("gone"), s.upperLockPath("gone"), strandedExport, filepath.Join(s.locksDir(), "probe-stranded")} {
 		l, err := oslock.TryAcquire(p)
 		if err != nil {
@@ -222,7 +223,7 @@ func TestLockTierSweep(t *testing.T) {
 		l.Close()
 	}
 	// A mount file whose ROW survives: the deferral shape — kept.
-	img := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("f0", 32)}
+	img := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("f0", 32)}
 	if err := s.bk.MountPut(ctx, "deferred", newMountRecord(img, "", "/d")); err != nil {
 		t.Fatal(err)
 	}
@@ -314,12 +315,12 @@ func TestProbesDoNotCrossTrip(t *testing.T) {
 // TestRemovalRefusedWhileServed; this test owns the ordering.)
 func TestDeregisterHoldsClaimUntilRowGone(t *testing.T) {
 	dir := scratchDir(t)
-	s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	s, err := NewStore(Config{Path: dir, PullPolicy: PullNever})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { s.Close() })
-	h := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("ee", 32)}
+	h := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("ee", 32)}
 	claim, err := s.RegisterMountRecordArbitrated(context.Background(), "clean", h, "", "/m", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -364,7 +365,7 @@ func requireRetired(t *testing.T, path string) {
 func TestClaimUpperRejectsInvalidIDs(t *testing.T) {
 	outer := scratchDir(t)
 	dir := filepath.Join(outer, "store")
-	s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	s, err := NewStore(Config{Path: dir, PullPolicy: PullNever})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -399,10 +400,10 @@ func TestClaimUpperRejectsInvalidIDs(t *testing.T) {
 }
 
 func TestImageConfigFileDeepCopy(t *testing.T) {
-	img := &Image{conf: &v1.ConfigFile{
+	img := &Image{conf: &oci.ConfigFile{
 		OS:           "linux",
 		Architecture: "amd64",
-		Config:       v1.Config{Entrypoint: []string{"/bin/plugin"}},
+		Config:       oci.RuntimeConfig{Entrypoint: []string{"/bin/plugin"}},
 	}}
 	got := img.ConfigFile()
 	got.OS = "windows"
@@ -417,14 +418,14 @@ func TestImageConfigFileDeepCopy(t *testing.T) {
 	}
 }
 
-func (i *Image) safeNilConfig() *v1.ConfigFile {
+func (i *Image) safeNilConfig() *oci.ConfigFile {
 	var empty Image
 	return empty.ConfigFile()
 }
 
 func TestClaimMountAndNewMountStateLivenessOrder(t *testing.T) {
 	dir := scratchDir(t)
-	s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: PullNever})
+	s, err := NewStore(Config{Path: dir, PullPolicy: PullNever})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -11,11 +11,11 @@ import (
 	"path/filepath"
 	"testing"
 
-	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/hanwen/go-fuse/v2/fuse"
 	"pgregory.net/rapid"
 
 	"github.com/greatliontech/ocifs/internal/layer"
+	"github.com/greatliontech/ocifs/internal/oci"
 	"github.com/greatliontech/ocifs/internal/projection"
 	"github.com/greatliontech/ocifs/internal/scratchtest"
 )
@@ -30,7 +30,7 @@ func TestPropertyReadEqualsBlobBytes(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		content := rapid.SliceOfN(rapid.Byte(), 0, 64).Draw(rt, "content")
 		sum := sha256.Sum256(content)
-		digest := v1.Hash{Algorithm: "sha256", Hex: hex.EncodeToString(sum[:])}
+		digest := oci.Digest{Algorithm: "sha256", Hex: hex.EncodeToString(sum[:])}
 		blobPath := filepath.Join(dir, digest.Hex)
 		if err := os.WriteFile(blobPath, content, 0o644); err != nil {
 			rt.Fatal(err)
@@ -46,7 +46,7 @@ func TestPropertyReadEqualsBlobBytes(t *testing.T) {
 		if err != nil {
 			rt.Fatal(err)
 		}
-		root := New(p, func(v1.Hash) string { return blobPath }).(*node)
+		root := New(p, func(oci.Digest) string { return blobPath }).(*node)
 		entry, ok := p.Lookup(p.Root(), "f")
 		if !ok {
 			rt.Fatal("f not projected")

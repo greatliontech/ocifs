@@ -18,7 +18,6 @@ import (
 
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/registry"
-	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/empty"
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
@@ -34,7 +33,7 @@ import (
 func TestWriteGCResultFormatsAllFieldsAndSanitizesNUL(t *testing.T) {
 	var buf bytes.Buffer
 	writeGCResult(&buf, &ocifs.GCResult{
-		CollectedBlobs:     []v1.Hash{{Algorithm: "sha256", Hex: "abcd"}},
+		CollectedBlobs:     []ocifs.Digest{{Algorithm: "sha256", Hex: "abcd"}},
 		CollectedPaths:     []string{"/store/exports/sha256/abcd"},
 		ReclaimedMounts:    []string{"dead-mnt"},
 		ForeignVersionRows: []string{"foreign-op"},

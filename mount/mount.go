@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"sync"
 
-	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/greatliontech/ocifs"
 	"github.com/greatliontech/ocifs/internal/projection"
 	"github.com/greatliontech/ocifs/internal/store"
@@ -58,7 +57,7 @@ type ImageMount struct {
 	mountPoint string
 	id         string
 	ctx        context.Context
-	platform   *v1.Platform
+	platform   *ocifs.Platform
 	upperDir   string
 	upperName  string
 	// upperRoot is the resolved upper the mount serves ("" for a
@@ -74,12 +73,28 @@ type ImageMount struct {
 	deregistered bool
 }
 
+// ID returns the mount's store-arbitrated identifier, or "" for a nil receiver.
+func (im *ImageMount) ID() string {
+	if im == nil {
+		return ""
+	}
+	return im.id
+}
+
 // Digest returns the materialized child manifest digest served by the mount.
-func (im *ImageMount) Digest() v1.Hash {
+func (im *ImageMount) Digest() ocifs.Digest {
+	if im == nil || im.img == nil {
+		return ocifs.Digest{}
+	}
 	return im.img.Hash()
 }
 
-func (im *ImageMount) ConfigFile() *v1.ConfigFile {
+// ConfigFile returns a deep-copied snapshot of the mounted image's OCI
+// configuration.
+func (im *ImageMount) ConfigFile() *ocifs.ConfigFile {
+	if im == nil || im.img == nil {
+		return nil
+	}
 	return im.img.ConfigFile()
 }
 
@@ -137,7 +152,7 @@ type mountSettings struct {
 	mountPoint string
 	id         string
 	ctx        context.Context
-	platform   *v1.Platform
+	platform   *ocifs.Platform
 	upperDir   string
 	upperName  string
 }
@@ -165,7 +180,7 @@ func WithContext(ctx context.Context) Option {
 
 // WithPlatform mounts an explicit platform. Selection semantics
 // match ocifs.PullWithPlatform.
-func WithPlatform(p v1.Platform) Option {
+func WithPlatform(p ocifs.Platform) Option {
 	return func(s *mountSettings) {
 		s.platform = &p
 	}

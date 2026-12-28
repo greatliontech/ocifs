@@ -15,11 +15,11 @@ import (
 	"time"
 	"weak"
 
-	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/hanwen/go-fuse/v2/fs"
 	"github.com/hanwen/go-fuse/v2/fuse"
 	"golang.org/x/sys/unix"
 
+	"github.com/greatliontech/ocifs/internal/oci"
 	"github.com/greatliontech/ocifs/internal/projection"
 	"github.com/greatliontech/ocifs/internal/upper"
 )
@@ -29,7 +29,7 @@ import (
 // route through the provider's write engine, and handles opened
 // before a copy-up observe the copied-up object afterwards — one
 // logical object, whatever its storage (REQ-writable-copyup).
-func NewWritable(m *projection.Merged, blobPath func(v1.Hash) string) fs.InodeEmbedder {
+func NewWritable(m *projection.Merged, blobPath func(oci.Digest) string) fs.InodeEmbedder {
 	return &wnode{
 		s: &wshared{
 			m:        m,
@@ -42,7 +42,7 @@ func NewWritable(m *projection.Merged, blobPath func(v1.Hash) string) fs.InodeEm
 
 type wshared struct {
 	m        *projection.Merged
-	blobPath func(v1.Hash) string
+	blobPath func(oci.Digest) string
 
 	// mu is a leaf lock protecting nodes (never acquires any other lock).
 	// Weak pointers avoid retaining a wnode discarded by go-fuse's addNewNode

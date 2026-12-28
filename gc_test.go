@@ -13,8 +13,9 @@ import (
 
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/registry"
-	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+
+	"github.com/greatliontech/ocifs/internal/oci"
 	"github.com/greatliontech/ocifs/internal/scratchtest"
 )
 
@@ -38,13 +39,13 @@ func TestHoldKeepsTheExportThroughEmptying(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	amd64 := v1.Platform{OS: "linux", Architecture: "amd64"}
+	amd64 := Platform{OS: "linux", Architecture: "amd64"}
 	refStr := u.Host + "/test/hold:v1"
 	ref, err := name.ParseReference(refStr)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := remote.Write(ref, testPlatformImage(t, amd64, "held", "ok")); err != nil {
+	if err := remote.Write(ref, testPlatformImage(t, oci.ToV1Platform(amd64), "held", "ok")); err != nil {
 		t.Fatal(err)
 	}
 	scratch := scratchtest.In(t, filepath.Join(".scratch", "ocifs-hold"))
@@ -71,7 +72,7 @@ func TestHoldKeepsTheExportThroughEmptying(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(kept) != 1 || kept[0] != img.Digest().String() {
+	if len(kept) != 1 || kept[0] != img.Digest() {
 		t.Fatalf("kept = %v, want the held image", kept)
 	}
 	if _, err := ofs.GC(t.Context(), GCIgnoreGrace()); err != nil {

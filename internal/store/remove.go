@@ -12,6 +12,8 @@ import (
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/greatliontech/oslock"
 	"github.com/greatliontech/pando"
+
+	"github.com/greatliontech/ocifs/internal/oci"
 )
 
 // Removal severs roots (api.md REQ-api-remove): content becomes
@@ -21,7 +23,11 @@ import (
 // row, not the remote. A missing row is not an error: the root is
 // equally severed.
 func (s *Store) RemoveRef(ctx context.Context, refStr string) error {
-	ref, err := parseStoreReference(refStr)
+	parsed, err := oci.ParseStoreReference(refStr)
+	if err != nil {
+		return err
+	}
+	ref, err := oci.ToGGCRReference(parsed)
 	if err != nil {
 		return err
 	}
@@ -46,7 +52,7 @@ func (s *Store) RemoveRef(ctx context.Context, refStr string) error {
 // claim's, by try-lock, non-blocking inside the write transaction
 // (held-lock liveness ordering). Undecided is never read as dead.
 type liveMounts struct {
-	served  map[v1.Hash][]string
+	served  map[oci.Digest][]string
 	foreign []string
 }
 
@@ -56,8 +62,8 @@ type liveMounts struct {
 // cannot read pins what it cannot report. Collection halts visibly
 // under it (REQ-store-bookkeeping), which is where it is reported.
 // Liveness is the claim's, judged as for mounts.
-func (s *Store) liveOpPins(tx *pando.Tx) (map[v1.Hash]bool, error) {
-	pinned := map[v1.Hash]bool{}
+func (s *Store) liveOpPins(tx *pando.Tx) (map[oci.Digest]bool, error) {
+	pinned := map[oci.Digest]bool{}
 	ops, err := tx.Tree(ksOps)
 	if err != nil {
 		return nil, err
@@ -78,7 +84,7 @@ func (s *Store) liveOpPins(tx *pando.Tx) (map[v1.Hash]bool, error) {
 }
 
 func (s *Store) liveMounts(tx *pando.Tx) (liveMounts, error) {
-	live := liveMounts{served: map[v1.Hash][]string{}}
+	live := liveMounts{served: map[oci.Digest][]string{}}
 	mounts, err := tx.Tree(ksMounts)
 	if err != nil {
 		return live, err
@@ -103,8 +109,8 @@ func (s *Store) liveMounts(tx *pando.Tx) (liveMounts, error) {
 
 // localImageChildren returns h together with any child manifest digests
 // named by h when h is a retained OCI Image Index.
-func (s *Store) localImageChildren(h v1.Hash) []v1.Hash {
-	out := []v1.Hash{h}
+func (s *Store) localImageChildren(h oci.Digest) []oci.Digest {
+	out := []oci.Digest{h}
 	raw, err := os.ReadFile(s.ociBlobPath(h))
 	if err != nil {
 		return out
@@ -118,8 +124,9 @@ func (s *Store) localImageChildren(h v1.Hash) []v1.Hash {
 		return out
 	}
 	for _, d := range im.Manifests {
-		if d.Digest != (v1.Hash{}) && !slices.Contains(out, d.Digest) {
-			out = append(out, d.Digest)
+		cd := oci.FromV1Hash(d.Digest)
+		if !cd.IsZero() && !slices.Contains(out, cd) {
+			out = append(out, cd)
 		}
 	}
 	return out
@@ -129,7 +136,7 @@ func (s *Store) localImageChildren(h v1.Hash) []v1.Hash {
 // digest a live mount serves (directly or through a platform-selected
 // child of a local index) is refused, as is one a live mount row this
 // version cannot read may serve.
-func (s *Store) RemoveImage(ctx context.Context, manifest v1.Hash) error {
+func (s *Store) RemoveImage(ctx context.Context, manifest oci.Digest) error {
 	err := s.bk.db.Update(ctx, func(tx *pando.Tx) error {
 		live, err := s.liveMounts(tx)
 		if err != nil {
@@ -167,7 +174,7 @@ func (s *Store) RemoveImage(ctx context.Context, manifest v1.Hash) error {
 		var stale [][]byte
 		if err := walkTree(refs, func(k, v []byte) error {
 			reg, _, ok := strings.Cut(string(k), "\x00")
-			if ok && IsLocalRegistry(reg) && relatedStrs[string(v)] {
+			if ok && oci.IsLocalRegistry(reg) && relatedStrs[string(v)] {
 				stale = append(stale, append([]byte(nil), k...))
 			}
 			return nil
@@ -257,10 +264,10 @@ func (s *Store) RemoveUpper(ctx context.Context, upperName string) error {
 // row or its operation regardless, so severing its reference changes
 // no reachability while the root lives. Named uppers keep their base
 // bindings: they are the explicit act's to remove.
-func (s *Store) RemoveAll(ctx context.Context) ([]v1.Hash, error) {
-	var kept []v1.Hash
+func (s *Store) RemoveAll(ctx context.Context) ([]oci.Digest, error) {
+	kept := []oci.Digest{}
 	err := s.bk.db.Update(ctx, func(tx *pando.Tx) error {
-		kept = nil
+		kept = []oci.Digest{}
 		live, err := s.liveMounts(tx)
 		if err != nil {
 			return err
@@ -291,7 +298,7 @@ func (s *Store) RemoveAll(ctx context.Context) ([]v1.Hash, error) {
 				kept = append(kept, h)
 				return nil
 			}
-			var servedChildren []v1.Hash
+			var servedChildren []oci.Digest
 			for _, c := range s.localImageChildren(h) {
 				if c != h && len(live.served[c]) > 0 {
 					servedChildren = append(servedChildren, c)
@@ -320,7 +327,7 @@ func (s *Store) RemoveAll(ctx context.Context) ([]v1.Hash, error) {
 				kept = append(kept, h)
 			}
 		}
-		slices.SortFunc(kept, func(a, b v1.Hash) int { return strings.Compare(a.String(), b.String()) })
+		slices.SortFunc(kept, func(a, b oci.Digest) int { return strings.Compare(a.String(), b.String()) })
 		return nil
 	})
 	if err != nil {

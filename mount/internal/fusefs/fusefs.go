@@ -19,10 +19,10 @@ import (
 	"syscall"
 	"time"
 
-	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/hanwen/go-fuse/v2/fs"
 	"github.com/hanwen/go-fuse/v2/fuse"
 
+	"github.com/greatliontech/ocifs/internal/oci"
 	"github.com/greatliontech/ocifs/internal/projection"
 	"github.com/greatliontech/ocifs/internal/upper"
 )
@@ -42,13 +42,13 @@ func RootStableAttr() *fs.StableAttr {
 
 // New builds the FUSE root node for a projection. blobPath resolves
 // a regular-file entry's content digest to its on-disk CAS blob.
-func New(p *projection.Projection, blobPath func(v1.Hash) string) fs.InodeEmbedder {
+func New(p *projection.Projection, blobPath func(oci.Digest) string) fs.InodeEmbedder {
 	return &node{s: &shared{p: p, blobPath: blobPath}, e: p.Root()}
 }
 
 type shared struct {
 	p        *projection.Projection
-	blobPath func(v1.Hash) string
+	blobPath func(oci.Digest) string
 }
 
 // node serves one projected entry. All state lives in the immutable

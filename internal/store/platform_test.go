@@ -17,21 +17,23 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/empty"
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+
+	"github.com/greatliontech/ocifs/internal/oci"
 )
 
 // --- multi-platform fixtures and transport seams ---
 
 var (
-	linuxAMD64   = v1.Platform{OS: "linux", Architecture: "amd64"}
-	linuxARM64   = v1.Platform{OS: "linux", Architecture: "arm64"}
-	linuxARM64v8 = v1.Platform{OS: "linux", Architecture: "arm64", Variant: "v8"}
+	linuxAMD64   = oci.Platform{OS: "linux", Architecture: "amd64"}
+	linuxARM64   = oci.Platform{OS: "linux", Architecture: "arm64"}
+	linuxARM64v8 = oci.Platform{OS: "linux", Architecture: "arm64", Variant: "v8"}
 )
 
-func pp(p v1.Platform) *v1.Platform { return &p }
+func pp(p oci.Platform) *oci.Platform { return &p }
 
 // imageWithPlatform stamps the image's config with a platform, for
 // direct-manifest platform checks.
-func imageWithPlatform(t *testing.T, p v1.Platform, layers ...v1.Layer) v1.Image {
+func imageWithPlatform(t *testing.T, p oci.Platform, layers ...v1.Layer) v1.Image {
 	t.Helper()
 	img := makeImage(t, layers...)
 	cf, err := img.ConfigFile()
@@ -51,7 +53,7 @@ func imageWithPlatform(t *testing.T, p v1.Platform, layers ...v1.Layer) v1.Image
 }
 
 type platformImage struct {
-	plat v1.Platform
+	plat oci.Platform
 	img  v1.Image
 }
 
@@ -59,7 +61,7 @@ func makeIndex(t *testing.T, children ...platformImage) v1.ImageIndex {
 	t.Helper()
 	adds := make([]mutate.IndexAddendum, len(children))
 	for i, c := range children {
-		p := c.plat
+		p := oci.ToV1Platform(c.plat)
 		adds[i] = mutate.IndexAddendum{Add: c.img, Descriptor: v1.Descriptor{Platform: &p}}
 	}
 	return mutate.AppendManifests(empty.Index, adds...)
@@ -76,18 +78,18 @@ func pushIndex(t *testing.T, rt http.RoundTripper, refStr string, idx v1.ImageIn
 	}
 }
 
-func mustDigest(t *testing.T, d interface{ Digest() (v1.Hash, error) }) v1.Hash {
+func mustDigest(t *testing.T, d interface{ Digest() (v1.Hash, error) }) oci.Digest {
 	t.Helper()
 	h, err := d.Digest()
 	if err != nil {
 		t.Fatal(err)
 	}
-	return h
+	return oci.FromV1Hash(h)
 }
 
-func newStoreAt(t *testing.T, dir string, policy PullPolicy, platform v1.Platform, rt http.RoundTripper) *Store {
+func newStoreAt(t *testing.T, dir string, policy PullPolicy, platform oci.Platform, rt http.RoundTripper) *Store {
 	t.Helper()
-	s, err := NewStore(Config{Path: dir, Auth: anonKeychain{}, PullPolicy: policy, DefaultPlatform: platform, Transport: rt})
+	s, err := NewStore(Config{Path: dir, PullPolicy: policy, DefaultPlatform: platform, Transport: rt})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,10 +166,10 @@ func TestIndexPullServesHostDefaultChild(t *testing.T) {
 	reg := newTestRegistry()
 	host := hostPlatform()
 	hostImg := imageWithPlatform(t, host, newRawLayer(t, tarBytes(t, tfile("plat", "host"))))
-	otherImg := imageWithPlatform(t, v1.Platform{OS: "plan9", Architecture: "mips"}, newRawLayer(t, tarBytes(t, tfile("plat", "other"))))
+	otherImg := imageWithPlatform(t, oci.Platform{OS: "plan9", Architecture: "mips"}, newRawLayer(t, tarBytes(t, tfile("plat", "other"))))
 	idx := makeIndex(t,
 		platformImage{host, hostImg},
-		platformImage{v1.Platform{OS: "plan9", Architecture: "mips"}, otherImg},
+		platformImage{oci.Platform{OS: "plan9", Architecture: "mips"}, otherImg},
 	)
 	refStr := testHost + "/test/hostdefault:v1"
 	pushIndex(t, reg, refStr, idx)
@@ -201,7 +203,7 @@ func TestIndexPullServesHostDefaultChild(t *testing.T) {
 
 	// oci/ retains the index itself alongside the selected child; the
 	// unselected child is not fetched.
-	for _, h := range []v1.Hash{idxDigest, hostChild} {
+	for _, h := range []oci.Digest{idxDigest, hostChild} {
 		if _, err := os.Stat(filepath.Join(dir, "oci", "blobs", h.Algorithm, h.Hex)); err != nil {
 			t.Fatalf("top-level retention: %s missing from oci/: %v", h, err)
 		}
@@ -245,12 +247,12 @@ func TestExplicitPlatformStrict(t *testing.T) {
 		t.Fatalf("wrong child selected")
 	}
 
-	if _, err := s.Image(context.Background(), refStr, pp(v1.Platform{OS: "linux", Architecture: "riscv64"})); err == nil {
+	if _, err := s.Image(context.Background(), refStr, pp(oci.Platform{OS: "linux", Architecture: "riscv64"})); err == nil {
 		t.Fatal("absent platform served (fallback?)")
 	} else if !strings.Contains(err.Error(), "no manifest for platform") {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if _, err := s.Image(context.Background(), refStr, pp(v1.Platform{OS: "windows", Architecture: "amd64"})); err == nil {
+	if _, err := s.Image(context.Background(), refStr, pp(oci.Platform{OS: "windows", Architecture: "amd64"})); err == nil {
 		t.Fatal("absent os served")
 	}
 }
@@ -395,7 +397,7 @@ func TestSecondPlatformPulledByDigestThroughCachedIndex(t *testing.T) {
 	// Both platforms now serve fully offline from one cached
 	// resolution.
 	s.transport = cutTransport(t)
-	for _, p := range []v1.Platform{linuxAMD64, linuxARM64v8} {
+	for _, p := range []oci.Platform{linuxAMD64, linuxARM64v8} {
 		if _, err := s.Image(context.Background(), refStr, pp(p)); err != nil {
 			t.Fatalf("offline serve of %s: %v", p.String(), err)
 		}
@@ -676,7 +678,7 @@ func TestPullThroughUnderNeverFailsNamingBlob(t *testing.T) {
 	}
 	deleteLayerIdxRow(t, dir, ld)
 
-	never := newStoreAt(t, dir, PullNever, v1.Platform{}, cutTransport(t))
+	never := newStoreAt(t, dir, PullNever, oci.Platform{}, cutTransport(t))
 	_, err := never.Image(context.Background(), refStr, nil)
 	if err == nil {
 		t.Fatal("served with a missing oci/ blob under Never")
@@ -760,13 +762,13 @@ func TestDigestlessIndexChildRejected(t *testing.T) {
 func TestFallbackPlatform(t *testing.T) {
 	for _, tc := range []struct {
 		goos, goarch string
-		want         v1.Platform
+		want         oci.Platform
 	}{
-		{"linux", "amd64", v1.Platform{OS: "linux", Architecture: "amd64"}},
-		{"linux", "arm64", v1.Platform{OS: "linux", Architecture: "arm64"}},
-		{"windows", "amd64", v1.Platform{OS: "windows", Architecture: "amd64"}},
-		{"darwin", "arm64", v1.Platform{OS: "linux", Architecture: "arm64"}},
-		{"darwin", "amd64", v1.Platform{OS: "linux", Architecture: "amd64"}},
+		{"linux", "amd64", oci.Platform{OS: "linux", Architecture: "amd64"}},
+		{"linux", "arm64", oci.Platform{OS: "linux", Architecture: "arm64"}},
+		{"windows", "amd64", oci.Platform{OS: "windows", Architecture: "amd64"}},
+		{"darwin", "arm64", oci.Platform{OS: "linux", Architecture: "arm64"}},
+		{"darwin", "amd64", oci.Platform{OS: "linux", Architecture: "amd64"}},
 	} {
 		if got := fallbackPlatform(tc.goos, tc.goarch, func() string { return "" }); !got.Equals(tc.want) {
 			t.Fatalf("fallbackPlatform(%s, %s) = %s, want %s", tc.goos, tc.goarch, got.String(), tc.want.String())

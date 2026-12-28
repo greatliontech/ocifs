@@ -11,9 +11,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/google/go-containerregistry/pkg/name"
 	"golang.org/x/sys/unix"
 
+	"github.com/greatliontech/ocifs"
 	"github.com/greatliontech/ocifs/internal/layer"
 	"github.com/greatliontech/ocifs/internal/store"
 )
@@ -28,11 +28,11 @@ func platformResolveUpper(im *ImageMount, _ *store.Image) error {
 }
 
 func platformMount(im *ImageMount, imgRef string, img *store.Image, _ *layer.View, _, stateDir, mountPoint, _ string) (mountServer, error) {
-	ref, err := name.ParseReference(imgRef)
+	ref, err := ocifs.ParseStoreReference(imgRef)
 	if err != nil {
 		return nil, err
 	}
-	digestRef := ref.Context().Name() + "@" + img.Hash().String()
+	digestRef := ref.RepositoryName() + "@" + img.Hash().String()
 
 	opts := []string{
 		"image=" + url.QueryEscape(digestRef),

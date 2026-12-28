@@ -7,9 +7,8 @@ import (
 	"testing"
 	"time"
 
-	v1 "github.com/google/go-containerregistry/pkg/v1"
-
 	"github.com/greatliontech/ocifs/internal/layer"
+	"github.com/greatliontech/ocifs/internal/oci"
 )
 
 func makeBenchView(dirs, filesPerDir int) *layer.View {
@@ -39,7 +38,7 @@ func makeBenchView(dirs, filesPerDir int) *layer.View {
 					Size:     1024,
 					ModTime:  ts,
 				},
-				Digest: v1.Hash{Algorithm: "sha256", Hex: fmt.Sprintf("%064x", seq)},
+				Digest: oci.Digest{Algorithm: "sha256", Hex: fmt.Sprintf("%064x", seq)},
 			})
 		}
 	}

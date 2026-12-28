@@ -11,9 +11,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	v1 "github.com/google/go-containerregistry/pkg/v1"
 	projfs "github.com/greatliontech/projfs-go"
 
+	"github.com/greatliontech/ocifs/internal/oci"
 	"github.com/greatliontech/ocifs/internal/projection"
 )
 
@@ -71,7 +71,7 @@ func (probeProvider) GetFileData(projfs.FileContext, uint64, uint32) error {
 // per-enumID cursor table and the residual-bearing report copy.
 type provider struct {
 	p        *projection.Projection
-	blobPath func(v1.Hash) string
+	blobPath func(oci.Digest) string
 	symlinks bool
 
 	instp *atomic.Pointer[projfs.Instance]

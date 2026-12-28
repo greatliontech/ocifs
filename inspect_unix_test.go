@@ -10,13 +10,11 @@ import (
 	"testing"
 	"time"
 
-	v1 "github.com/google/go-containerregistry/pkg/v1"
-
 	"github.com/greatliontech/ocifs/internal/scratchtest"
 	"github.com/greatliontech/ocifs/internal/store"
 )
 
-// Pillar 4: End-to-end inspection across Load, Commit (single-manifest local
+// End-to-end inspection across Load, Commit (single-manifest local
 // image), named upper lifecycle, RemoveRef, RemoveUpper, and RemoveImage.
 func TestInspectLoadCommitAndRemovalLifecycle(t *testing.T) {
 	scratch := scratchtest.In(t, filepath.Join(".scratch", "ocifs-inspect-lifecycle"))
@@ -26,8 +24,8 @@ func TestInspectLoadCommitAndRemovalLifecycle(t *testing.T) {
 	writeTree(t, treeBase, map[string]string{"etc/hello": "v1"}, 0o644, time.Unix(0, 0))
 	built, err := BuildIndex(ctx, BuildSpec{
 		Config: ImageConfig{Entrypoint: []string{"/bin/sh"}},
-		Platforms: map[string]PlatformSpec{
-			"linux/amd64": {Layers: []LayerSource{{Dir: treeBase}}},
+		Platforms: map[Platform]PlatformSpec{
+			{OS: "linux", Architecture: "amd64"}: {Layers: []LayerSource{{Dir: treeBase}}},
 		},
 	})
 	if err != nil {
@@ -40,7 +38,7 @@ func TestInspectLoadCommitAndRemovalLifecycle(t *testing.T) {
 
 	ofs, err := New(
 		WithWorkDir(filepath.Join(scratch, "work")),
-		WithDefaultPlatform(v1.Platform{OS: "linux", Architecture: "amd64"}),
+		WithDefaultPlatform(Platform{OS: "linux", Architecture: "amd64"}),
 		WithAutoGC(false),
 	)
 	if err != nil {
@@ -75,8 +73,8 @@ func TestInspectLoadCommitAndRemovalLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Refs: %v", err)
 	}
-	wantRefDigests := []v1.Hash{loadedDigest, committedImg.Digest()}
-	slices.SortFunc(wantRefDigests, func(a, b v1.Hash) int {
+	wantRefDigests := []Digest{loadedDigest, committedImg.Digest()}
+	slices.SortFunc(wantRefDigests, func(a, b Digest) int {
 		if a.String() < b.String() {
 			return -1
 		}
@@ -118,7 +116,7 @@ func TestInspectLoadCommitAndRemovalLifecycle(t *testing.T) {
 		if rec.Digest != loadedDigest && rec.Digest != committedImg.Digest() {
 			t.Fatalf("unexpected LocalImageRecord: %+v", rec)
 		}
-		if len(rec.Platforms) != 1 || rec.Platforms[0].Platform != "linux/amd64" {
+		if len(rec.Platforms) != 1 || rec.Platforms[0].Platform != (Platform{OS: "linux", Architecture: "amd64"}) {
 			t.Fatalf("LocalImageRecord(%s).Platforms = %+v, want [linux/amd64]", rec.Digest, rec.Platforms)
 		}
 	}
@@ -143,10 +141,10 @@ func TestInspectLoadCommitAndRemovalLifecycle(t *testing.T) {
 	if err := ofs.RemoveUpper(ctx, "work-session"); err != nil {
 		t.Fatalf("RemoveUpper: %v", err)
 	}
-	if err := ofs.RemoveImage(ctx, loadedDigest.String()); err != nil {
+	if err := ofs.RemoveImage(ctx, loadedDigest); err != nil {
 		t.Fatalf("RemoveImage(loaded): %v", err)
 	}
-	if err := ofs.RemoveImage(ctx, committedImg.Digest().String()); err != nil {
+	if err := ofs.RemoveImage(ctx, committedImg.Digest()); err != nil {
 		t.Fatalf("RemoveImage(committed): %v", err)
 	}
 	if refs, err := ofs.Refs(ctx); err != nil || len(refs) != 0 {

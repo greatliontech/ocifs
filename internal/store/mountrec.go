@@ -6,11 +6,11 @@ import (
 	"fmt"
 	"os"
 
-	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/uuid"
 	"github.com/greatliontech/oslock"
 	"github.com/greatliontech/pando"
 
+	"github.com/greatliontech/ocifs/internal/oci"
 	"github.com/greatliontech/ocifs/internal/projection"
 )
 
@@ -39,7 +39,7 @@ type LivenessIdentity struct {
 // MountRecord is the mounts-row value.
 type MountRecord struct {
 	Owner      LivenessIdentity
-	Image      v1.Hash
+	Image      oci.Digest
 	UpperName  string // empty for read-only and caller-upper mounts
 	Mountpoint string
 	Report     projection.Report
@@ -259,7 +259,7 @@ func (b *bookkeeping) MountUpdateReport(ctx context.Context, id string, rep proj
 // REQ-store-bookkeeping: every fresh registration starts
 // unpublished, a remount over a dead row must never inherit the
 // dead mount's published report as its own).
-func newMountRecord(image v1.Hash, upperName, mountpoint string) MountRecord {
+func newMountRecord(image oci.Digest, upperName, mountpoint string) MountRecord {
 	return MountRecord{
 		Owner:      selfIdentity(),
 		Image:      image,
@@ -393,7 +393,7 @@ func (s *Store) AbortMountClaim(ctx context.Context, id string, mountLock *osloc
 // transaction consults the condemned set (registration runs
 // unleased — REQ-store-gc-safe) and overwrites any dead leftover
 // row. On failure nothing is held and no row is written.
-func (s *Store) RegisterMountRecordArbitrated(ctx context.Context, id string, image v1.Hash, upperName, mountpoint string, upper *oslock.Lock) (*MountClaim, error) {
+func (s *Store) RegisterMountRecordArbitrated(ctx context.Context, id string, image oci.Digest, upperName, mountpoint string, upper *oslock.Lock) (*MountClaim, error) {
 	resolvedID, mountLock, err := s.ClaimMount(id)
 	if err != nil {
 		if upper != nil {
@@ -410,7 +410,7 @@ func (s *Store) RegisterMountRecordArbitrated(ctx context.Context, id string, im
 // fails and cleanupStateDir is non-empty, cleanupStateDir is removed
 // BEFORE releasing mountLock so no unfenced stateDir deletion races a
 // concurrent remount.
-func (s *Store) RegisterMountRecordClaimed(ctx context.Context, id string, image v1.Hash, upperName, mountpoint, cleanupStateDir string, mountLock, upper *oslock.Lock) (*MountClaim, error) {
+func (s *Store) RegisterMountRecordClaimed(ctx context.Context, id string, image oci.Digest, upperName, mountpoint, cleanupStateDir string, mountLock, upper *oslock.Lock) (*MountClaim, error) {
 	claim := &MountClaim{mount: mountLock, upper: upper}
 	err := s.bk.db.Update(ctx, func(tx *pando.Tx) error {
 		ks, err := tx.Tree(ksMounts)

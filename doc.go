@@ -5,7 +5,10 @@
 // Live filesystem projection mounting (FUSE on Linux, FSKit on macOS, ProjFS on
 // Windows) lives in the sibling github.com/greatliontech/ocifs/mount module so
 // consumers of the store, builder, layout, and registry surface carry zero
-// mount-backend or CLI dependencies.
+// mount-backend or CLI dependencies. All exported signatures use ocifs-owned
+// domain value and credential types ([Digest], [Platform], [Reference],
+// [ConfigFile], [AuthConfig], [Keychain]) with zero third-party registry
+// dependencies in public signatures.
 //
 // # Store and Registry Construction
 //
@@ -66,9 +69,10 @@
 //
 // [Index.WriteLayout] atomically writes a verified [*Index] to an OCI Image
 // Layout directory, and [ReadLayout] reads and cryptographically verifies an
-// existing layout offline. [Registry.Push] publishes any verified [*Index] to
-// an explicit tag reference, refusing to overwrite another digest unless
-// [PushWithForce] is supplied.
+// existing layout offline. [Index.ConfigFile] returns a deep copy of any
+// platform child manifest's [*ConfigFile] by child digest. [Registry.Push]
+// publishes any verified [*Index] to an explicit tag reference, refusing to
+// overwrite another digest unless [PushWithForce] is supplied.
 //
 // [OCIFS.LoadIndex] and [OCIFS.Load] ingest a verified [*Index], an OCI Image
 // Layout directory or archive, or a docker save tarball into the store's local
@@ -93,10 +97,14 @@
 // Package-level sentinel errors share the immutable string-backed [Error] type:
 // [ErrIntegrity], [ErrGone], [ErrCondemned], [ErrRegistry], [ErrNotFound],
 // [ErrRejectedCarrier], [ErrTagTaken], [ErrNilStore], [ErrInvalidMountID],
-// [ErrInvalidUpperName], [ErrMountNotFound], [ErrCorruptBookkeeping], and
-// [ErrCommitUnsupported]. Match sentinels with [errors.Is] and structured
-// errors ([*IntegrityError], [*VerificationError], [*RegistryError],
-// [*UpperBaseError]) with [errors.As].
+// [ErrInvalidUpperName], [ErrMountNotFound], [ErrCorruptBookkeeping],
+// [ErrCommitUnsupported], [ErrInvalidDigest], [ErrInvalidPlatform],
+// [ErrPlatformMismatch], [ErrInvalidReference], [ErrLocalNamespace], [ErrAuth],
+// [ErrPathEscape], [ErrCorruptUpper], and [ErrInvalidExtraDir]. Match sentinels
+// with [errors.Is] and structured errors ([*IntegrityError],
+// [*VerificationError], [*RegistryError], [*UpperBaseError],
+// [*ReferenceError], [*PlatformError], [*LayerError], [*ExportError],
+// [*UpperError], [*ProjectionError]) with [errors.As].
 //
 // Normative contracts live under docs/specs/ (starting with docs/specs/api.md).
 package ocifs

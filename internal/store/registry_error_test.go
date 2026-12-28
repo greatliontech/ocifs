@@ -24,6 +24,8 @@ import (
 	ggcr_transport "github.com/google/go-containerregistry/pkg/v1/remote/transport"
 	"github.com/google/go-containerregistry/pkg/v1/types"
 	"pgregory.net/rapid"
+
+	"github.com/greatliontech/ocifs/internal/oci"
 )
 
 const errTestTimeout Error = "i/o timeout"
@@ -1186,7 +1188,7 @@ func TestWriteVerifiedOCIBlobRejectsNegativeAndMismatchedSizes(t *testing.T) {
 	s, _ := newTestStore(t, PullNever, cutTransport(t))
 
 	payload := []byte("verified-oci-blob-payload")
-	want := sha256Bytes(payload)
+	want := oci.SHA256Bytes(payload)
 
 	// 1. Negative wantSize fails before calling open().
 	opened := false

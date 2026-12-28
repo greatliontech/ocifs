@@ -14,19 +14,20 @@ import (
 	"testing"
 	"time"
 
-	v1 "github.com/google/go-containerregistry/pkg/v1"
-
 	"github.com/greatliontech/ocifs/internal/layer"
+	"github.com/greatliontech/ocifs/internal/oci"
 	"github.com/greatliontech/ocifs/internal/upper"
 )
+
+const errTestMissingBlob Error = "missing blob"
 
 // contentStore is the test CAS: digests resolve to fixed bytes.
 type contentStore map[string]string
 
-func (c contentStore) open(h v1.Hash) (io.ReadCloser, error) {
+func (c contentStore) open(h oci.Digest) (io.ReadCloser, error) {
 	s, ok := c[h.Hex]
 	if !ok {
-		return nil, errors.New("missing blob")
+		return nil, errTestMissingBlob
 	}
 	return io.NopCloser(strings.NewReader(s)), nil
 }

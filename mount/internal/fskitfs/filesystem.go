@@ -9,10 +9,9 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/google/go-containerregistry/pkg/authn"
-	v1 "github.com/google/go-containerregistry/pkg/v1"
 	fskit "github.com/greatliontech/fskit-go"
 
+	"github.com/greatliontech/ocifs/internal/oci"
 	"github.com/greatliontech/ocifs/internal/projection"
 	"github.com/greatliontech/ocifs/internal/store"
 )
@@ -163,19 +162,19 @@ func (FileSystem) Unload(res fskit.Resource, opts fskit.TaskOptions) error { ret
 // loadVolume is the portable heart of Load, shared with the linux
 // tests.
 func loadVolume(cfg Config) (*Volume, fskit.VolumeIdentity, error) {
-	var platform *v1.Platform
+	var platform *oci.Platform
 	if cfg.Platform != "" {
-		p, err := v1.ParsePlatform(cfg.Platform)
+		p, err := oci.ParsePlatform(cfg.Platform)
 		if err != nil {
 			return nil, fskit.VolumeIdentity{}, fmt.Errorf("platform %q: %w", cfg.Platform, err)
 		}
-		platform = p
+		platform = &p
 	}
 
 	// No verifier: the appex serves cached content the pulling
 	// consumer already admitted through the seam
 	// (verification-seam.md REQ-seam-optional).
-	s, err := store.NewStore(store.Config{Path: cfg.Store, Auth: anonKeychain{}, PullPolicy: store.PullNever, DefaultPlatform: v1.Platform{}, Verifier: nil, AutoGC: false, GCGrace: 0})
+	s, err := store.NewStore(store.Config{Path: cfg.Store, Auth: nil, PullPolicy: store.PullNever, DefaultPlatform: oci.Platform{}, Verifier: nil, AutoGC: false, GCGrace: 0})
 	if err != nil {
 		return nil, fskit.VolumeIdentity{}, err
 	}
@@ -211,12 +210,4 @@ func loadVolume(cfg Config) (*Volume, fskit.VolumeIdentity, error) {
 		UUID: uuidFrom("ocifs-volume:" + child.String()),
 		Name: "ocifs-" + child.Hex[:12],
 	}, nil
-}
-
-// anonKeychain resolves everything anonymously: the appex serves
-// cached content only and never authenticates.
-type anonKeychain struct{}
-
-func (anonKeychain) Resolve(authn.Resource) (authn.Authenticator, error) {
-	return authn.Anonymous, nil
 }

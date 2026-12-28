@@ -14,8 +14,9 @@ import (
 
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/registry"
-	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+
+	"github.com/greatliontech/ocifs/internal/oci"
 	"github.com/greatliontech/ocifs/internal/scratchtest"
 )
 
@@ -30,8 +31,8 @@ func TestExportFromCommittedImage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	amd64 := v1.Platform{OS: "linux", Architecture: "amd64"}
-	img := testPlatformImage(t, amd64, "which", "amd")
+	amd64 := Platform{OS: "linux", Architecture: "amd64"}
+	img := testPlatformImage(t, oci.ToV1Platform(amd64), "which", "amd")
 	refStr := u.Host + "/test/export-committed:v1"
 	ref, err := name.ParseReference(refStr)
 	if err != nil {

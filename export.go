@@ -4,7 +4,6 @@ import (
 	"context"
 	"io"
 
-	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/greatliontech/ocifs/internal/store"
 )
 
@@ -21,7 +20,7 @@ type ExportOption func(*exportReq)
 
 type exportReq struct {
 	target   string
-	platform *v1.Platform
+	platform *Platform
 	verify   bool
 }
 
@@ -36,7 +35,7 @@ func ExportWithTargetPath(dir string) ExportOption {
 
 // ExportWithPlatform exports an explicit platform. Selection
 // semantics match PullWithPlatform.
-func ExportWithPlatform(p v1.Platform) ExportOption {
+func ExportWithPlatform(p Platform) ExportOption {
 	return func(r *exportReq) {
 		r.platform = &p
 	}
@@ -127,7 +126,7 @@ const (
 // the image is the only one. The image is pinned for the archive's
 // span, and one a collection took before fails as ErrGone, nothing
 // written.
-func (i *Image) Archive(ctx context.Context, w io.Writer, form ArchiveForm) (v1.Hash, error) {
+func (i *Image) Archive(ctx context.Context, w io.Writer, form ArchiveForm) (Digest, error) {
 	return i.ofs.store.Archive(ctx, i.img, w, form)
 }
 

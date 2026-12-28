@@ -22,40 +22,53 @@ flowchart TD
     MOUNT --> OCIFS
     MOUNT --> STORE["internal/store"]
     MOUNT --> PROJ["internal/projection"]
+    MOUNT --> OCI["internal/oci"]
     MOUNT --> OSLOCK["oslock (held-lock liveness)"]
     FUSE --> PROJ
     FUSE --> UPPER["internal/upper"]
+    FUSE --> OCI
     FSKIT --> PROJ
     FSKIT --> STORE
     FSKIT --> UPPER
+    FSKIT --> OCI
     PROJFS --> PROJ
+    PROJFS --> OCI
     OCIFS --> STORE
+    OCIFS --> OCI
     STORE --> CAS["internal/cas"]
     STORE --> COMMIT["internal/commit"]
     STORE --> EXPORT["internal/export"]
     STORE --> LAYER["internal/layer"]
     STORE --> PROJ
     STORE --> UPPER
+    STORE --> OCI
     STORE --> ATOMIC["internal/atomicfile"]
     STORE --> PANDO["pando (bookkeeping DB)"]
     STORE --> OSLOCK
     EXPORT --> LAYER
+    EXPORT --> OCI
     PROJ --> LAYER
     PROJ --> UPPER
+    PROJ --> OCI
     COMMIT --> LAYER
     COMMIT --> UPPER
+    COMMIT --> OCI
     CAS --> ATOMIC
+    CAS --> OCI
+    LAYER --> OCI
+    UPPER --> OCI
 ```
 
 ### Package Responsibilities
 
 | Package | Role |
 | :--- | :--- |
-| `ocifs` (root) | Public facade: store construction (`New`), stateless `Registry` (`NewRegistry`, `Resolve`, `ListTags`, `Push`, `DiscoverCarriers`), `Pull`, `Resolve`, `Export`, `Hold`, `GC`, `Remove*`, store inspection (`Refs`, `LocalImages`, `Uppers`, `Mounts`, `MountStatus`), `Commit`, `BuildIndex`, `ReadLayout` / `Index.WriteLayout`, `Load` / `LoadIndex` / `Index` / `Image.Index`, and `NewKeychain` / ambient auth (`authn.go`). |
+| `ocifs` (root) | Public facade: owned OCI domain types (`Digest`, `Platform`, `Reference`, `ConfigFile`, `AuthConfig`, `Keychain`, `LocalRef`) and structured error surface (`Error`, `ReferenceError`, `PlatformError`, `RegistryError`, `VerificationError`, `IntegrityError`, `UpperBaseError`, `ExportError`, `LayerError`, `UpperError`, `ProjectionError`, and immutable sentinels), store construction (`New`), stateless `Registry` (`NewRegistry`, `Resolve`, `ListTags`, `Push`, `DiscoverCarriers`), `Pull`, `Resolve`, `Export`, `Hold`, `GC`, `Remove*`, store inspection (`Refs`, `LocalImages`, `Uppers`, `Mounts`, `MountStatus`), `Commit`, `BuildIndex`, `ReadLayout` / `Index.WriteLayout`, `Load` / `LoadIndex` / `Index` / `Image.Index`, and `NewKeychain` / ambient auth (`authn.go`). |
+| `internal/oci` | Leaf OCI domain kernel: value types (`Digest`, `Platform`, `Reference`, `ConfigFile`, `AuthConfig`, `Keychain`), strict reference/repository/digest/platform parsers and `LocalRef`, structured `Error` / `ReferenceError` / `PlatformError` types, and internal `go-containerregistry` conversion and keychain adapters keeping third-party types out of public APIs. |
 | `internal/atomicfile` | Atomic temp-write, `Sync`, and non-replacing publish (`WriteNew`) or atomic replace helpers. |
 | `internal/cas` | Content-addressed blob store keyed by digest (`blobs/<algo>/<hex>`), verifying SHA-256 on ingest. |
 | `internal/layer` | Pure, filesystem-free OCI layer unification (`Unify`): path cleaning, escape rejection (`ErrPathEscape`), two-pass whiteout and opaque application, hardlink capture, and strictly byte-sorted `View`. |
-| `internal/export` | Confined tree materialization (`Materialize`, `MaterializeVerified`) and verification (`Verify`, `VerifyReadOnly`, `VerifyWithRootMode`) operating exclusively through `*os.Root`. |
+| `internal/export` | Confined tree materialization (`Materialize`, `MaterializeVerified`) and verification (`Verify`, `VerifyReadOnly`, `VerifyWithRootMode`, `DirtyExportError`) operating exclusively through `*os.Root`. |
 | `internal/upper` | Overlayfs-inspired writable upper directory dialect (`.wh.<name>`, `.wh..wh..opq`, xattr overrides for unprivileged ownership, mode, and special bits, and stand-ins for kinds kernels cannot carry user xattrs on). |
 | `internal/projection` | Platform-independent read-only projection (`Projection`) with capability-driven omission/alteration reporting (`Report`), plus the writable merged write engine (`Merged`). |
 | `internal/commit` | Diffs a writable upper against its base `layer.View` and emits a canonical, deterministic OCI diff layer tar stream. |

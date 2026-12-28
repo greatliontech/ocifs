@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,8 +17,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/go-containerregistry/pkg/authn"
+	"github.com/google/go-containerregistry/pkg/name"
+	"github.com/google/go-containerregistry/pkg/registry"
+	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"pgregory.net/rapid"
+
+	"github.com/greatliontech/ocifs/internal/oci"
 )
 
 func TestMain(m *testing.M) {
@@ -93,23 +100,9 @@ func installFakeCredHelpers(t *testing.T, names ...string) string {
 	return binDir
 }
 
-// testResource is an authn.Resource with an arbitrary target string,
-// so prefix-resolution tests need no reference parsing.
-type testResource string
-
-func (r testResource) String() string { return string(r) }
-func (r testResource) RegistryStr() string {
-	s, _, _ := strings.Cut(string(r), "/")
-	return s
-}
-
-func resolvedUser(t *testing.T, kc authn.Keychain, target string) string {
+func resolvedUser(t *testing.T, kc Keychain, target string) string {
 	t.Helper()
-	a, err := kc.Resolve(testResource(target))
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg, err := a.Authorization()
+	cfg, err := kc.ResolveAuth(context.Background(), target)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,7 +114,7 @@ func resolvedUser(t *testing.T, kc authn.Keychain, target string) string {
 // prefix wins, and no match resolves anonymously when the default
 // keychain is not enabled.
 func TestKeychainLongestPrefixWins(t *testing.T) {
-	kc := &ocifsKeychain{creds: map[string]authn.AuthConfig{
+	kc := &ocifsKeychain{creds: map[string]AuthConfig{
 		"registry.example.com":          {Username: "registry"},
 		"registry.example.com/team":     {Username: "team"},
 		"registry.example.com/team/app": {Username: "app"},
@@ -136,66 +129,150 @@ func TestKeychainLongestPrefixWins(t *testing.T) {
 		"registry.example.com/team/apps":    "team",
 	} {
 		if got := resolvedUser(t, kc, target); got != want {
-			t.Fatalf("Resolve(%q) = user %q, want %q", target, got, want)
+			t.Fatalf("ResolveAuth(%q) = user %q, want %q", target, got, want)
 		}
 	}
 
-	a, err := kc.Resolve(testResource("other.io/x"))
+	a, err := kc.ResolveAuth(context.Background(), "other.io/x")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if a != authn.Anonymous {
-		t.Fatalf("no-match resolution = %v, want anonymous", a)
+	if !a.IsZero() {
+		t.Fatalf("no-match resolution = %+v, want anonymous", a)
 	}
 }
 
 // TestPropertyKeychainDeterministicLongestPrefix pins
-// REQ-api-keychain as a for-all: resolution equals the brute-force
-// longest-matching-prefix oracle and never varies across calls,
-// whatever overlapping prefix set is configured.
+// REQ-api-keychain as a for-all: resolution through WithAuthSource
+// and ResolveAuth equals a constructive ground-truth longest-matching-prefix
+// oracle (without invoking normalizeAuthKey) and never varies across calls,
+// whatever overlapping, aliased, or invalid prefix spellings are configured.
 func TestPropertyKeychainDeterministicLongestPrefix(t *testing.T) {
-	prefixes := rapid.SampledFrom([]string{
-		"r1.io", "r2.io", "r1.io/a", "r1.io/ab", "r1.io/a/b", "r2.io/x", "r2.io/x/y",
+	type prefixVariant struct {
+		canonical string
+		raw       string
+	}
+	type targetVariant struct {
+		canonical string
+		raw       string
+	}
+	type authBinding struct {
+		prefix prefixVariant
+		tag    string
+	}
+	prefixGen := rapid.SampledFrom([]prefixVariant{
+		{canonical: "r1.io", raw: "r1.io"},
+		{canonical: "r1.io", raw: "https://R1.IO/"},
+		{canonical: "r1.io", raw: "http://R1.io/v1/"},
+		{canonical: "r1.io/a", raw: "r1.io/a"},
+		{canonical: "r1.io/a", raw: "R1.IO/a/"},
+		{canonical: "r1.io/a", raw: "https://R1.IO//a/"},
+		{canonical: "r1.io/ab", raw: "r1.io/ab"},
+		{canonical: "r1.io/a/b", raw: "r1.io/a/b"},
+		{canonical: "r1.io/a/b", raw: "https://R1.IO//a//b/"},
+		{canonical: "r2.io", raw: "r2.io"},
+		{canonical: "r2.io", raw: "http://r2.io/v2/"},
+		{canonical: "r2.io", raw: "R2.IO/v2/"},
+		{canonical: "r2.io/v2", raw: "r2.io/v2"},
+		{canonical: "r2.io/v2", raw: "/R2.IO//v2"},
+		{canonical: "index.docker.io", raw: "docker.io"},
+		{canonical: "index.docker.io", raw: "index.docker.io"},
+		{canonical: "index.docker.io", raw: "registry-1.docker.io"},
+		{canonical: "index.docker.io", raw: "https://index.docker.io/v1/"},
+		{canonical: "index.docker.io", raw: "docker.io/v2/"},
+		{canonical: "index.docker.io/library", raw: "docker.io/library"},
+		{canonical: "index.docker.io/library", raw: "INDEX.DOCKER.IO//library/"},
+		{canonical: "", raw: ""},
+		{canonical: "", raw: "   "},
+		{canonical: "", raw: "https://"},
+		{canonical: "", raw: "https:///v1/"},
+		{canonical: "", raw: "/https://r1.io"},
+		{canonical: "", raw: "http://https://r1.io"},
+		{canonical: "", raw: "r1.io/a/.."},
+		{canonical: "", raw: "r1.io/a/../b"},
+		{canonical: "", raw: "r1.io/./a"},
+		{canonical: "", raw: "r1.io/ /"},
 	})
-	suffixes := rapid.SampledFrom([]string{"", "/z", "c", "/a"})
-	rapid.Check(t, func(rt *rapid.T) {
-		n := rapid.IntRange(1, 5).Draw(rt, "n")
-		creds := map[string]authn.AuthConfig{}
-		for i := 0; i < n; i++ {
-			p := prefixes.Draw(rt, "prefix"+strconv.Itoa(i))
-			creds[p] = authn.AuthConfig{Username: p}
+	bindingGen := rapid.Custom(func(rt *rapid.T) authBinding {
+		return authBinding{
+			prefix: prefixGen.Draw(rt, "prefix"),
+			tag:    rapid.SampledFrom([]string{"u1", "u2", "u3", "u4"}).Draw(rt, "tag"),
 		}
-		target := prefixes.Draw(rt, "target") + suffixes.Draw(rt, "suffix")
-		kc := &ocifsKeychain{creds: creds}
+	})
+	bindingsGen := rapid.SliceOfN(bindingGen, 1, 6)
+	targetGen := rapid.SampledFrom([]targetVariant{
+		{canonical: "r1.io", raw: "r1.io"},
+		{canonical: "r1.io", raw: "HTTPS://R1.IO/v2/"},
+		{canonical: "r1.io/a", raw: "r1.io/a"},
+		{canonical: "r1.io/a/z", raw: "HTTPS://R1.IO/a/z"},
+		{canonical: "r1.io/a/b", raw: "/r1.io/a/b"},
+		{canonical: "r1.io/a/b", raw: "https://R1.IO//a//b/"},
+		{canonical: "r1.io/a/b/c", raw: "R1.IO/a//b/c/"},
+		{canonical: "r1.io/ab", raw: "r1.io/ab"},
+		{canonical: "r1.io/abc", raw: "r1.io/abc"},
+		{canonical: "r1.io/z", raw: "r1.io/z"},
+		{canonical: "r2.io", raw: "r2.io"},
+		{canonical: "r2.io", raw: "http://R2.IO/v1/"},
+		{canonical: "r2.io/v2", raw: "r2.io/v2"},
+		{canonical: "r2.io/v2/app", raw: "https://R2.IO/v2//app/"},
+		{canonical: "r2.io/other", raw: "r2.io/other"},
+		{canonical: "index.docker.io", raw: "https://index.docker.io/v1/"},
+		{canonical: "index.docker.io/library/alpine", raw: "docker.io/library/alpine"},
+		{canonical: "index.docker.io/library/alpine", raw: "https://REGISTRY-1.DOCKER.IO//library//alpine/"},
+		{canonical: "index.docker.io/custom/app", raw: "docker.io/custom/app"},
+		{canonical: "unmatched.io/org/app", raw: "unmatched.io/org/app"},
+		{canonical: "", raw: ""},
+		{canonical: "", raw: "   "},
+		{canonical: "", raw: "https://"},
+		{canonical: "", raw: "https:///v1/"},
+		{canonical: "", raw: "/https://r1.io"},
+		{canonical: "", raw: "r1.io/a/.."},
+		{canonical: "", raw: "r1.io/a/../other"},
+		{canonical: "", raw: "r1.io/./a"},
+		{canonical: "", raw: "r1.io/ /"},
+	})
 
-		// Oracle: longest configured prefix that the target either
-		// equals or extends with a '/' — stated directly from
-		// REQ-api-keychain's segment-boundary clause.
-		want := ""
-		for k := range creds {
-			boundary := len(target) == len(k) || (len(target) > len(k) && target[len(k)] == '/')
-			if strings.HasPrefix(target, k) && boundary && len(k) > len(want) {
-				want = k
+	rapid.Check(t, func(rt *rapid.T) {
+		bindings := bindingsGen.Draw(rt, "bindings")
+		opts := make([]Option, 0, len(bindings))
+		canonCreds := make(map[string]string, len(bindings))
+		for _, b := range bindings {
+			opts = append(opts, WithAuthSource(b.prefix.raw, AuthConfig{Username: b.tag, Password: "pw:" + b.tag}))
+			if b.prefix.canonical != "" {
+				canonCreds[b.prefix.canonical] = b.tag
+			}
+		}
+		kc := NewKeychain(opts...)
+		target := targetGen.Draw(rt, "target")
+
+		// Constructive oracle: longest ground-truth canonical prefix matching
+		// target.canonical at a '/' segment boundary, with deterministic
+		// last-option-wins on equal canonical prefixes.
+		wantKey := ""
+		if target.canonical != "" {
+			for k := range canonCreds {
+				boundary := len(target.canonical) == len(k) || (len(target.canonical) > len(k) && target.canonical[len(k)] == '/')
+				if strings.HasPrefix(target.canonical, k) && boundary && len(k) > len(wantKey) {
+					wantKey = k
+				}
 			}
 		}
 
 		for range 3 {
-			a, err := kc.Resolve(testResource(target))
+			cfg, err := kc.ResolveAuth(context.Background(), target.raw)
 			if err != nil {
 				rt.Fatal(err)
 			}
-			if want == "" {
-				if a != authn.Anonymous {
-					rt.Fatalf("Resolve(%q) matched despite no configured prefix matching", target)
+			if wantKey == "" {
+				if !cfg.IsZero() {
+					rt.Fatalf("ResolveAuth(%q) = %+v, want anonymous", target.raw, cfg)
 				}
 				continue
 			}
-			cfg, err := a.Authorization()
-			if err != nil {
-				rt.Fatal(err)
-			}
-			if cfg.Username != want {
-				rt.Fatalf("Resolve(%q) = %q, want longest prefix %q", target, cfg.Username, want)
+			wantTag := canonCreds[wantKey]
+			wantCfg := AuthConfig{Username: wantTag, Password: "pw:" + wantTag}
+			if cfg != wantCfg {
+				rt.Fatalf("ResolveAuth(%q) = %+v, want %+v (prefix %q)", target.raw, cfg, wantCfg, wantKey)
 			}
 		}
 	})
@@ -222,7 +299,7 @@ func TestKeychainExportedResolvesAsTheStore(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("DOCKER_CONFIG", dockerConfig)
-	source := WithAuthSource("r.io/team", authn.AuthConfig{Username: "team"})
+	source := WithAuthSource("r.io/team", AuthConfig{Username: "team"})
 	miss := "r.io/teammate/plugin"
 
 	withDefault, err := New(WithWorkDir(t.TempDir()), source, WithEnableDefaultKeychain())
@@ -243,12 +320,12 @@ func TestKeychainExportedResolvesAsTheStore(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer without.Close()
-	a, err := without.Keychain().Resolve(testResource(miss))
+	a, err := without.Keychain().ResolveAuth(context.Background(), miss)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if a != authn.Anonymous {
-		t.Fatalf("a miss without the default keychain resolved %v, want anonymous", a)
+	if !a.IsZero() {
+		t.Fatalf("a miss without the default keychain resolved %+v, want anonymous", a)
 	}
 }
 
@@ -267,7 +344,7 @@ func TestKeychainContextCancellationAndHelperBounds(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	_, err := kc.ResolveContext(ctx, testResource("r.io/team/app"))
+	_, err := kc.ResolveAuth(ctx, "r.io/team/app")
 	elapsed := time.Since(start)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("hung helper err = %v, want context.DeadlineExceeded", err)
@@ -282,7 +359,7 @@ func TestKeychainContextCancellationAndHelperBounds(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("DOCKER_CONFIG", floodDir)
-	if _, err := kc.ResolveContext(context.Background(), testResource("r.io/team/app")); err == nil || !strings.Contains(err.Error(), "exceeded") {
+	if _, err := kc.ResolveAuth(context.Background(), "r.io/team/app"); err == nil || !strings.Contains(err.Error(), "exceeded") {
 		t.Fatalf("flooding helper err = %v, want output-exceeded error", err)
 	}
 
@@ -293,7 +370,7 @@ func TestKeychainContextCancellationAndHelperBounds(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Setenv("DOCKER_CONFIG", travDir)
-		if _, err := kc.ResolveContext(context.Background(), testResource("r.io/team/app")); err == nil || !strings.Contains(err.Error(), "invalid credential helper name") {
+		if _, err := kc.ResolveAuth(context.Background(), "r.io/team/app"); err == nil || !strings.Contains(err.Error(), "invalid credential helper name") {
 			t.Fatalf("bad helper %q err = %v, want invalid helper name error", badHelper, err)
 		}
 	}
@@ -313,11 +390,7 @@ func TestKeychainContextCancellationAndHelperBounds(t *testing.T) {
 	}
 	t.Setenv("DOCKER_CONFIG", liveStoreDir)
 
-	tokOverEcho, err := kc.ResolveContext(context.Background(), testResource("tok.io/team/app"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	tokOverEchoCfg, err := tokOverEcho.Authorization()
+	tokOverEchoCfg, err := kc.ResolveAuth(context.Background(), "tok.io/team/app")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -327,17 +400,13 @@ func TestKeychainContextCancellationAndHelperBounds(t *testing.T) {
 	if got := resolvedUser(t, kc, "chat.io/team/app"); got != "chatter-user" {
 		t.Fatalf("chatter helper (>64 KiB stderr) resolved %q, want chatter-user", got)
 	}
-	// Docker Hub alias ("docker.io") sent to credsStore normalizes to DefaultAuthKey.
-	hubAliasAuth, err := kc.ResolveContext(context.Background(), testResource("docker.io/library/alpine"))
+	// Docker Hub alias ("docker.io") sent to credsStore normalizes to defaultDockerHubAuthKey.
+	hubAliasCfg, err := kc.ResolveAuth(context.Background(), "docker.io/library/alpine")
 	if err != nil {
 		t.Fatal(err)
 	}
-	hubAliasCfg, err := hubAliasAuth.Authorization()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if hubAliasCfg.Password != "pw:"+authn.DefaultAuthKey {
-		t.Fatalf("docker.io credsStore serverKey = %q, want %q", hubAliasCfg.Password, "pw:"+authn.DefaultAuthKey)
+	if hubAliasCfg.Password != "pw:"+defaultDockerHubAuthKey {
+		t.Fatalf("docker.io credsStore serverKey = %q, want %q", hubAliasCfg.Password, "pw:"+defaultDockerHubAuthKey)
 	}
 
 	// 4b. <token> maps to IdentityToken, and "credentials not found in native keychain"
@@ -359,11 +428,7 @@ func TestKeychainContextCancellationAndHelperBounds(t *testing.T) {
 	}
 	t.Setenv("DOCKER_CONFIG", mixedDir)
 
-	tokAuth, err := kc.ResolveContext(context.Background(), testResource("tok.io/repo"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	tokCfg, err := tokAuth.Authorization()
+	tokCfg, err := kc.ResolveAuth(context.Background(), "tok.io/repo")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -371,11 +436,7 @@ func TestKeychainContextCancellationAndHelperBounds(t *testing.T) {
 		t.Fatalf("<token> helper resolved %+v, want IdentityToken=tok-secret-123", tokCfg)
 	}
 
-	hubAuth, err := kc.ResolveContext(context.Background(), testResource("index.docker.io/library/alpine"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	hubCfg, err := hubAuth.Authorization()
+	hubCfg, err := kc.ResolveAuth(context.Background(), "index.docker.io/library/alpine")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -387,9 +448,9 @@ func TestKeychainContextCancellationAndHelperBounds(t *testing.T) {
 		t.Fatalf("notfound credsStore fallback resolved %q, want inline-user", got)
 	}
 
-	noneAuth, err := kc.ResolveContext(context.Background(), testResource("unknown.io/org/img"))
-	if err != nil || noneAuth != authn.Anonymous {
-		t.Fatalf("notfound credsStore with no inline auth = %v, %v; want Anonymous", noneAuth, err)
+	noneAuth, err := kc.ResolveAuth(context.Background(), "unknown.io/org/img")
+	if err != nil || !noneAuth.IsZero() {
+		t.Fatalf("notfound credsStore with no inline auth = %+v, %v; want Anonymous", noneAuth, err)
 	}
 
 	// 5. Multi-file fallthrough (populated DOCKER_CONFIG without match -> REGISTRY_AUTH_FILE),
@@ -425,9 +486,9 @@ func TestKeychainContextCancellationAndHelperBounds(t *testing.T) {
 	if got := resolvedUser(t, kc, "r.io/v2/app"); got != "v2-user" {
 		t.Fatalf("r.io/v2/app resolved %q, want v2-user", got)
 	}
-	leakAuth, err := kc.ResolveContext(context.Background(), testResource("r.io/other"))
-	if err != nil || leakAuth != authn.Anonymous {
-		t.Fatalf("r.io/v2 leaked to r.io/other: %v, %v; want Anonymous", leakAuth, err)
+	leakAuth, err := kc.ResolveAuth(context.Background(), "r.io/other")
+	if err != nil || !leakAuth.IsZero() {
+		t.Fatalf("r.io/v2 leaked to r.io/other: %+v, %v; want Anonymous", leakAuth, err)
 	}
 
 	// Miss in DOCKER_CONFIG falls through to XDG_CONFIG_HOME/containers/auth.json when
@@ -448,18 +509,18 @@ func TestKeychainContextCancellationAndHelperBounds(t *testing.T) {
 	}
 
 	t.Setenv("REGISTRY_AUTH_FILE", podmanFile)
-	suppressedXDG, err := kc.ResolveContext(context.Background(), testResource("xdg.io/ns/app"))
-	if err != nil || suppressedXDG != authn.Anonymous {
-		t.Fatalf("REGISTRY_AUTH_FILE did not suppress XDG_CONFIG_HOME/containers/auth.json: %v, %v", suppressedXDG, err)
+	suppressedXDG, err := kc.ResolveAuth(context.Background(), "xdg.io/ns/app")
+	if err != nil || !suppressedXDG.IsZero() {
+		t.Fatalf("REGISTRY_AUTH_FILE did not suppress XDG_CONFIG_HOME/containers/auth.json: %+v, %v", suppressedXDG, err)
 	}
 
 	// Miss in DOCKER_CONFIG falls through to REGISTRY_AUTH_FILE and matches multi-segment prefix.
 	if got := resolvedUser(t, kc, "quay.io/team/sub/app"); got != "podman-user" {
 		t.Fatalf("REGISTRY_AUTH_FILE multi-segment repo key resolved %q, want podman-user", got)
 	}
-	missPodman, err := kc.ResolveContext(context.Background(), testResource("quay.io/teammate/app"))
-	if err != nil || missPodman != authn.Anonymous {
-		t.Fatalf("quay.io/teammate/app = %v, %v; want Anonymous", missPodman, err)
+	missPodman, err := kc.ResolveAuth(context.Background(), "quay.io/teammate/app")
+	if err != nil || !missPodman.IsZero() {
+		t.Fatalf("quay.io/teammate/app = %+v, %v; want Anonymous", missPodman, err)
 	}
 
 	envAuth := base64.StdEncoding.EncodeToString([]byte("env-user:env-pass"))
@@ -469,7 +530,7 @@ func TestKeychainContextCancellationAndHelperBounds(t *testing.T) {
 	}
 
 	t.Setenv("DOCKER_AUTH_CONFIG", "{malformed-json")
-	if _, err := kc.ResolveContext(context.Background(), testResource("ghcr.io/org/pkg")); err == nil {
+	if _, err := kc.ResolveAuth(context.Background(), "ghcr.io/org/pkg"); err == nil {
 		t.Fatal("malformed DOCKER_AUTH_CONFIG succeeded unexpectedly")
 	}
 }
@@ -567,13 +628,13 @@ func TestNewKeychainAndWithGetenvIsolation(t *testing.T) {
 	getenv := func(k string) string { return envMap[k] }
 
 	standalone := NewKeychain(
-		WithAuthSource("r.io/explicit", authn.AuthConfig{Username: "explicit-user", Password: "pw"}),
+		WithAuthSource("r.io/explicit", AuthConfig{Username: "explicit-user", Password: "pw"}),
 		WithEnableDefaultKeychain(),
 		WithGetenv(getenv),
 	)
 	ofs, err := New(
 		WithWorkDir(t.TempDir()),
-		WithAuthSource("r.io/explicit", authn.AuthConfig{Username: "explicit-user", Password: "pw"}),
+		WithAuthSource("r.io/explicit", AuthConfig{Username: "explicit-user", Password: "pw"}),
 		WithEnableDefaultKeychain(),
 		WithGetenv(getenv),
 	)
@@ -582,7 +643,7 @@ func TestNewKeychainAndWithGetenvIsolation(t *testing.T) {
 	}
 	defer ofs.Close()
 
-	for name, kc := range map[string]authn.Keychain{
+	for name, kc := range map[string]Keychain{
 		"NewKeychain":    standalone,
 		"OCIFS.Keychain": ofs.Keychain(),
 	} {
@@ -598,9 +659,9 @@ func TestNewKeychainAndWithGetenvIsolation(t *testing.T) {
 		if got := resolvedUser(t, kc, "helper.example.com/team/plugin"); got != "unix:path=/run/user/1000/bus|isolated-vault-value" {
 			t.Fatalf("%s helper env forwarding = %q, want unix:path=/run/user/1000/bus|isolated-vault-value", name, got)
 		}
-		anon, rErr := authn.Resolve(context.Background(), kc, testResource("unmatched.example.com/pkg"))
-		if rErr != nil || anon != authn.Anonymous {
-			t.Fatalf("%s unmatched = (%v, %v), want Anonymous", name, anon, rErr)
+		anon, rErr := kc.ResolveAuth(context.Background(), "unmatched.example.com/pkg")
+		if rErr != nil || !anon.IsZero() {
+			t.Fatalf("%s unmatched = (%+v, %v), want Anonymous", name, anon, rErr)
 		}
 	}
 
@@ -621,13 +682,13 @@ func TestNewKeychainAndWithGetenvIsolation(t *testing.T) {
 	defer func() { _ = os.Chdir(origWD) }()
 
 	envMap["PATH"] = "relbin"
-	if _, err := authn.Resolve(context.Background(), standalone, testResource("helper.example.com/team/plugin")); !errors.Is(err, exec.ErrDot) {
+	if _, err := standalone.ResolveAuth(context.Background(), "helper.example.com/team/plugin"); !errors.Is(err, exec.ErrDot) {
 		t.Fatalf("relative PATH helper err = %v, want exec.ErrDot", err)
 	}
 
 	// 4. Clearing PATH in the injected getenv must NOT fall back to process os.Getenv("PATH")!
 	envMap["PATH"] = ""
-	if _, err := authn.Resolve(context.Background(), standalone, testResource("helper.example.com/team/plugin")); !errors.Is(err, exec.ErrNotFound) {
+	if _, err := standalone.ResolveAuth(context.Background(), "helper.example.com/team/plugin"); !errors.Is(err, exec.ErrNotFound) {
 		t.Fatalf("empty PATH helper err = %v, want exec.ErrNotFound", err)
 	}
 }
@@ -654,4 +715,366 @@ func TestMatchHelpersAndAuthsDeterministicWithEmptyRawKey(t *testing.T) {
 			t.Fatalf("matchFileAuth username = %q, want %q", ac.Username, "empty-user")
 		}
 	}
+}
+
+func TestNormalizeAuthKeyEdgeCases(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{raw: "https://ghcr.io/org//repo", want: "ghcr.io/org/repo"},
+		{raw: "r.io//team", want: "r.io/team"},
+		{raw: "r.io///team///app//", want: "r.io/team/app"},
+		{raw: "r.io/team/..", want: ""},
+		{raw: "r.io/team/../other", want: ""},
+		{raw: "r.io/./team", want: ""},
+		{raw: "r.io/team/.", want: ""},
+		{raw: ".", want: ""},
+		{raw: "..", want: ""},
+		{raw: "https://.", want: ""},
+		{raw: "https://..", want: ""},
+		{raw: "https:///v1/", want: ""},
+		{raw: "https:///ghcr.io/org", want: ""},
+		{raw: "https://index.docker.io/v1", want: "index.docker.io"},
+		{raw: "https://r.io/team/v2/", want: "r.io/team/v2"},
+		{raw: "docker.io/v2/", want: "index.docker.io"},
+		{raw: "docker.io/v2", want: "index.docker.io/v2"},
+		{raw: "http://localhost:5000/v2/", want: "localhost:5000"},
+		{raw: "localhost:5000/team", want: "localhost:5000/team"},
+		{raw: "r.io/ /", want: ""},
+		{raw: "r.io/\u00a0/team", want: ""},
+		{raw: "r.io/\x00/team", want: ""},
+		{raw: "r.io/\x1f/team", want: ""},
+		{raw: "r.io/\x7f/team", want: ""},
+		{raw: `r.io\team`, want: ""},
+		{raw: "/https://r.io", want: ""},
+		{raw: "/http://r.io", want: ""},
+		{raw: "http://https://r.io", want: ""},
+		{raw: "https://http://r.io", want: ""},
+	}
+	for _, tc := range cases {
+		got := normalizeAuthKey(tc.raw)
+		if got != tc.want {
+			t.Fatalf("normalizeAuthKey(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+		if again := normalizeAuthKey(got); again != got {
+			t.Fatalf("normalizeAuthKey(%q) -> %q -> %q (not idempotent)", tc.raw, got, again)
+		}
+	}
+
+	ctx := context.Background()
+	secret := AuthConfig{Username: "team-user", Password: "team-secret"}
+	kc := NewKeychain(WithAuthSource("r.io/team", secret))
+	for _, rejectedTarget := range []string{
+		"r.io/team/../other",
+		"r.io/team/..",
+		"r.io/./team/app",
+		"https:///r.io/team/app",
+		"/https://r.io/team/app",
+	} {
+		got, err := kc.ResolveAuth(ctx, rejectedTarget)
+		if err != nil {
+			t.Fatalf("ResolveAuth(%q) unexpected err: %v", rejectedTarget, err)
+		}
+		if !got.IsZero() {
+			t.Fatalf("ResolveAuth(%q) = %+v, want anonymous AuthConfig{}", rejectedTarget, got)
+		}
+	}
+
+	collapsedHit, err := kc.ResolveAuth(ctx, "https://R.IO//team//app/")
+	if err != nil {
+		t.Fatalf("ResolveAuth(collapsed //): %v", err)
+	}
+	if collapsedHit != secret {
+		t.Fatalf("ResolveAuth(collapsed //) = %+v, want %+v", collapsedHit, secret)
+	}
+
+	// Dot-segment prefixes supplied to WithAuthSource must be rejected rather
+	// than cleaned/widened to the parent registry authority.
+	nonWideningKC := NewKeychain(WithAuthSource("r.io/team/..", secret))
+	for _, probe := range []string{"r.io", "r.io/other", "r.io/team"} {
+		got, err := nonWideningKC.ResolveAuth(ctx, probe)
+		if err != nil || !got.IsZero() {
+			t.Fatalf("WithAuthSource(r.io/team/..) resolved %q -> (%+v, %v), want anonymous", probe, got, err)
+		}
+	}
+}
+
+func TestWithAuthSourceCanonicalizationAndEndToEndAuth(t *testing.T) {
+	isolateAmbientAuthEnv(t)
+	installFakeCredHelpers(t, "echo", "token")
+
+	// 1. Direct prefixMatches & normalizeAuthKey boundary guards.
+	if prefixMatches("", "r.io") || prefixMatches("r.io", "") || prefixMatches("", "") {
+		t.Fatal("prefixMatches accepted an empty target or prefix")
+	}
+	for raw, want := range map[string]string{
+		"":                            "",
+		"   ":                         "",
+		"///":                         "",
+		"https://":                    "",
+		"http://":                     "",
+		"https:// /team":              "",
+		"/ /team":                     "",
+		"docker.io":                   "index.docker.io",
+		"registry-1.docker.io":        "index.docker.io",
+		"https://index.docker.io/v1/": "index.docker.io",
+		"HTTP://DOCKER.IO/v2/":        "index.docker.io",
+		"docker.io/MyOrg":             "index.docker.io/MyOrg",
+		"GHCR.IO/myorg/":              "ghcr.io/myorg",
+		"https://r.io/team/":          "r.io/team",
+		"/r.io/team/app/":             "r.io/team/app",
+		"r.io/v2":                     "r.io/v2",
+		"r.io/v2/":                    "r.io",
+	} {
+		if got := normalizeAuthKey(raw); got != want {
+			t.Fatalf("normalizeAuthKey(%q) = %q, want %q", raw, got, want)
+		}
+	}
+	if got := targetSegmentPrefixes("https://"); got != nil {
+		t.Fatalf("targetSegmentPrefixes(https://) = %v, want nil", got)
+	}
+
+	// 2. Nil receiver, nil ctx, and pre-canceled ctx on BOTH creds hit and miss.
+	var nilKC *ocifsKeychain
+	//lint:ignore SA1012 intentionally exercising nil context handling
+	if ac, err := nilKC.ResolveAuth(nil, "docker.io/library/alpine"); err != nil || !ac.IsZero() {
+		t.Fatalf("nilKC.ResolveAuth(nil, ...) = (%+v, %v), want zero, nil", ac, err)
+	}
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := nilKC.ResolveAuth(canceledCtx, "docker.io/library/alpine"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("nilKC.ResolveAuth(canceled, ...) = %v, want context.Canceled", err)
+	}
+
+	// Deterministic last-option-wins across Docker Hub aliases + case/scheme/slash canonicalization
+	// + empty/scheme-only WithAuthSource no-op rejection.
+	authOpts := []Option{
+		WithAuthSource("", AuthConfig{Username: "empty-must-be-ignored", Password: "bad"}),
+		WithAuthSource("https://", AuthConfig{Username: "scheme-only-ignored", Password: "bad"}),
+		WithAuthSource("docker.io", AuthConfig{Username: "hub-first", Password: "pw1"}),
+		WithAuthSource("registry-1.docker.io", AuthConfig{Username: "hub-override", Password: "pw2"}),
+		WithAuthSource("docker.io/myorg", AuthConfig{Username: "hub-myorg", Password: "pw-org"}),
+		WithAuthSource("GHCR.IO/myorg", AuthConfig{Username: "ghcr-myorg", Password: "pw-ghcr"}),
+		WithAuthSource("https://r.io/team/", AuthConfig{Username: "r-team", Password: "pw-team"}),
+	}
+	kc := NewKeychain(authOpts...)
+
+	//lint:ignore SA1012 intentionally exercising nil context handling
+	if ac, err := kc.ResolveAuth(nil, "docker.io/myorg/app"); err != nil || ac.Username != "hub-myorg" {
+		t.Fatalf("kc.ResolveAuth(nil, docker.io/myorg/app) = (%+v, %v), want hub-myorg", ac, err)
+	}
+	// Pre-canceled ctx MUST fail before returning an o.creds hit AND on a miss.
+	if _, err := kc.ResolveAuth(canceledCtx, "docker.io/myorg/app"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("kc.ResolveAuth(canceled, hit) = %v, want context.Canceled", err)
+	}
+	if _, err := kc.ResolveAuth(canceledCtx, "unmatched.example.com/app"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("kc.ResolveAuth(canceled, miss) = %v, want context.Canceled", err)
+	}
+
+	for target, wantUser := range map[string]string{
+		"docker.io/myorg/app":            "hub-myorg",
+		"index.docker.io/myorg/app":      "hub-myorg",
+		"registry-1.docker.io/myorg/app": "hub-myorg",
+		"docker.io/other/app":            "hub-override",
+		"https://index.docker.io/v1/":    "hub-override",
+		"https://ghcr.io/myorg/app/":     "ghcr-myorg",
+		"/r.io/team/app":                 "r-team",
+		"unmatched.example.com/app":      "",
+		"":                               "",
+		"https://":                       "",
+	} {
+		ac, err := kc.ResolveAuth(context.Background(), target)
+		if err != nil {
+			t.Fatalf("ResolveAuth(%q): %v", target, err)
+		}
+		if ac.Username != wantUser {
+			t.Fatalf("ResolveAuth(%q) = %q, want %q", target, ac.Username, wantUser)
+		}
+	}
+
+	// 3. Ambient credsStore / credHelpers / auths queried with URL-form targets
+	// ("https://ghcr.io/org/repo" and "https://index.docker.io/v1/").
+	ambDir := t.TempDir()
+	ghcrInline := base64.StdEncoding.EncodeToString([]byte("ghcr-inline:secret"))
+	ambJSON := `{
+		"credsStore": "echo",
+		"credHelpers": {
+			"https://tok.example.io": "token"
+		},
+		"auths": {
+			"https://ghcr.io": {"auth": "` + ghcrInline + `"}
+		}
+	}`
+	if err := os.WriteFile(filepath.Join(ambDir, "config.json"), []byte(ambJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DOCKER_CONFIG", ambDir)
+
+	ambKC := NewKeychain(WithEnableDefaultKeychain())
+	hubAmb, err := ambKC.ResolveAuth(context.Background(), "https://index.docker.io/v1/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hubAmb.Username != "helper-user" || hubAmb.Password != "pw:"+defaultDockerHubAuthKey {
+		t.Fatalf("ambient credsStore for https://index.docker.io/v1/ = %+v, want pw:%s", hubAmb, defaultDockerHubAuthKey)
+	}
+	ghcrAmb, err := ambKC.ResolveAuth(context.Background(), "https://ghcr.io/org/repo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// credsStore ("echo") runs before inline auths and MUST receive "ghcr.io", never "https:".
+	if ghcrAmb.Username != "helper-user" || ghcrAmb.Password != "pw:ghcr.io" {
+		t.Fatalf("ambient credsStore for https://ghcr.io/org/repo = %+v, want pw:ghcr.io", ghcrAmb)
+	}
+	tokAmb, err := ambKC.ResolveAuth(context.Background(), "https://tok.example.io/org/repo/")
+	if err != nil || tokAmb.IdentityToken != "tok-secret-123" {
+		t.Fatalf("ambient credHelpers for https://tok.example.io/org/repo/ = (%+v, %v)", tokAmb, err)
+	}
+	// Inline auths alone (without credsStore) queried via URL target.
+	inlineOnlyDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(inlineOnlyDir, "config.json"), []byte(`{"auths":{"https://ghcr.io":{"auth":"`+ghcrInline+`"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DOCKER_CONFIG", inlineOnlyDir)
+	if got := resolvedUser(t, ambKC, "https://ghcr.io/org/repo"); got != "ghcr-inline" {
+		t.Fatalf("ambient inline auths for https://ghcr.io/org/repo = %q, want ghcr-inline", got)
+	}
+	if emptyAmb, err := ambKC.ResolveAuth(context.Background(), "https://"); err != nil || !emptyAmb.IsZero() {
+		t.Fatalf("ambient ResolveAuth(https://) = (%+v, %v), want zero", emptyAmb, err)
+	}
+
+	// 4. End-to-end OCIFS.Pull and Registry.Resolve across aliased/cased/schemed WithAuthSource prefixes.
+	amd64 := Platform{OS: "linux", Architecture: "amd64"}
+	fixture := testPlatformImage(t, oci.ToV1Platform(amd64), "hello", "world")
+	wantDigV1, err := fixture.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	innerReg := newInProcessMultiHostAuthRegistry(t, fixture, map[string][2]string{
+		"index.docker.io/myorg/app": {"hub-myorg", "pw-org"},
+		"index.docker.io/other/app": {"hub-override", "pw2"},
+		"ghcr.io/myorg/app":         {"ghcr-myorg", "pw-ghcr"},
+		"r.io/team/app":             {"r-team", "pw-team"},
+		"unmatched.io/team/app":     {"nobody", "secret"},
+	})
+
+	storeOpts := append([]Option{
+		WithWorkDir(filepath.Join(t.TempDir(), "work")),
+		WithDefaultPlatform(amd64),
+		WithPullPolicy(PullAlways),
+		WithTransport(innerReg),
+	}, authOpts...)
+	ofs, err := New(storeOpts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ofs.Close()
+	reg := ofs.Registry()
+
+	for _, ref := range []string{
+		"docker.io/myorg/app:v1",
+		"index.docker.io/myorg/app:v1",
+		"registry-1.docker.io/myorg/app:v1",
+		"docker.io/other/app:v1",
+		"ghcr.io/myorg/app:v1",
+		"r.io/team/app:v1",
+	} {
+		gotDig, rErr := reg.Resolve(context.Background(), ref)
+		if rErr != nil {
+			t.Fatalf("Registry.Resolve(%q): %v", ref, rErr)
+		}
+		if gotDig.String() != wantDigV1.String() {
+			t.Fatalf("Registry.Resolve(%q) = %s, want %s", ref, gotDig, wantDigV1)
+		}
+		pulled, pErr := ofs.Pull(context.Background(), ref)
+		if pErr != nil {
+			t.Fatalf("OCIFS.Pull(%q): %v", ref, pErr)
+		}
+		if pulled.Digest().String() != wantDigV1.String() {
+			t.Fatalf("OCIFS.Pull(%q) = %s, want %s", ref, pulled.Digest(), wantDigV1)
+		}
+	}
+
+	// Unmatched registry must receive anonymous credentials (not the ignored "" WithAuthSource!) and be refused.
+	if _, err := reg.Resolve(context.Background(), "unmatched.io/team/app:v1"); !errors.Is(err, ErrRegistry) {
+		t.Fatalf("Registry.Resolve(unmatched) = %v, want ErrRegistry", err)
+	}
+	if _, err := ofs.Pull(context.Background(), "unmatched.io/team/app:v1"); !errors.Is(err, ErrRegistry) {
+		t.Fatalf("OCIFS.Pull(unmatched) = %v, want ErrRegistry", err)
+	}
+}
+
+func newInProcessMultiHostAuthRegistry(t *testing.T, img v1.Image, repoCreds map[string][2]string) http.RoundTripper {
+	t.Helper()
+	inner := registry.New(registry.Logger(log.New(io.Discard, "", 0)))
+	open := handlerRoundTripper{h: inner}
+	for repoKey := range repoCreds {
+		ref, err := name.ParseReference(repoKey + ":v1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := remote.Write(ref, img, remote.WithTransport(open)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	extractRepo := func(urlPath string) string {
+		rest, ok := strings.CutPrefix(urlPath, "/v2/")
+		if !ok || rest == "" {
+			return ""
+		}
+		for _, marker := range []string{"/manifests/", "/blobs/"} {
+			if idx := strings.Index(rest, marker); idx > 0 {
+				return rest[:idx]
+			}
+		}
+		return ""
+	}
+
+	gated := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host := canonicalRegistryHost(r.URL.Host)
+		if host == "" {
+			host = canonicalRegistryHost(r.Host)
+		}
+		if r.URL.Path == "/token" {
+			scope := r.URL.Query().Get("scope")
+			repo := ""
+			if after, ok := strings.CutPrefix(scope, "repository:"); ok {
+				repo, _, _ = strings.Cut(after, ":")
+			}
+			key := host
+			if repo != "" {
+				key = host + "/" + repo
+			}
+			want, ok := repoCreds[key]
+			u, p, hasBasic := r.BasicAuth()
+			if !ok || !hasBasic || u != want[0] || p != want[1] {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"token":"tok:`+key+`"}`)
+			return
+		}
+
+		repo := extractRepo(r.URL.Path)
+		if repo == "" {
+			if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer tok:"+host+"/") {
+				w.Header().Set("WWW-Authenticate", `Bearer realm="https://`+r.URL.Host+`/token",service="fixture"`)
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			inner.ServeHTTP(w, r)
+			return
+		}
+		key := host + "/" + repo
+		if r.Header.Get("Authorization") != "Bearer tok:"+key {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="https://`+r.URL.Host+`/token",service="fixture",scope="repository:`+repo+`:pull"`)
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		inner.ServeHTTP(w, r)
+	})
+	return handlerRoundTripper{h: gated}
 }

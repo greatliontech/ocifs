@@ -5,8 +5,6 @@ package commit
 import (
 	"archive/tar"
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"io"
 	"os"
 	"path/filepath"
@@ -14,19 +12,18 @@ import (
 	"testing"
 	"time"
 
-	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"golang.org/x/sys/unix"
 
 	"github.com/greatliontech/ocifs/internal/layer"
+	"github.com/greatliontech/ocifs/internal/oci"
 	"github.com/greatliontech/ocifs/internal/scratchtest"
 	"github.com/greatliontech/ocifs/internal/upper"
 )
 
 var baseTime = time.Date(2024, 6, 1, 9, 0, 0, 500, time.UTC)
 
-func digestOf(content string) v1.Hash {
-	sum := sha256.Sum256([]byte(content))
-	return v1.Hash{Algorithm: "sha256", Hex: hex.EncodeToString(sum[:])}
+func digestOf(content string) oci.Digest {
+	return oci.SHA256Bytes([]byte(content))
 }
 
 // Base fixtures carry the invoking user's ids: an unprivileged

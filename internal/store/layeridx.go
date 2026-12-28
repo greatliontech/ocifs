@@ -7,10 +7,10 @@ import (
 	"os"
 	"time"
 
-	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/greatliontech/pando"
 
 	"github.com/greatliontech/ocifs/internal/layer"
+	"github.com/greatliontech/ocifs/internal/oci"
 )
 
 // The layeridx keyspace (docs/specs/store.md REQ-store-bookkeeping)
@@ -24,7 +24,7 @@ import (
 
 const layerIdxVersion = 1
 
-func layerKey(d v1.Hash) []byte {
+func layerKey(d oci.Digest) []byte {
 	k := make([]byte, 0, len(d.Algorithm)+1+len(d.Hex))
 	k = append(k, d.Algorithm...)
 	k = append(k, 0x00)
@@ -173,7 +173,7 @@ func decodeLayer(data []byte) (layer.Layer, error) {
 		if err != nil {
 			return nil, err
 		}
-		e.Digest = v1.Hash{Algorithm: algo, Hex: hex}
+		e.Digest = oci.Digest{Algorithm: algo, Hex: hex}
 	}
 	if err := r.done(); err != nil {
 		return nil, err
@@ -240,7 +240,7 @@ func readTime(r *binReader) (time.Time, error) {
 // round-trips through (tar headers legitimately carry zero times).
 var zeroTimeSec = time.Time{}.Unix()
 
-func layerIdxGetTx(tx *pando.Tx, layerDigest v1.Hash) (layer.Layer, error) {
+func layerIdxGetTx(tx *pando.Tx, layerDigest oci.Digest) (layer.Layer, error) {
 	ks, err := tx.Tree(ksLayerIdx)
 	if err != nil {
 		return nil, err
@@ -263,7 +263,7 @@ func layerIdxGetTx(tx *pando.Tx, layerDigest v1.Hash) (layer.Layer, error) {
 // LayerIdxGet loads the index for layerDigest. A missing row is
 // os.ErrNotExist for the caller's heal path, exactly as a foreign
 // version.
-func (b *bookkeeping) LayerIdxGet(ctx context.Context, layerDigest v1.Hash) (layer.Layer, error) {
+func (b *bookkeeping) LayerIdxGet(ctx context.Context, layerDigest oci.Digest) (layer.Layer, error) {
 	var l layer.Layer
 	err := viewContext(ctx, b.db, func(rtx *pando.Tx) error {
 		var err error
@@ -276,7 +276,7 @@ func (b *bookkeeping) LayerIdxGet(ctx context.Context, layerDigest v1.Hash) (lay
 // LayerIdxGetBatch loads the indexes for all digests in one read
 // transaction so cached multi-layer assembly acquires a single
 // cross-process reader slot rather than one per layer.
-func (b *bookkeeping) LayerIdxGetBatch(ctx context.Context, digests []v1.Hash) ([]layer.Layer, error) {
+func (b *bookkeeping) LayerIdxGetBatch(ctx context.Context, digests []oci.Digest) ([]layer.Layer, error) {
 	if len(digests) == 0 {
 		return nil, nil
 	}
@@ -298,7 +298,7 @@ func (b *bookkeeping) LayerIdxGetBatch(ctx context.Context, digests []v1.Hash) (
 }
 
 // LayerIdxPut publishes the index for layerDigest.
-func (b *bookkeeping) LayerIdxPut(ctx context.Context, layerDigest v1.Hash, l layer.Layer) error {
+func (b *bookkeeping) LayerIdxPut(ctx context.Context, layerDigest oci.Digest, l layer.Layer) error {
 	return b.db.Update(ctx, func(tx *pando.Tx) error {
 		ks, err := tx.Tree(ksLayerIdx)
 		if err != nil {

@@ -14,6 +14,7 @@ import (
 
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 
+	"github.com/greatliontech/ocifs/internal/oci"
 	"github.com/greatliontech/ocifs/internal/upper"
 )
 
@@ -72,7 +73,7 @@ func TestCommitUpperMaterializesLocally(t *testing.T) {
 	// A fresh store instance over the same root, network cut: the
 	// committed image is fully local.
 	offline := newStoreAt(t, dir, PullIfNotPresent, linuxAMD64, cutTransport(t))
-	got, err := offline.Image(context.Background(), LocalRef(digest), nil)
+	got, err := offline.Image(context.Background(), oci.LocalRef(digest), nil)
 	if err != nil {
 		t.Fatalf("committed image did not materialize offline: %v", err)
 	}
@@ -233,7 +234,7 @@ func TestLocalNamespaceNeverDials(t *testing.T) {
 		{reg: "sub.ocifs.local", want: false},
 		{reg: "myocifs.local", want: false},
 	} {
-		if got := IsLocalRegistry(tc.reg); got != tc.want {
+		if got := oci.IsLocalRegistry(tc.reg); got != tc.want {
 			t.Fatalf("IsLocalRegistry(%q) = %v, want %v", tc.reg, got, tc.want)
 		}
 	}
@@ -251,7 +252,7 @@ func TestLocalNamespaceNeverDials(t *testing.T) {
 	for _, policy := range []PullPolicy{PullIfNotPresent, PullAlways, PullNever} {
 		cut := newStoreAt(t, dir, policy, linuxAMD64, cutTransport(t))
 		for _, badRef := range []string{
-			LocalRegistry + "/commits:latest",
+			oci.LocalRegistry + "/commits:latest",
 			"OCIFS.LOCAL/commits:v1",
 			"ocifs.local:5000/commits@" + digest.String(),
 			"OCIFS.LOCAL:5000/commits:v1",
@@ -279,13 +280,13 @@ func TestLocalNamespaceNeverDials(t *testing.T) {
 	if err := json.Unmarshal(raw, &man); err != nil {
 		t.Fatal(err)
 	}
-	committedLayer := man.Layers[len(man.Layers)-1].Digest
+	committedLayer := oci.FromV1Hash(man.Layers[len(man.Layers)-1].Digest)
 	deleteLayerIdxRow(t, dir, committedLayer)
 	if err := os.Remove(filepath.Join(blob, committedLayer.Hex)); err != nil {
 		t.Fatal(err)
 	}
 	cut := newStoreAt(t, dir, PullAlways, linuxAMD64, cutTransport(t))
-	if _, err := cut.Image(context.Background(), LocalRef(digest), nil); err == nil {
+	if _, err := cut.Image(context.Background(), oci.LocalRef(digest), nil); err == nil {
 		t.Fatal("damaged local image materialized")
 	}
 
@@ -298,10 +299,10 @@ func TestLocalNamespaceNeverDials(t *testing.T) {
 	}
 	cut = newStoreAt(t, dir, PullAlways, linuxAMD64, cutTransport(t))
 	cut.verifier = func(context.Context, ResolvedIdentity) error { return nil }
-	if _, err := cut.Resolve(context.Background(), LocalRef(digest)); err == nil || !strings.Contains(err.Error(), "store-resident, never fetched") {
+	if _, err := cut.Resolve(context.Background(), oci.LocalRef(digest)); err == nil || !strings.Contains(err.Error(), "store-resident, never fetched") {
 		t.Fatalf("damaged local top-level artifact resolved: %v", err)
 	}
-	if _, err := cut.Image(context.Background(), LocalRef(digest), nil); err == nil || !strings.Contains(err.Error(), "store-resident, never fetched") {
+	if _, err := cut.Image(context.Background(), oci.LocalRef(digest), nil); err == nil || !strings.Contains(err.Error(), "store-resident, never fetched") {
 		t.Fatalf("damaged local top-level artifact acquired under a verifier: %v", err)
 	}
 }

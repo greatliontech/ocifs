@@ -9,12 +9,12 @@ import (
 	"path/filepath"
 	"runtime"
 
-	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/uuid"
 	"github.com/greatliontech/oslock"
 
 	"github.com/greatliontech/ocifs/internal/export"
 	"github.com/greatliontech/ocifs/internal/layer"
+	"github.com/greatliontech/ocifs/internal/oci"
 )
 
 // ErrIntegrity reports unrecoverable corruption in content-addressed
@@ -204,7 +204,7 @@ func (s *Store) ExportVerified(ctx context.Context, img *Image) (string, error) 
 	tmp := filepath.Join(parent, ".export-"+uid1.String())
 	condemned := filepath.Join(parent, ".export-condemned-"+uid2.String())
 
-	opClaim, err := s.BeginOp(ctx, opKindExport, []v1.Hash{h}, []string{tmp, condemned})
+	opClaim, err := s.BeginOp(ctx, opKindExport, []oci.Digest{h}, []string{tmp, condemned})
 	if err != nil {
 		return "", err
 	}
@@ -282,17 +282,17 @@ func (s *Store) ExportVerified(ctx context.Context, img *Image) (string, error) 
 // state, and a target observable at its path is complete. The
 // existence check up front spares a doomed materialization. The
 // rename's own guard still governs the race window.
-func (s *Store) ExportTo(ctx context.Context, view *layer.View, targetDir string, pin v1.Hash) error {
+func (s *Store) ExportTo(ctx context.Context, view *layer.View, targetDir string, pin oci.Digest) error {
 	return s.exportTo(ctx, view, targetDir, pin, s.verifyCachedExports)
 }
 
 // ExportVerifiedTo materializes view into targetDir after verifying
 // that every referenced content-CAS blob hashes to its digest.
-func (s *Store) ExportVerifiedTo(ctx context.Context, view *layer.View, targetDir string, pin v1.Hash) error {
+func (s *Store) ExportVerifiedTo(ctx context.Context, view *layer.View, targetDir string, pin oci.Digest) error {
 	return s.exportTo(ctx, view, targetDir, pin, true)
 }
 
-func (s *Store) exportTo(ctx context.Context, view *layer.View, targetDir string, pin v1.Hash, verify bool) error {
+func (s *Store) exportTo(ctx context.Context, view *layer.View, targetDir string, pin oci.Digest, verify bool) error {
 	if _, err := os.Lstat(targetDir); err == nil {
 		return fmt.Errorf("export target %s already exists", targetDir)
 	} else if !errors.Is(err, fs.ErrNotExist) {
@@ -312,7 +312,7 @@ func (s *Store) exportTo(ctx context.Context, view *layer.View, targetDir string
 // final and renames it into place, so a directory observable at the
 // final path is complete — a crash leaves no directory or a stale
 // temporary, never a partial tree (REQ-export-atomic).
-func (s *Store) materializeAt(ctx context.Context, view *layer.View, final string, pin v1.Hash, verify bool) error {
+func (s *Store) materializeAt(ctx context.Context, view *layer.View, final string, pin oci.Digest, verify bool) error {
 	parent := filepath.Dir(final)
 	uid, err := uuid.NewRandom()
 	if err != nil {
@@ -323,7 +323,7 @@ func (s *Store) materializeAt(ctx context.Context, view *layer.View, final strin
 	// live) and owns the temporary — registered BEFORE the directory
 	// exists, so CAS blobs stay pinned throughout materialization and
 	// no window shows an unowned temporary to a concurrent debris sweep.
-	opClaim, err := s.BeginOp(ctx, opKindExport, []v1.Hash{pin}, []string{tmp})
+	opClaim, err := s.BeginOp(ctx, opKindExport, []oci.Digest{pin}, []string{tmp})
 	if err != nil {
 		return err
 	}

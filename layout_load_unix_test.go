@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/google/go-containerregistry/pkg/registry"
-	v1 "github.com/google/go-containerregistry/pkg/v1"
 
 	"github.com/greatliontech/ocifs/internal/scratchtest"
 	"github.com/greatliontech/ocifs/internal/upper"
@@ -36,8 +35,8 @@ func TestCommitImageIndexPushRoundTrip(t *testing.T) {
 	writeTree(t, baseTree, map[string]string{"bin/app": "hello-amd64"}, 0o644, time.Unix(0, 0))
 	baseIdx, err := BuildIndex(ctx, BuildSpec{
 		Config: ImageConfig{Entrypoint: []string{"/bin/app"}, RequireEntrypointInLayers: true},
-		Platforms: map[string]PlatformSpec{
-			"linux/amd64": {Layers: []LayerSource{{Dir: baseTree}}},
+		Platforms: map[Platform]PlatformSpec{
+			{OS: "linux", Architecture: "amd64"}: {Layers: []LayerSource{{Dir: baseTree}}},
 		},
 	})
 	if err != nil {
@@ -46,7 +45,7 @@ func TestCommitImageIndexPushRoundTrip(t *testing.T) {
 
 	ofs, err := New(
 		WithWorkDir(filepath.Join(scratch, "store-src")),
-		WithDefaultPlatform(v1.Platform{OS: "linux", Architecture: "amd64"}),
+		WithDefaultPlatform(Platform{OS: "linux", Architecture: "amd64"}),
 		WithGetenv(func(string) string { return "" }),
 	)
 	if err != nil {
@@ -91,7 +90,7 @@ func TestCommitImageIndexPushRoundTrip(t *testing.T) {
 
 	dstStore, err := New(
 		WithWorkDir(filepath.Join(scratch, "store-dst")),
-		WithDefaultPlatform(v1.Platform{OS: "linux", Architecture: "amd64"}),
+		WithDefaultPlatform(Platform{OS: "linux", Architecture: "amd64"}),
 		WithGetenv(func(string) string { return "" }),
 	)
 	if err != nil {

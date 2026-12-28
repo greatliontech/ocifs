@@ -16,12 +16,12 @@ import (
 	"testing"
 	"time"
 
-	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/hanwen/go-fuse/v2/fs"
 	"github.com/hanwen/go-fuse/v2/fuse"
 	"golang.org/x/sys/unix"
 
 	"github.com/greatliontech/ocifs/internal/layer"
+	"github.com/greatliontech/ocifs/internal/oci"
 	"github.com/greatliontech/ocifs/internal/projection"
 	"github.com/greatliontech/ocifs/internal/scratchtest"
 )
@@ -38,7 +38,7 @@ func mountWritable(t *testing.T) (mnt, upperRoot string) {
 	dir := scratchtest.Dir(t, "fusefs")
 	content := []byte("base-content")
 	sum := sha256.Sum256(content)
-	digest := v1.Hash{Algorithm: "sha256", Hex: hex.EncodeToString(sum[:])}
+	digest := oci.Digest{Algorithm: "sha256", Hex: hex.EncodeToString(sum[:])}
 	blobPath := filepath.Join(dir, digest.Hex)
 	if err := os.WriteFile(blobPath, content, 0o644); err != nil {
 		t.Fatal(err)
@@ -65,13 +65,13 @@ func mountWritable(t *testing.T) (mnt, upperRoot string) {
 	if err := os.Mkdir(upperRoot, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	m, err := projection.NewMergedWritable(p, upperRoot, func(h v1.Hash) (io.ReadCloser, error) {
+	m, err := projection.NewMergedWritable(p, upperRoot, func(h oci.Digest) (io.ReadCloser, error) {
 		return os.Open(blobPath)
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	root := NewWritable(m, func(v1.Hash) string { return blobPath })
+	root := NewWritable(m, func(oci.Digest) string { return blobPath })
 	mnt = filepath.Join(dir, "mnt")
 	if err := os.Mkdir(mnt, 0o755); err != nil {
 		t.Fatal(err)
@@ -381,7 +381,7 @@ func TestWritableNodeReleaseNilHandleAndFillAttrRace(t *testing.T) {
 	dir := scratchtest.Dir(t, "fusefs-wnode")
 	content := []byte("base-content")
 	sum := sha256.Sum256(content)
-	digest := v1.Hash{Algorithm: "sha256", Hex: hex.EncodeToString(sum[:])}
+	digest := oci.Digest{Algorithm: "sha256", Hex: hex.EncodeToString(sum[:])}
 	blobPath := filepath.Join(dir, digest.Hex)
 	if err := os.WriteFile(blobPath, content, 0o644); err != nil {
 		t.Fatal(err)
@@ -400,7 +400,7 @@ func TestWritableNodeReleaseNilHandleAndFillAttrRace(t *testing.T) {
 	if err := os.MkdirAll(upperRoot, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	m, err := projection.NewMergedWritable(proj, upperRoot, func(v1.Hash) (io.ReadCloser, error) {
+	m, err := projection.NewMergedWritable(proj, upperRoot, func(oci.Digest) (io.ReadCloser, error) {
 		return os.Open(blobPath)
 	})
 	if err != nil {
@@ -420,7 +420,7 @@ func TestWritableNodeReleaseNilHandleAndFillAttrRace(t *testing.T) {
 	}
 	_ = f.Close()
 
-	wn := &wnode{s: &wshared{m: m, blobPath: func(v1.Hash) string { return blobPath }}, n: created}
+	wn := &wnode{s: &wshared{m: m, blobPath: func(oci.Digest) string { return blobPath }}, n: created}
 
 	// Releasing a failed copy-up handle (h.f == nil, h.upper == true) must not panic.
 	nilH := &whandle{f: nil, upper: true}
@@ -509,7 +509,7 @@ func TestWritableNodeReleaseNilHandleAndFillAttrRace(t *testing.T) {
 
 	// Mounted go-fuse bridge deduplication: repeated Lookup on an already-live
 	// upper inode must reuse the existing *wnode without leaking O_PATH pins.
-	bridgeRoot := NewWritable(m, func(v1.Hash) string { return blobPath })
+	bridgeRoot := NewWritable(m, func(oci.Digest) string { return blobPath })
 	_ = fs.NewNodeFS(bridgeRoot, nil)
 	rw := bridgeRoot.(*wnode)
 	var eout fuse.EntryOut

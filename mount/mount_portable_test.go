@@ -18,7 +18,6 @@ import (
 
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/registry"
-	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/empty"
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
@@ -188,7 +187,7 @@ func TestImageMountWaitAndUnmountSynchronization(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	claim1, err := st.RegisterMountRecordClaimed(t.Context(), id1, v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("a", 64)}, "", mountDir1, stateDir1, lock1, nil)
+	claim1, err := st.RegisterMountRecordClaimed(t.Context(), id1, ocifs.Digest{Algorithm: "sha256", Hex: strings.Repeat("a", 64)}, "", mountDir1, stateDir1, lock1, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -249,7 +248,7 @@ func TestImageMountWaitAndUnmountSynchronization(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	claim2, err := st.RegisterMountRecordClaimed(t.Context(), id2, v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("b", 64)}, "", mountDir2, stateDir2, lock2, nil)
+	claim2, err := st.RegisterMountRecordClaimed(t.Context(), id2, ocifs.Digest{Algorithm: "sha256", Hex: strings.Repeat("b", 64)}, "", mountDir2, stateDir2, lock2, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -271,7 +270,7 @@ func TestImageMountWaitAndUnmountSynchronization(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	claim3, err := st.RegisterMountRecordClaimed(t.Context(), id3, v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("c", 64)}, "", mountDir3, stateDir3, lock3, nil)
+	claim3, err := st.RegisterMountRecordClaimed(t.Context(), id3, ocifs.Digest{Algorithm: "sha256", Hex: strings.Repeat("c", 64)}, "", mountDir3, stateDir3, lock3, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -292,5 +291,38 @@ func TestImageMountWaitAndUnmountSynchronization(t *testing.T) {
 	}
 	if _, err := st.MountRecord(t.Context(), id3); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("MountRecord after retry Unmount = %v, want os.ErrNotExist", err)
+	}
+}
+
+func TestImageMountIDAndWithPlatform(t *testing.T) {
+	var nilMount *ImageMount
+	if got := nilMount.ID(); got != "" {
+		t.Fatalf("nil ImageMount.ID() = %q, want empty", got)
+	}
+	if got := nilMount.Digest(); !got.IsZero() {
+		t.Fatalf("nil ImageMount.Digest() = %v, want zero", got)
+	}
+	if got := nilMount.ConfigFile(); got != nil {
+		t.Fatalf("nil ImageMount.ConfigFile() = %+v, want nil", got)
+	}
+
+	var zeroMount ImageMount
+	if got := zeroMount.Digest(); !got.IsZero() {
+		t.Fatalf("zero ImageMount.Digest() = %v, want zero", got)
+	}
+	if got := zeroMount.ConfigFile(); got != nil {
+		t.Fatalf("zero ImageMount.ConfigFile() = %+v, want nil", got)
+	}
+
+	im := &ImageMount{id: "mnt-test-42"}
+	if got := im.ID(); got != "mnt-test-42" {
+		t.Fatalf("ImageMount.ID() = %q, want %q", got, "mnt-test-42")
+	}
+
+	var cfg mountSettings
+	wantPlat := ocifs.Platform{OS: "linux", Architecture: "arm64", Variant: "v8"}
+	WithPlatform(wantPlat)(&cfg)
+	if cfg.platform == nil || *cfg.platform != wantPlat {
+		t.Fatalf("WithPlatform = %+v, want %+v", cfg.platform, wantPlat)
 	}
 }

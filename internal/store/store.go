@@ -43,7 +43,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
@@ -54,13 +53,9 @@ import (
 
 	"github.com/greatliontech/ocifs/internal/atomicfile"
 	"github.com/greatliontech/ocifs/internal/cas"
-	"github.com/greatliontech/ocifs/internal/export"
 	"github.com/greatliontech/ocifs/internal/layer"
+	"github.com/greatliontech/ocifs/internal/oci"
 )
-
-// Error is an immutable sentinel error returned by package store.
-// It aliases export.Error so store and export sentinels share one type.
-type Error = export.Error
 
 // ErrPreLayoutStore reports a work directory written by an ocifs
 // version predating the tiered store layout. Its blobs/ tier mixed
@@ -95,9 +90,9 @@ const errIncomplete Error = "store state incomplete"
 
 type Store struct {
 	path            string
-	auth            authn.Keychain
+	auth            oci.Keychain
 	pullPolicy      PullPolicy
-	defaultPlatform v1.Platform
+	defaultPlatform oci.Platform
 	bk              *bookkeeping
 	cas             *cas.CAS
 	ociDir          string
@@ -215,7 +210,7 @@ type Internal struct{}
 // is shared.
 type Config struct {
 	Path string
-	Auth authn.Keychain
+	Auth oci.Keychain
 	// PullPolicy is named, never defaulted: a Config that leaves it
 	// unset is refused, so an omission cannot pick a policy that
 	// dials.
@@ -223,7 +218,7 @@ type Config struct {
 	// A zero DefaultPlatform falls back to the host-derived
 	// platform — host os/arch, linux on darwin
 	// (REQ-store-platform-default).
-	DefaultPlatform v1.Platform
+	DefaultPlatform oci.Platform
 	// A nil Verifier disables the verification seam
 	// (verification-seam.md REQ-seam-optional).
 	Verifier Verifier
@@ -318,7 +313,7 @@ func NewStore(cfg Config) (*Store, error) {
 	}
 
 	platform := cfg.DefaultPlatform
-	if platform.Equals(v1.Platform{}) {
+	if platform.IsZero() {
 		platform = hostPlatform()
 	}
 
@@ -438,7 +433,7 @@ func validMountID(id string) bool {
 // BlobPath returns the on-disk path of the content-CAS blob a
 // unified-view entry names by digest. The blob may not exist if the
 // store was damaged. Consumers surface read errors.
-func (s *Store) BlobPath(h v1.Hash) string {
+func (s *Store) BlobPath(h oci.Digest) string {
 	return s.cas.Path(h)
 }
 
@@ -454,8 +449,8 @@ type request struct {
 	// REQ-seam-input) — while name resolution uses the parsed form.
 	rawRef   string
 	ref      name.Reference
-	digest   *v1.Hash
-	platform v1.Platform
+	digest   *oci.Digest
+	platform oci.Platform
 	explicit bool
 	// policy is the pull policy this request resolves and fetches
 	// under: the store's, or one the request states for itself.
@@ -466,25 +461,22 @@ type request struct {
 // reference carrying its digest so it never re-resolves a tag
 // (REQ-store-digest-entry) — for the requested platform (nil: the
 // store's default).
-func (s *Store) newRequest(imageRef string, platform *v1.Platform) (request, error) {
-	ref, err := parseStoreReference(imageRef)
+func (s *Store) newRequest(imageRef string, platform *oci.Platform) (request, error) {
+	parsed, err := oci.ParseStoreReference(imageRef)
 	if err != nil {
 		return request{}, err
 	}
-	reg := ref.Context().RegistryStr()
-	if IsLocalRegistry(reg) && !strings.EqualFold(reg, LocalRegistry) {
-		return request{}, fmt.Errorf("reference %s: reserved %s namespace does not accept a port or trailing dot", ref, LocalRegistry)
+	ref, err := oci.ToGGCRReference(parsed)
+	if err != nil {
+		return request{}, err
 	}
 	req := request{rawRef: imageRef, ref: ref, platform: s.defaultPlatform, explicit: platform != nil, policy: s.pullPolicy}
 	if platform != nil {
 		req.platform = *platform
 	}
-	if d, ok := ref.(name.Digest); ok {
-		h, err := v1.NewHash(d.DigestStr())
-		if err != nil {
-			return request{}, err
-		}
-		req.digest = &h
+	if parsed.IsDigest() {
+		d := parsed.Digest()
+		req.digest = &d
 	}
 	return req, nil
 }
@@ -495,12 +487,12 @@ func (s *Store) newRequest(imageRef string, platform *v1.Platform) (request, err
 // failing as under Never whatever the surrounding DNS makes of the
 // name (REQ-store-local-images).
 func (s *Store) newFetcher(req request) *fetcher {
-	return &fetcher{store: s, repo: req.ref.Context(), policy: req.policy, allowed: req.policy != PullNever && !IsLocalRegistry(req.ref.Context().RegistryStr())}
+	return &fetcher{store: s, repo: req.ref.Context(), policy: req.policy, allowed: req.policy != PullNever && !oci.IsLocalRegistry(req.ref.Context().RegistryStr())}
 }
 
 // Image materializes imageRef for the requested platform (nil: the
 // store's default) and returns the platform-selected image.
-func (s *Store) Image(ctx context.Context, imageRef string, platform *v1.Platform) (*Image, error) {
+func (s *Store) Image(ctx context.Context, imageRef string, platform *oci.Platform) (*Image, error) {
 	req, err := s.newRequest(imageRef, platform)
 	if err != nil {
 		return nil, err
@@ -544,7 +536,7 @@ func (s *Store) Image(ctx context.Context, imageRef string, platform *v1.Platfor
 // sweep past the retention grace collects it. The platform
 // is irrelevant to resolution — the seam judges the top-level
 // artifact, before any platform selection — so none is requested.
-func (s *Store) Resolve(ctx context.Context, imageRef string) (v1.Hash, error) {
+func (s *Store) Resolve(ctx context.Context, imageRef string) (oci.Digest, error) {
 	return s.ResolveUnder(ctx, imageRef, s.pullPolicy)
 }
 
@@ -553,26 +545,26 @@ func (s *Store) Resolve(ctx context.Context, imageRef string) (v1.Hash, error) {
 // it holds cached asks Always of the one call. A store held at Never
 // is its consumer's word that it dials for nothing, so a call asks
 // nothing past it. A value that is none of the three is refused.
-func (s *Store) ResolveUnder(ctx context.Context, imageRef string, policy PullPolicy) (v1.Hash, error) {
+func (s *Store) ResolveUnder(ctx context.Context, imageRef string, policy PullPolicy) (oci.Digest, error) {
 	if err := checkPolicy(policy); err != nil {
-		return emptyHash, err
+		return oci.Digest{}, err
 	}
 	if s.pullPolicy == PullNever && policy != PullNever {
-		return emptyHash, fmt.Errorf("pull policy %s asked of a store held at Never", policy)
+		return oci.Digest{}, fmt.Errorf("pull policy %s asked of a store held at Never", policy)
 	}
 	req, err := s.newRequest(imageRef, nil)
 	if err != nil {
-		return emptyHash, err
+		return oci.Digest{}, err
 	}
 	req.policy = policy
 	lg := &leaseGuard{s: s}
 	defer lg.release(context.WithoutCancel(ctx))
 	top, _, _, err := s.resolveTop(ctx, req, lg)
 	if err != nil {
-		return emptyHash, err
+		return oci.Digest{}, err
 	}
 	if err := s.verify(ctx, req, top, lg); err != nil {
-		return emptyHash, err
+		return oci.Digest{}, err
 	}
 	return top, nil
 }
@@ -624,10 +616,10 @@ func (s *Store) imageAttempt(ctx context.Context, req request, lg *leaseGuard) (
 // policy, retaining a remotely fetched top-level artifact in oci/
 // before returning. The second result reports whether the
 // reference-cache entry must still be recorded after materialization.
-func (s *Store) resolveTop(ctx context.Context, req request, lg *leaseGuard) (v1.Hash, bool, bool, error) {
+func (s *Store) resolveTop(ctx context.Context, req request, lg *leaseGuard) (oci.Digest, bool, bool, error) {
 	cached, found, err := s.bk.RefGet(ctx, req.ref)
 	if err != nil {
-		return emptyHash, false, false, err
+		return oci.Digest{}, false, false, err
 	}
 
 	// Digest-form: the digest is the identity — no resolution, no
@@ -639,14 +631,14 @@ func (s *Store) resolveTop(ctx context.Context, req request, lg *leaseGuard) (v1
 	// The local namespace is digest-addressed and never dialed: a
 	// tag under it resolves to nothing, under every policy
 	// (REQ-store-local-images overrides the pull policy wholesale).
-	if IsLocalRegistry(req.ref.Context().RegistryStr()) {
-		return emptyHash, false, false, fmt.Errorf("reference %s: the %s namespace is digest-addressed", req.ref, LocalRegistry)
+	if oci.IsLocalRegistry(req.ref.Context().RegistryStr()) {
+		return oci.Digest{}, false, false, oci.NewReferenceError(oci.RefLocalTagUnsupported, req.rawRef, "")
 	}
 
 	switch req.policy {
 	case PullNever:
 		if !found {
-			return emptyHash, false, false, fmt.Errorf("image %s not found in cache and pull policy is 'Never'", req.ref)
+			return oci.Digest{}, false, false, fmt.Errorf("image %s not found in cache and pull policy is 'Never'", req.ref)
 		}
 		return cached, false, false, nil
 	case PullIfNotPresent:
@@ -657,12 +649,12 @@ func (s *Store) resolveTop(ctx context.Context, req request, lg *leaseGuard) (v1
 		if found {
 			desc, err := remote.Head(req.ref, s.remoteOpts(ctx)...)
 			if err != nil {
-				return emptyHash, false, false, WrapRegistryError(err)
+				return oci.Digest{}, false, false, WrapRegistryError(err)
 			}
 			// Top-level to top-level: a HEAD on a multi-platform
 			// reference returns the index digest, and the ref cache
 			// records exactly that (REQ-store-pull-policy).
-			if desc.Digest == cached {
+			if oci.FromV1Hash(desc.Digest) == cached {
 				return cached, false, false, nil
 			}
 		}
@@ -670,23 +662,24 @@ func (s *Store) resolveTop(ctx context.Context, req request, lg *leaseGuard) (v1
 
 	desc, err := remote.Get(req.ref, s.remoteOpts(ctx)...)
 	if err != nil {
-		return emptyHash, false, false, WrapRegistryError(err)
+		return oci.Digest{}, false, false, WrapRegistryError(err)
 	}
 	// Retention is this request's first content-tier write: the
 	// lease span starts here (REQ-store-single-writer).
 	if err := lg.ensure(ctx); err != nil {
-		return emptyHash, false, false, err
+		return oci.Digest{}, false, false, err
 	}
-	if err := s.writeOCIBlob(desc.Digest, func() (io.ReadCloser, error) {
+	top := oci.FromV1Hash(desc.Digest)
+	if err := s.writeOCIBlob(top, func() (io.ReadCloser, error) {
 		return io.NopCloser(bytes.NewReader(desc.Manifest)), nil
 	}); err != nil {
-		return emptyHash, false, false, err
+		return oci.Digest{}, false, false, err
 	}
-	return desc.Digest, true, found && cached != desc.Digest, nil
+	return top, true, found && cached != top, nil
 }
 
 func (s *Store) remoteOpts(ctx context.Context) []remote.Option {
-	opts := []remote.Option{remote.WithAuthFromKeychain(s.auth), remote.WithContext(ctx)}
+	opts := []remote.Option{remote.WithAuthFromKeychain(oci.GGCRKeychain(s.auth)), remote.WithContext(ctx)}
 	if s.transport != nil {
 		opts = append(opts, remote.WithTransport(s.transport))
 	}
@@ -723,7 +716,7 @@ func checkPolicy(p PullPolicy) error {
 	return fmt.Errorf("pull policy %s is not one of IfNotPresent, Always, Never", p)
 }
 
-func (f *fetcher) manifest(ctx context.Context, h v1.Hash) ([]byte, error) {
+func (f *fetcher) manifest(ctx context.Context, h oci.Digest) ([]byte, error) {
 	desc, err := remote.Get(f.repo.Digest(h.String()), f.store.remoteOpts(ctx)...)
 	if err != nil {
 		return nil, WrapRegistryError(err)
@@ -731,7 +724,7 @@ func (f *fetcher) manifest(ctx context.Context, h v1.Hash) ([]byte, error) {
 	return desc.Manifest, nil
 }
 
-func (f *fetcher) blob(ctx context.Context, h v1.Hash) (io.ReadCloser, error) {
+func (f *fetcher) blob(ctx context.Context, h oci.Digest) (io.ReadCloser, error) {
 	l, err := remote.Layer(f.repo.Digest(h.String()), f.store.remoteOpts(ctx)...)
 	if err != nil {
 		return nil, WrapRegistryError(err)
@@ -750,7 +743,7 @@ func (f *fetcher) blob(ctx context.Context, h v1.Hash) (io.ReadCloser, error) {
 // pass (caller holds the ingest lock): exactly the missing pieces
 // are fetched by digest, retention is re-completed, and layers are
 // unpacked — in the spec's ingest order (REQ-store-ingest-order).
-func (s *Store) assemble(ctx context.Context, req request, top v1.Hash, f *fetcher) (*Image, error) {
+func (s *Store) assemble(ctx context.Context, req request, top oci.Digest, f *fetcher) (*Image, error) {
 	topRaw, err := s.ensureManifest(ctx, f, top)
 	if err != nil {
 		return nil, err
@@ -776,7 +769,7 @@ func (s *Store) assemble(ctx context.Context, req request, top v1.Hash, f *fetch
 		if desc.Digest.Algorithm == "" || desc.Digest.Hex == "" {
 			return nil, fmt.Errorf("index %s: selected child descriptor has no digest", top)
 		}
-		child = desc.Digest
+		child = oci.FromV1Hash(desc.Digest)
 		childRaw, err = s.ensureManifest(ctx, f, child)
 		if err != nil {
 			return nil, err
@@ -805,13 +798,14 @@ func (s *Store) assemble(ctx context.Context, req request, top v1.Hash, f *fetch
 		}
 	}
 
-	cfgRaw, err := s.readBlob(ctx, f, m.Config.Digest)
+	cfgDigest := oci.FromV1Hash(m.Config.Digest)
+	cfgRaw, err := s.readBlob(ctx, f, cfgDigest)
 	if err != nil {
 		return nil, err
 	}
 	conf, err := v1.ParseConfigFile(bytes.NewReader(cfgRaw))
 	if err != nil {
-		return nil, fmt.Errorf("config %s: %w", m.Config.Digest, err)
+		return nil, fmt.Errorf("config %s: %w", cfgDigest, err)
 	}
 
 	// Only an explicit platform constrains a direct manifest
@@ -820,7 +814,7 @@ func (s *Store) assemble(ctx context.Context, req request, top v1.Hash, f *fetch
 	if topKind == kindManifest && req.explicit {
 		if !configMatchesPlatform(req.platform, conf) {
 			return nil, fmt.Errorf("manifest %s is for platform %s, not the requested %s",
-				child, (&v1.Platform{OS: conf.OS, Architecture: conf.Architecture, Variant: conf.Variant, OSVersion: conf.OSVersion}).String(),
+				child, (oci.Platform{OS: conf.OS, Architecture: conf.Architecture, Variant: conf.Variant, OSVersion: conf.OSVersion}).String(),
 				req.platform.String())
 		}
 	}
@@ -833,8 +827,11 @@ func (s *Store) assemble(ctx context.Context, req request, top v1.Hash, f *fetch
 	// a shared route (a digest pull of the child, an overlapping
 	// image), and completing without the append would record a ref
 	// whose top-level artifact oci/index.json never enumerates.
-	for _, ld := range m.Layers {
-		if err := s.ensureBlob(ctx, f, ld.Digest); err != nil {
+	layerDigests := make([]oci.Digest, len(m.Layers))
+	for i, ld := range m.Layers {
+		d := oci.FromV1Hash(ld.Digest)
+		layerDigests[i] = d
+		if err := s.ensureBlob(ctx, f, d); err != nil {
 			return nil, err
 		}
 	}
@@ -850,7 +847,7 @@ func (s *Store) assemble(ctx context.Context, req request, top v1.Hash, f *fetch
 		if err := s.appendDescriptor(v1.Descriptor{
 			MediaType: topMediaType,
 			Size:      int64(len(topRaw)),
-			Digest:    top,
+			Digest:    oci.ToV1Hash(top),
 		}); err != nil {
 			return nil, err
 		}
@@ -858,11 +855,7 @@ func (s *Store) assemble(ctx context.Context, req request, top v1.Hash, f *fetch
 
 	var layers []layer.Layer
 	if f == nil {
-		digests := make([]v1.Hash, len(m.Layers))
-		for i, ld := range m.Layers {
-			digests[i] = ld.Digest
-		}
-		batch, err := s.bk.LayerIdxGetBatch(ctx, digests)
+		batch, err := s.bk.LayerIdxGetBatch(ctx, layerDigests)
 		if err != nil {
 			if isHealableLayerIdxErr(err) {
 				return nil, errIncomplete
@@ -876,9 +869,9 @@ func (s *Store) assemble(ctx context.Context, req request, top v1.Hash, f *fetch
 		}
 		layers = batch
 	} else {
-		layers = make([]layer.Layer, len(m.Layers))
-		for i, ld := range m.Layers {
-			l, err := s.bk.LayerIdxGet(ctx, ld.Digest)
+		layers = make([]layer.Layer, len(layerDigests))
+		for i, ld := range layerDigests {
+			l, err := s.bk.LayerIdxGet(ctx, ld)
 			if err != nil && !isHealableLayerIdxErr(err) {
 				return nil, err
 			}
@@ -886,16 +879,16 @@ func (s *Store) assemble(ctx context.Context, req request, top v1.Hash, f *fetch
 				// Missing or unreadable index, or an index naming a
 				// content blob that is gone: re-derive both from the
 				// retained compressed layer (REQ-store-self-heal).
-				l, err = s.unpackLayer(ctx, ld.Digest)
+				l, err = s.unpackLayer(ctx, ld)
 				if err != nil {
-					return nil, fmt.Errorf("unpack layer %s: %w", ld.Digest, err)
+					return nil, fmt.Errorf("unpack layer %s: %w", ld, err)
 				}
 			}
 			layers[i] = l
 		}
 	}
 
-	return &Image{h: child, conf: conf, layers: layers}, nil
+	return &Image{h: child, conf: oci.FromV1ConfigFile(conf), layers: layers}, nil
 }
 
 // isHealableLayerIdxErr reports whether a LayerIdx lookup error indicates a
@@ -906,7 +899,7 @@ func isHealableLayerIdxErr(err error) bool {
 	return errors.Is(err, os.ErrNotExist) || errors.Is(err, errBinTruncated) || errors.Is(err, errBinTrailing)
 }
 
-func (s *Store) ociBlobPath(h v1.Hash) string {
+func (s *Store) ociBlobPath(h oci.Digest) string {
 	return filepath.Join(s.ociDir, "blobs", h.Algorithm, h.Hex)
 }
 
@@ -915,7 +908,7 @@ func (s *Store) ociBlobPath(h v1.Hash) string {
 // mutate. The registry's manifest endpoint serves them. The fetch is
 // digest-verified before anything is written
 // (REQ-store-ingest-verified).
-func (s *Store) ensureManifest(ctx context.Context, f *fetcher, h v1.Hash) ([]byte, error) {
+func (s *Store) ensureManifest(ctx context.Context, f *fetcher, h oci.Digest) ([]byte, error) {
 	raw, err := os.ReadFile(s.ociBlobPath(h))
 	if err == nil {
 		return raw, nil
@@ -927,8 +920,8 @@ func (s *Store) ensureManifest(ctx context.Context, f *fetcher, h v1.Hash) ([]by
 		return nil, errIncomplete
 	}
 	if !f.allowed {
-		if IsLocalRegistry(f.repo.RegistryStr()) {
-			return nil, fmt.Errorf("artifact %s is not retained in oci/ and %s images are store-resident, never fetched: the local commit is damaged", h, LocalRegistry)
+		if oci.IsLocalRegistry(f.repo.RegistryStr()) {
+			return nil, fmt.Errorf("artifact %s is not retained in oci/ and %s images are store-resident, never fetched: the local commit is damaged", h, oci.LocalRegistry)
 		}
 		return nil, fmt.Errorf("artifact %s is not retained in oci/ and pull policy %s forbids fetching it", h, f.policy)
 	}
@@ -947,7 +940,7 @@ func (s *Store) ensureManifest(ctx context.Context, f *fetcher, h v1.Hash) ([]by
 // ensureBlob guarantees the config or compressed-layer blob h exists
 // in oci/, fetching it by digest from the blob endpoint when absent
 // and the pass may mutate.
-func (s *Store) ensureBlob(ctx context.Context, f *fetcher, h v1.Hash) error {
+func (s *Store) ensureBlob(ctx context.Context, f *fetcher, h oci.Digest) error {
 	if _, err := os.Stat(s.ociBlobPath(h)); err == nil {
 		return nil
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -959,7 +952,7 @@ func (s *Store) ensureBlob(ctx context.Context, f *fetcher, h v1.Hash) error {
 // readBlob returns the blob bytes at h, fetching a missing blob under
 // ensureBlob's rules first — one classification for a missing blob,
 // whether the caller wants bytes or existence.
-func (s *Store) readBlob(ctx context.Context, f *fetcher, h v1.Hash) ([]byte, error) {
+func (s *Store) readBlob(ctx context.Context, f *fetcher, h oci.Digest) ([]byte, error) {
 	raw, err := os.ReadFile(s.ociBlobPath(h))
 	if err == nil {
 		return raw, nil
@@ -977,13 +970,13 @@ func (s *Store) readBlob(ctx context.Context, f *fetcher, h v1.Hash) ([]byte, er
 // reports incomplete state, PullNever fails naming the blob
 // (REQ-store-self-heal), and otherwise the blob is fetched by digest
 // and published.
-func (s *Store) fetchMissingBlob(ctx context.Context, f *fetcher, h v1.Hash) error {
+func (s *Store) fetchMissingBlob(ctx context.Context, f *fetcher, h oci.Digest) error {
 	if f == nil {
 		return errIncomplete
 	}
 	if !f.allowed {
-		if IsLocalRegistry(f.repo.RegistryStr()) {
-			return fmt.Errorf("blob %s is missing from oci/ and %s images are store-resident, never fetched: the local commit is damaged", h, LocalRegistry)
+		if oci.IsLocalRegistry(f.repo.RegistryStr()) {
+			return fmt.Errorf("blob %s is missing from oci/ and %s images are store-resident, never fetched: the local commit is damaged", h, oci.LocalRegistry)
 		}
 		return fmt.Errorf("blob %s is missing from oci/ and pull policy %s forbids fetching it", h, f.policy)
 	}
@@ -1048,7 +1041,7 @@ func IsImageManifestBytes(raw []byte) error {
 // one present before the write is skipped unread, one published
 // meanwhile by a concurrent pull is the same bytes, the write never
 // replacing it.
-func (s *Store) writeOCIBlob(h v1.Hash, open func() (io.ReadCloser, error)) error {
+func (s *Store) writeOCIBlob(h oci.Digest, open func() (io.ReadCloser, error)) error {
 	path := s.ociBlobPath(h)
 	if _, err := os.Stat(path); err == nil {
 		return nil
@@ -1070,7 +1063,7 @@ func (s *Store) writeOCIBlob(h v1.Hash, open func() (io.ReadCloser, error)) erro
 // with digest h. Reads race appendDescriptor's atomic replacement
 // safely: a reader sees a complete old or new document, never a torn
 // one.
-func (s *Store) descriptorListed(h v1.Hash) (bool, error) {
+func (s *Store) descriptorListed(h oci.Digest) (bool, error) {
 	data, err := os.ReadFile(filepath.Join(s.ociDir, "index.json"))
 	if err != nil {
 		return false, err
@@ -1080,7 +1073,7 @@ func (s *Store) descriptorListed(h v1.Hash) (bool, error) {
 		return false, fmt.Errorf("oci/index.json: %w", err)
 	}
 	for _, d := range idx.Manifests {
-		if d.Digest == h {
+		if oci.FromV1Hash(d.Digest) == h {
 			return true, nil
 		}
 	}
@@ -1117,7 +1110,7 @@ func (s *Store) appendDescriptor(desc v1.Descriptor) error {
 // names exists in the CAS. A false answer is a self-heal trigger.
 func (s *Store) blobsPresent(l layer.Layer) bool {
 	for _, e := range l {
-		if e.Digest == (v1.Hash{}) {
+		if e.Digest.IsZero() {
 			continue
 		}
 		if _, err := os.Stat(s.cas.Path(e.Digest)); err != nil {
@@ -1133,7 +1126,7 @@ func (s *Store) blobsPresent(l layer.Layer) bool {
 // the oci/ blob exists. Compression is detected from the bytes
 // (gzip, zstd, or none), not the manifest's media type — the digest
 // already fixed the bytes, and the bytes carry their own framing.
-func (s *Store) unpackLayer(ctx context.Context, ld v1.Hash) (layer.Layer, error) {
+func (s *Store) unpackLayer(ctx context.Context, ld oci.Digest) (layer.Layer, error) {
 	blobPath := s.ociBlobPath(ld)
 	vl, err := tarball.LayerFromOpener(func() (io.ReadCloser, error) {
 		return os.Open(blobPath)

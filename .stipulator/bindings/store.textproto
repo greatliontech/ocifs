@@ -8,7 +8,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/ocifs/internal/cas.CAS.Put"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "3d3a2f2c6de0687e559e24d03d2c5cd2b455a360a9eae00164a4447da52a652c"
+  shape_hash: "75d65f8b8c4b59f8c2a6ab365790d0073edb07ac74184a55e72d638ca00faaa3"
 }
 
 bindings {
@@ -108,7 +108,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/ocifs/internal/cas.CAS.Put"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "3d3a2f2c6de0687e559e24d03d2c5cd2b455a360a9eae00164a4447da52a652c"
+  shape_hash: "75d65f8b8c4b59f8c2a6ab365790d0073edb07ac74184a55e72d638ca00faaa3"
 }
 
 bindings {
@@ -198,7 +198,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/ocifs/internal/store.Store.Image"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "a98d96b22fd993cd1cbaf69d13d188d741ee44e15e34e861e429f51f2b73d838"
+  shape_hash: "d9e4a17429a9f2bb1848e444007aec41bc92969ee5f9b8beb0924a2ea8ae20d9"
 }
 
 bindings {
@@ -208,7 +208,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/ocifs/internal/store.Store.assemble"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "eaf27d514bfadb5d290f4902ca341aeff9448a6dfad7a26eb7bb255ee1f17c41"
+  shape_hash: "3aec363c53c7f27291bcceea50577688a82ca2153f6995752e06e2828d8466d6"
 }
 
 bindings {
@@ -218,7 +218,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/ocifs/internal/store.fetcher.blob"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "bff619149b7a7ec8677c15ee7ce227e971e6cfe8284bad79e6f6c573eae2e360"
+  shape_hash: "0c59afed711c4eae0f39ea226cc0d4f6ddbdf0176afb306b0990229c5d23e605"
 }
 
 bindings {
@@ -228,7 +228,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/ocifs/internal/store.fetcher.manifest"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "9c33ceef96006ee22359970c91531f3e98e0782f2fc79b2e7d9641252660bd94"
+  shape_hash: "2d0d50a54112d1f1ced47b3b5d51b4e10e71e504ea8a233949c18a5dd62686a6"
 }
 
 bindings {
@@ -238,7 +238,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/ocifs/internal/store.Store.assemble"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "eaf27d514bfadb5d290f4902ca341aeff9448a6dfad7a26eb7bb255ee1f17c41"
+  shape_hash: "3aec363c53c7f27291bcceea50577688a82ca2153f6995752e06e2828d8466d6"
 }
 
 bindings {
@@ -248,7 +248,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/ocifs/internal/store.Store.ensureBlob"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "a2ace45ada17635bc83eb21edc75086227891c57109b233eb720949bdbb3f6d3"
+  shape_hash: "f4581d0a0f8eed16db83ea6ba56884cdad25fef70933b7471eaedede981b49d1"
 }
 
 bindings {
@@ -288,7 +288,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/ocifs/internal/store.Store.Image"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "a98d96b22fd993cd1cbaf69d13d188d741ee44e15e34e861e429f51f2b73d838"
+  shape_hash: "d9e4a17429a9f2bb1848e444007aec41bc92969ee5f9b8beb0924a2ea8ae20d9"
 }
 
 bindings {
@@ -318,7 +318,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/ocifs/internal/store.Store.Image"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "a98d96b22fd993cd1cbaf69d13d188d741ee44e15e34e861e429f51f2b73d838"
+  shape_hash: "d9e4a17429a9f2bb1848e444007aec41bc92969ee5f9b8beb0924a2ea8ae20d9"
 }
 
 bindings {
@@ -338,7 +338,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/ocifs/internal/store.Store.resolveTop"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "865c1077e72c9ae2d780ad714f65d169932b94d6536565c351cb95f79093d8ff"
+  shape_hash: "288ac6ee1d08f3dfdfb966a7475d38f95def132f6cbaa3937a6bc48d78bbc48c"
 }
 
 bindings {
@@ -388,7 +388,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/ocifs/internal/store.Store.Image"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "a98d96b22fd993cd1cbaf69d13d188d741ee44e15e34e861e429f51f2b73d838"
+  shape_hash: "d9e4a17429a9f2bb1848e444007aec41bc92969ee5f9b8beb0924a2ea8ae20d9"
 }
 
 bindings {
@@ -418,7 +418,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/ocifs/internal/store.selectChild"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "e57f51a7b00572a7f085f612d8f88f77e6e4925c28c7d29a450d7dda8d4d2a3e"
+  shape_hash: "a080f952a5b80af6afc8a49083d479c997ccfa94c44894e3ca598800791d19ec"
 }
 
 bindings {
@@ -498,7 +498,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/ocifs/internal/store.Store.assemble"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "eaf27d514bfadb5d290f4902ca341aeff9448a6dfad7a26eb7bb255ee1f17c41"
+  shape_hash: "3aec363c53c7f27291bcceea50577688a82ca2153f6995752e06e2828d8466d6"
 }
 
 bindings {
@@ -528,7 +528,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/ocifs/internal/store.fallbackPlatform"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "aa36bad9e4fd0629802cc2f64e29648ed029efd69b728a8ef5e05c513cefa960"
+  shape_hash: "2db7a56470fe5c8a0b2df172221fa8dfb56d0682ef26ab77a012ec93cef5a5f3"
 }
 
 bindings {
@@ -1028,7 +1028,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/ocifs/internal/store.Store.RegisterMountRecordArbitrated"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "766540271b680b048fbdcdfe738756151b596245ee7e19374acf8b5e5e868425"
+  shape_hash: "622a4c8501746ce00a9e26e5687879b3b12f64f88a648e7515a158a57869ef1d"
 }
 
 bindings {
@@ -1286,16 +1286,6 @@ bindings {
   content_hash: "85d96f646c5245e46770ca8e4648ebfe3b440986e1e7a8febbc9d273872dd90b"
   source_hash: "6bc4fedd342667ef508e942421144fd4cc99f1dabb7f122bc7b36e7d0b14d7d1"
   backend: "go"
-  symbol: "github.com/greatliontech/ocifs/internal/store.IsLocalRegistry"
-  role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "8e04ed39e9a7113d66d2bd4522b62a03ecff26bff4cc260826fbc7ea1a3dde5e"
-}
-
-bindings {
-  requirement_id: "REQ-store-local-images"
-  content_hash: "85d96f646c5245e46770ca8e4648ebfe3b440986e1e7a8febbc9d273872dd90b"
-  source_hash: "6bc4fedd342667ef508e942421144fd4cc99f1dabb7f122bc7b36e7d0b14d7d1"
-  backend: "go"
   symbol: "github.com/greatliontech/ocifs.TestLocalNamespaceCasePortAndTrailingDotIsolation"
   role: BINDING_ROLE_TESTS
   shape_hash: "26c517681b8135228df9fab149c4d7b683a889f1fbd3bbd5c783cce794ecbbad"
@@ -1379,4 +1369,14 @@ bindings {
   symbol: "github.com/greatliontech/ocifs/internal/store.TestLoadOpTempAndForeignOpSweepProtection"
   role: BINDING_ROLE_TESTS
   shape_hash: "6c79590ec12c3188a5aad58c39a4750b7cbc99e36317874f3ff4d0182638f47b"
+}
+
+bindings {
+  requirement_id: "REQ-store-local-images"
+  content_hash: "85d96f646c5245e46770ca8e4648ebfe3b440986e1e7a8febbc9d273872dd90b"
+  source_hash: "6bc4fedd342667ef508e942421144fd4cc99f1dabb7f122bc7b36e7d0b14d7d1"
+  backend: "go"
+  symbol: "github.com/greatliontech/ocifs/internal/oci.IsLocalRegistry"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "2138e302586c2ab2d0194e9dceb5edff762463cda5c7e958e6707c67724c40db"
 }

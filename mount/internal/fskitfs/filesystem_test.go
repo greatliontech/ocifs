@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"log"
 	"net/http/httptest"
@@ -15,13 +16,13 @@ import (
 
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/registry"
-	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/empty"
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/tarball"
 	fskit "github.com/greatliontech/fskit-go"
 
+	"github.com/greatliontech/ocifs/internal/oci"
 	"github.com/greatliontech/ocifs/internal/scratchtest"
 	"github.com/greatliontech/ocifs/internal/store"
 )
@@ -115,7 +116,7 @@ func TestLoadVolumeEndToEnd(t *testing.T) {
 	// every write inside the campaign's observation bracket).
 	scratch := scratchtest.Dir(t, "fskitfs")
 	storeDir := filepath.Join(scratch, "store")
-	s, err := store.NewStore(store.Config{Path: storeDir, Auth: anonKeychain{}, PullPolicy: store.PullIfNotPresent, DefaultPlatform: v1.Platform{}, Verifier: nil, AutoGC: false, GCGrace: 0})
+	s, err := store.NewStore(store.Config{Path: storeDir, Auth: nil, PullPolicy: store.PullIfNotPresent, DefaultPlatform: oci.Platform{}, Verifier: nil, AutoGC: false, GCGrace: 0})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,6 +195,12 @@ func TestLoadVolumeEndToEnd(t *testing.T) {
 	if _, _, err := loadVolume(cfg2); err == nil {
 		t.Fatal("state-less load accepted")
 	}
+
+	cfg3 := cfg
+	cfg3.Platform = "invalid"
+	if _, _, err := loadVolume(cfg3); !errors.Is(err, oci.ErrInvalidPlatform) {
+		t.Fatalf("invalid platform load = %v, want ErrInvalidPlatform", err)
+	}
 }
 
 // TestEnumerateCookieWrapDoesNotPanic: the kernel forwards cookies
@@ -213,7 +220,7 @@ func TestEnumerateCookieWrapDoesNotPanic(t *testing.T) {
 func TestProbeRecognizesOnlyStoreLayouts(t *testing.T) {
 	scratch := scratchtest.Dir(t, "fskitfs")
 	storeDir := filepath.Join(scratch, "probe-store")
-	s, err := store.NewStore(store.Config{Path: storeDir, Auth: anonKeychain{}, PullPolicy: store.PullNever, DefaultPlatform: v1.Platform{}, Verifier: nil, AutoGC: false, GCGrace: 0})
+	s, err := store.NewStore(store.Config{Path: storeDir, Auth: nil, PullPolicy: store.PullNever, DefaultPlatform: oci.Platform{}, Verifier: nil, AutoGC: false, GCGrace: 0})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -250,7 +257,7 @@ func (r fakeResource) BlockDevice() (fskit.BlockDevice, bool) { return nil, fals
 // bookkeeping record, as any inspecting process would.
 func readMountRecord(t *testing.T, storeDir, id string) (store.MountRecord, error) {
 	t.Helper()
-	s, err := store.NewStore(store.Config{Path: storeDir, Auth: anonKeychain{}, PullPolicy: store.PullNever, DefaultPlatform: v1.Platform{}, Verifier: nil, AutoGC: false, GCGrace: 0})
+	s, err := store.NewStore(store.Config{Path: storeDir, Auth: nil, PullPolicy: store.PullNever, DefaultPlatform: oci.Platform{}, Verifier: nil, AutoGC: false, GCGrace: 0})
 	if err != nil {
 		t.Fatal(err)
 	}

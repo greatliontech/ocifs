@@ -4,7 +4,6 @@ package projection
 
 import (
 	"errors"
-	"fmt"
 	"os"
 	"path"
 	"path/filepath"
@@ -92,7 +91,7 @@ func (m *Merged) rename(srcDir *Node, srcName string, dstDir *Node, dstName stri
 		return nil
 	}
 	if strings.HasPrefix(dp, sp+"/") {
-		return fmt.Errorf("rename into own subtree: %w", ErrInvalid)
+		return ErrInvalid
 	}
 
 	dst, dstOK, err := m.Lookup(dstDir, dstName)
@@ -350,7 +349,7 @@ func (m *Merged) Link(target *Node, dir *Node, name string) (*Node, error) {
 	}
 	n, ok, err := m.Lookup(dir, name)
 	if err != nil || !ok {
-		return nil, fmt.Errorf("linked %q not presented: %w", p, ErrIO)
+		return nil, ErrIO
 	}
 	return n, nil
 }
@@ -408,7 +407,7 @@ func (m *Merged) Mknod(dir *Node, name string, kind Kind, mode uint32, rdev uppe
 	}
 	n, ok, err := m.Lookup(dir, name)
 	if err != nil || !ok {
-		return nil, fmt.Errorf("created %q not presented: %w", p, ErrIO)
+		return nil, ErrIO
 	}
 	return n, nil
 }

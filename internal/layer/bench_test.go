@@ -6,11 +6,11 @@ import (
 	"testing"
 	"time"
 
-	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/greatliontech/ocifs/internal/oci"
 )
 
-func benchDigest(i int) v1.Hash {
-	return v1.Hash{
+func benchDigest(i int) oci.Digest {
+	return oci.Digest{
 		Algorithm: "sha256",
 		Hex:       fmt.Sprintf("%064x", i+1),
 	}

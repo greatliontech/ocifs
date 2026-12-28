@@ -3,7 +3,6 @@
 package export
 
 import (
-	"fmt"
 	"os"
 	"time"
 )
@@ -12,7 +11,7 @@ import (
 // rootfs is exact or refused, never silently thinned
 // (REQ-export-fidelity's exact-or-refused principle).
 func mkfifo(root *os.Root, name string) error {
-	return fmt.Errorf("entry %q: FIFO nodes cannot be materialized on windows", name)
+	return &ExportError{Kind: ExportFIFOUnsupported, Path: name}
 }
 
 // lchtimes is a no-op: symlink timestamps are not separately

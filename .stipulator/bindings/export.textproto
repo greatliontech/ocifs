@@ -8,7 +8,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/ocifs/internal/export.Materialize"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "5a97f2beef9ff366960bf641de6380e3811874b610aeb7fd9d220f796990eaeb"
+  shape_hash: "7e6bef8b1d116dbaf408c8af1c331e739c23daefd70f966559b4fc7c6ca2d370"
 }
 
 bindings {
@@ -98,7 +98,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/ocifs/internal/export.Materialize"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "5a97f2beef9ff366960bf641de6380e3811874b610aeb7fd9d220f796990eaeb"
+  shape_hash: "7e6bef8b1d116dbaf408c8af1c331e739c23daefd70f966559b4fc7c6ca2d370"
 }
 
 bindings {
@@ -118,7 +118,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/ocifs/internal/store.Store.materializeAt"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "d4dd67a6ec99abd2eddb6895a37f1d1d1cc2091b9619eab0a8151ea235f36947"
+  shape_hash: "3bb823826588a489c8309853cd00ca31fdb0a4688e35839546b028664004d318"
 }
 
 bindings {
@@ -198,7 +198,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/ocifs/internal/export.Materialize"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "5a97f2beef9ff366960bf641de6380e3811874b610aeb7fd9d220f796990eaeb"
+  shape_hash: "7e6bef8b1d116dbaf408c8af1c331e739c23daefd70f966559b4fc7c6ca2d370"
 }
 
 bindings {
@@ -208,7 +208,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/ocifs/internal/store.Store.materializeAt"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "d4dd67a6ec99abd2eddb6895a37f1d1d1cc2091b9619eab0a8151ea235f36947"
+  shape_hash: "3bb823826588a489c8309853cd00ca31fdb0a4688e35839546b028664004d318"
 }
 
 bindings {
@@ -289,4 +289,14 @@ bindings {
   symbol: "github.com/greatliontech/ocifs.TestConcurrentExportVerifiedAndReadOnlyTempCleanup"
   role: BINDING_ROLE_TESTS
   shape_hash: "76339a49971f4f44d10b30c384bc1988a6ac03a7b08417b9e8147a2f48ea83ae"
+}
+
+bindings {
+  requirement_id: "REQ-export-verify"
+  content_hash: "5a7ac7105638d6a0de394cf9a431b3b7a6870a266dcd34238964926f0aba32d7"
+  source_hash: "97267565479a0e33f34429e98a46d925c532565157f902d624c267369c1d7fb3"
+  backend: "go"
+  symbol: "github.com/greatliontech/ocifs/internal/export.TestMaterializeStructuredErrorEmitters"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "1502257dd29666748404f600369e3f7e7f8da3564324afd3ba8a1d681b6a8bc7"
 }

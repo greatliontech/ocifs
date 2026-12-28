@@ -12,10 +12,10 @@ import (
 	"time"
 	"unsafe"
 
-	v1 "github.com/google/go-containerregistry/pkg/v1"
 	projfs "github.com/greatliontech/projfs-go"
 	"golang.org/x/sys/windows"
 
+	"github.com/greatliontech/ocifs/internal/oci"
 	"github.com/greatliontech/ocifs/internal/projection"
 )
 
@@ -164,7 +164,7 @@ func placeholderResidue(inst *projfs.Instance, root string) []string {
 // through the report sink. The server republishes it as read-only
 // residuals
 // accumulate (REQ-proj-ro, REQ-proj-report).
-func Serve(p *projection.Projection, blobPath func(v1.Hash) string, publish projection.ReportSink, root string) (*Server, error) {
+func Serve(p *projection.Projection, blobPath func(oci.Digest) string, publish projection.ReportSink, root string) (*Server, error) {
 	var instPtr atomic.Pointer[projfs.Instance]
 	pr := &provider{
 		p:        p,

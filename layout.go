@@ -15,6 +15,7 @@ import (
 
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 
+	"github.com/greatliontech/ocifs/internal/oci"
 	"github.com/greatliontech/ocifs/internal/store"
 )
 
@@ -81,7 +82,7 @@ func (i *Index) WriteLayout(dir string) error {
 	if err != nil {
 		return err
 	}
-	if got := sha256OfBytes(rawIdx); got != i.digest {
+	if got := oci.SHA256Bytes(rawIdx); got != i.digest {
 		return fmt.Errorf("layout: index digest mismatch: got %s, want %s", got, i.digest)
 	}
 	im, err := v1.ParseIndexManifest(bytes.NewReader(rawIdx))
@@ -92,10 +93,11 @@ func (i *Index) WriteLayout(dir string) error {
 		return errors.New("layout: index contains no manifests")
 	}
 
-	writtenBlobs := make(map[v1.Hash]int64)
-	writeBlob := func(want v1.Hash, wantSize int64, open func() (io.ReadCloser, error)) error {
-		if !store.ValidSHA256Hash(want) {
-			return fmt.Errorf("layout: invalid blob digest %q", want)
+	writtenBlobs := make(map[Digest]int64)
+	writeBlob := func(wantHash v1.Hash, wantSize int64, open func() (io.ReadCloser, error)) error {
+		want := oci.FromV1Hash(wantHash)
+		if !want.Valid() {
+			return fmt.Errorf("layout: invalid blob digest %q", wantHash)
 		}
 		if wantSize < 0 {
 			return fmt.Errorf("layout: blob %s carries negative descriptor size %d", want, wantSize)
@@ -195,7 +197,7 @@ func mkdirMode(dir string, perm fs.FileMode) error {
 	return os.Chmod(dir, perm)
 }
 
-func writeLayoutFile(dst string, r io.Reader, wantHash *v1.Hash, wantSize int64) error {
+func writeLayoutFile(dst string, r io.Reader, wantHash *Digest, wantSize int64) error {
 	if wantSize < 0 {
 		return fmt.Errorf("layout: invalid negative size %d", wantSize)
 	}
@@ -218,7 +220,7 @@ func writeLayoutFile(dst string, r io.Reader, wantHash *v1.Hash, wantSize int64)
 		return fmt.Errorf("wrote %d bytes, want %d", written, wantSize)
 	}
 	if wantHash != nil {
-		got := v1.Hash{Algorithm: "sha256", Hex: hex.EncodeToString(h.Sum(nil))}
+		got := Digest{Algorithm: "sha256", Hex: hex.EncodeToString(h.Sum(nil))}
 		if got != *wantHash {
 			_ = f.Close()
 			return fmt.Errorf("digest mismatch: got %s, want %s", got, *wantHash)
@@ -233,9 +235,4 @@ func writeLayoutFile(dst string, r io.Reader, wantHash *v1.Hash, wantSize int64)
 		return err
 	}
 	return f.Close()
-}
-
-func sha256OfBytes(b []byte) v1.Hash {
-	sum := sha256.Sum256(b)
-	return v1.Hash{Algorithm: "sha256", Hex: hex.EncodeToString(sum[:])}
 }

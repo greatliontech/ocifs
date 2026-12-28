@@ -5,7 +5,7 @@ import (
 	"errors"
 	"testing"
 
-	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/greatliontech/ocifs/internal/oci"
 )
 
 func FuzzUnify(f *testing.F) {
@@ -104,7 +104,7 @@ func FuzzUnify(f *testing.F) {
 					e.Header.Mode = 0o755
 				}
 				if tf == tar.TypeReg || tf == tar.TypeRegA {
-					e.Digest = v1.Hash{Algorithm: "sha256", Hex: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}
+					e.Digest = oci.Digest{Algorithm: "sha256", Hex: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}
 				}
 				l = append(l, e)
 			}
