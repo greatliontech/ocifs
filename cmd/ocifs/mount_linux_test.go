@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,9 +18,85 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/greatliontech/ocifs/internal/scratchtest"
 )
 
-const errStdoutClosed cliError = "stdout closed"
+const (
+	errStdoutClosed      cliError = "stdout closed"
+	errForeignHold       cliError = "foreign fuse hold failed"
+	fuseHelperOpEnv               = "OCIFS_TEST_FUSE_HELPER_OP"
+	fuseHelperPathEnv             = "OCIFS_TEST_FUSE_HELPER_PATH"
+	fuseHelperBodyEnv             = "OCIFS_TEST_FUSE_HELPER_BODY"
+)
+
+type foreignReaddirReply struct {
+	Names []string `json:"names"`
+	Err   string   `json:"err,omitempty"`
+}
+
+// TestMain doubles as a foreign-process FUSE client helper for in-process
+// mount tests. On Linux, Go spawns subprocesses (including go-fuse's
+// `fusermount3 -u` during Unmount) via rawVforkSyscall(CLONE_VFORK|CLONE_VM)
+// while holding a running Go P. If the Go process hosting an in-process FUSE
+// server also held an open O_CLOEXEC regular-file descriptor inside its own
+// mountpoint, the vforked child's execve(2) -> do_close_on_exec() would send a
+// synchronous FUSE_FLUSH request over /dev/fuse while the parent's P is frozen
+// in vfork, deadlocking whenever Go GC mark termination (forEachP) coincides
+// with Unmount. Running VFS holds and file/directory I/O against in-process
+// mounts in a child process keeps zero FUSE VFS descriptors in the server's fd
+// table so do_close_on_exec never touches /dev/fuse.
+func TestMain(m *testing.M) {
+	if op := os.Getenv(fuseHelperOpEnv); op != "" {
+		os.Exit(runForeignFUSEHelper(op, os.Getenv(fuseHelperPathEnv), os.Getenv(fuseHelperBodyEnv)))
+	}
+	code := m.Run()
+	cleanupSharedTestBinary()
+	os.Exit(code)
+}
+
+func runForeignFUSEHelper(op, targetPath, body string) int {
+	switch op {
+	case "hold":
+		f, err := os.Open(targetPath)
+		if err != nil {
+			_, _ = io.WriteString(os.Stderr, err.Error()+"\n")
+			return 1
+		}
+		_, _ = io.WriteString(os.Stdout, "held\n")
+		sc := bufio.NewScanner(os.Stdin)
+		for sc.Scan() {
+			if sc.Text() == "readdir" {
+				names, rerr := f.Readdirnames(-1)
+				rep := foreignReaddirReply{Names: names}
+				if rerr != nil {
+					rep.Err = rerr.Error()
+				}
+				raw, _ := json.Marshal(rep)
+				_, _ = os.Stdout.Write(append(raw, '\n'))
+			}
+		}
+		_ = f.Close()
+		return 0
+	case "read":
+		b, err := os.ReadFile(targetPath)
+		if err != nil {
+			_, _ = io.WriteString(os.Stderr, err.Error()+"\n")
+			return 1
+		}
+		_, _ = os.Stdout.Write(b)
+		return 0
+	case "write":
+		if err := os.WriteFile(targetPath, []byte(body), 0o644); err != nil {
+			_, _ = io.WriteString(os.Stderr, err.Error()+"\n")
+			return 1
+		}
+		return 0
+	default:
+		_, _ = io.WriteString(os.Stderr, "unknown helper op: "+op+"\n")
+		return 2
+	}
+}
 
 type syncBuffer struct {
 	mu       sync.Mutex
@@ -77,30 +154,496 @@ func skipIfMutationCampaign(t *testing.T) {
 	}
 }
 
-func buildTestBinary(t *testing.T) string {
+func newLinuxScratchDir(t *testing.T) string {
 	t.Helper()
-	bin := filepath.Join(t.TempDir(), "ocifs-test-bin")
-	build := exec.Command("go", "build", "-o", bin, ".")
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("go build ocifs: %v\n%s", err, out)
-	}
-	return bin
+	dir := t.TempDir()
+	t.Cleanup(func() {
+		_ = scratchtest.ReapMounts(dir)
+	})
+	return dir
 }
 
-func registerUnmountCleanup(t *testing.T, mnt string, cmd *exec.Cmd) {
+func newLinuxHarness(t *testing.T) *testHarness {
 	t.Helper()
+	h := newHarness(t)
 	t.Cleanup(func() {
-		if cmd != nil && cmd.Process != nil {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
-		}
-		_ = exec.Command("fusermount3", "-u", mnt).Run()
-		_ = exec.Command("fusermount", "-u", mnt).Run()
+		_ = scratchtest.ReapMounts(h.rootDir)
 	})
+	return h
+}
+
+var (
+	testBinOnce sync.Once
+	testBinDir  string
+	testBinPath string
+	testBinErr  string
+)
+
+func cleanupSharedTestBinary() {
+	if testBinDir != "" {
+		_ = os.RemoveAll(testBinDir)
+	}
+}
+
+func buildTestBinary(t *testing.T) string {
+	t.Helper()
+	testBinOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "ocifs-cli-testbin-*")
+		if err != nil {
+			testBinErr = err.Error()
+			return
+		}
+		testBinDir = dir
+		bin := filepath.Join(dir, "ocifs-test-bin")
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		build := exec.CommandContext(ctx, "go", "build", "-o", bin, ".")
+		build.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+		if out, err := build.CombinedOutput(); err != nil {
+			testBinErr = err.Error() + "\n" + string(out)
+			return
+		}
+		testBinPath = bin
+	})
+	if testBinErr != "" {
+		t.Fatalf("go build ocifs: %s", testBinErr)
+	}
+	return testBinPath
+}
+
+func runSubprocess(t *testing.T, bin string, args ...string) ([]byte, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+	return cmd.CombinedOutput()
+}
+
+type foreignHold struct {
+	cmd       *exec.Cmd
+	stdinW    io.WriteCloser
+	stdoutR   *bufio.Reader
+	stderrBuf syncBuffer
+
+	closeOnce sync.Once
+	closeErr  error
+	waitOnce  sync.Once
+	waitDone  chan struct{}
+	waitErr   error
+}
+
+func startForeignHoldRaw(exe, targetPath string) (*foreignHold, string, error) {
+	cmd := exec.Command(exe)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+	cmd.Env = append(os.Environ(),
+		fuseHelperOpEnv+"=hold",
+		fuseHelperPathEnv+"="+targetPath,
+	)
+	stdinW, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, "", err
+	}
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdinW.Close()
+		return nil, "", err
+	}
+	fh := &foreignHold{
+		cmd:      cmd,
+		stdinW:   stdinW,
+		stdoutR:  bufio.NewReader(stdoutPipe),
+		waitDone: make(chan struct{}),
+	}
+	cmd.Stderr = &fh.stderrBuf
+	if err := cmd.Start(); err != nil {
+		_ = stdinW.Close()
+		return nil, "", err
+	}
+	type readyRes struct {
+		line string
+		err  error
+	}
+	ch := make(chan readyRes, 1)
+	go func() {
+		line, rerr := fh.stdoutR.ReadString('\n')
+		ch <- readyRes{line: strings.TrimSuffix(line, "\n"), err: rerr}
+	}()
+	timer := time.NewTimer(15 * time.Second)
+	defer timer.Stop()
+	select {
+	case res := <-ch:
+		if res.err != nil || res.line != "held" {
+			_ = fh.killAndWait()
+			stderr := strings.TrimSpace(fh.stderrBuf.String())
+			if res.err != nil {
+				return nil, stderr, &cliOpError{op: "hold", path: targetPath, err: res.err}
+			}
+			return nil, stderr, &cliOpError{op: "hold", path: targetPath, err: errForeignHold}
+		}
+		return fh, "", nil
+	case <-timer.C:
+		_ = fh.killAndWait()
+		return nil, strings.TrimSpace(fh.stderrBuf.String()), &cliOpError{op: "hold timeout", path: targetPath, err: errForeignHold}
+	}
+}
+
+func (fh *foreignHold) startWait() <-chan struct{} {
+	fh.waitOnce.Do(func() {
+		go func() {
+			fh.waitErr = fh.cmd.Wait()
+			close(fh.waitDone)
+		}()
+	})
+	return fh.waitDone
+}
+
+func (fh *foreignHold) killAndWait() error {
+	_ = fh.stdinW.Close()
+	if fh.cmd.Process != nil {
+		_ = fh.cmd.Process.Kill()
+	}
+	select {
+	case <-fh.startWait():
+		return fh.waitErr
+	case <-time.After(5 * time.Second):
+		return errForeignHold
+	}
+}
+
+func (fh *foreignHold) close() error {
+	fh.closeOnce.Do(func() {
+		_ = fh.stdinW.Close()
+		timer := time.NewTimer(15 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-fh.startWait():
+			fh.closeErr = fh.waitErr
+		case <-timer.C:
+			_ = fh.killAndWait()
+			fh.closeErr = errForeignHold
+		}
+	})
+	return fh.closeErr
+}
+
+func (fh *foreignHold) readdirnames(t *testing.T) []string {
+	t.Helper()
+	if _, err := io.WriteString(fh.stdinW, "readdir\n"); err != nil {
+		t.Fatalf("send readdir to foreign hold: %v", err)
+	}
+	type res struct {
+		line string
+		err  error
+	}
+	ch := make(chan res, 1)
+	go func() {
+		line, rerr := fh.stdoutR.ReadString('\n')
+		ch <- res{line: line, err: rerr}
+	}()
+	timer := time.NewTimer(15 * time.Second)
+	defer timer.Stop()
+	select {
+	case r := <-ch:
+		if r.err != nil {
+			t.Fatalf("read readdir reply from foreign hold: %v (stderr=%s)", r.err, fh.stderrBuf.String())
+		}
+		var rep foreignReaddirReply
+		if err := json.Unmarshal([]byte(r.line), &rep); err != nil {
+			t.Fatalf("decode readdir reply %q: %v", r.line, err)
+		}
+		if rep.Err != "" {
+			t.Fatalf("Readdirnames while busy failed: %s", rep.Err)
+		}
+		return rep.Names
+	case <-timer.C:
+		t.Fatalf("timed out waiting for foreign Readdirnames (stderr=%s)", fh.stderrBuf.String())
+		return nil
+	}
+}
+
+func startForeignHold(t *testing.T, targetPath string) *foreignHold {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fh, stderr, err := startForeignHoldRaw(exe, targetPath)
+	if err != nil {
+		t.Fatalf("hold %s in foreign process: %v (stderr=%s)", targetPath, err, stderr)
+	}
+	t.Cleanup(func() {
+		_ = fh.close()
+	})
+	return fh
+}
+
+func readForeignFile(t *testing.T, targetPath string) string {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, exe)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+	cmd.Env = append(os.Environ(),
+		fuseHelperOpEnv+"=read",
+		fuseHelperPathEnv+"="+targetPath,
+	)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("foreign read %s: %v (stderr=%s)", targetPath, err, stderr.String())
+	}
+	return stdout.String()
+}
+
+func writeForeignFile(t *testing.T, targetPath, body string) {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, exe)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+	cmd.Env = append(os.Environ(),
+		fuseHelperOpEnv+"=write",
+		fuseHelperPathEnv+"="+targetPath,
+		fuseHelperBodyEnv+"="+body,
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("foreign write %s: %v\n%s", targetPath, err, out)
+	}
+}
+
+type subprocessMount struct {
+	cmd      *exec.Cmd
+	stdout   io.ReadCloser
+	stderr   syncBuffer
+	waitOnce sync.Once
+	waitDone chan struct{}
+	waitErr  error
+}
+
+func startSubprocessMount(t *testing.T, mnt, bin string, args ...string) *subprocessMount {
+	t.Helper()
+	cmd := exec.Command(bin, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sm := &subprocessMount{
+		cmd:      cmd,
+		stdout:   stdoutPipe,
+		waitDone: make(chan struct{}),
+	}
+	cmd.Stderr = &sm.stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		select {
+		case <-sm.waitDone:
+		default:
+			_ = sm.cmd.Process.Kill()
+			select {
+			case <-sm.startWait():
+			case <-time.After(5 * time.Second):
+			}
+		}
+		_ = scratchtest.ReapMounts(mnt)
+	})
+	return sm
+}
+
+func (sm *subprocessMount) startWait() <-chan struct{} {
+	sm.waitOnce.Do(func() {
+		go func() {
+			sm.waitErr = sm.cmd.Wait()
+			close(sm.waitDone)
+		}()
+	})
+	return sm.waitDone
+}
+
+func (sm *subprocessMount) awaitExit(t *testing.T, label string) error {
+	t.Helper()
+	timer := time.NewTimer(15 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-sm.startWait():
+		return sm.waitErr
+	case <-timer.C:
+		t.Fatalf("timed out waiting for %s subprocess exit (stderr=%s)", label, sm.stderr.String())
+		return nil
+	}
+}
+
+type inProcessMount struct {
+	cancel   context.CancelFunc
+	doneCh   chan int
+	exitedCh chan struct{}
+}
+
+func startInProcessMount(
+	t *testing.T,
+	parentCtx context.Context,
+	rootDir string,
+	env cliEnv,
+	args []string,
+	onExit func(),
+) *inProcessMount {
+	t.Helper()
+	mountCtx, cancel := context.WithCancel(parentCtx)
+	m := &inProcessMount{
+		cancel:   cancel,
+		doneCh:   make(chan int, 1),
+		exitedCh: make(chan struct{}),
+	}
+	go func() {
+		code := runCLI(mountCtx, env, args)
+		if onExit != nil {
+			onExit()
+		}
+		m.doneCh <- code
+		close(m.exitedCh)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-m.exitedCh:
+			return
+		case <-time.After(2 * time.Second):
+		}
+		_ = scratchtest.ReapMounts(rootDir)
+		select {
+		case <-m.exitedCh:
+		case <-time.After(5 * time.Second):
+		}
+	})
+	return m
+}
+
+func readReadyLine(t *testing.T, r io.Reader, stderr interface{ String() string }) string {
+	t.Helper()
+	type result struct {
+		line string
+		err  error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		line, err := bufio.NewReader(r).ReadString('\n')
+		ch <- result{line: strings.TrimSuffix(line, "\n"), err: err}
+	}()
+	timer := time.NewTimer(15 * time.Second)
+	defer timer.Stop()
+	select {
+	case res := <-ch:
+		if res.err != nil {
+			t.Fatalf("reading mount ready line failed: %v (stderr=%s)", res.err, stderr.String())
+		}
+		return res.line
+	case <-timer.C:
+		t.Fatalf("timed out waiting for mount ready line (stderr=%s)", stderr.String())
+		return ""
+	}
+}
+
+func readReadyJSON(t *testing.T, r io.Reader, stderr interface{ String() string }) mountOutputJSON {
+	t.Helper()
+	type result struct {
+		out mountOutputJSON
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		var m mountOutputJSON
+		err := json.NewDecoder(r).Decode(&m)
+		ch <- result{out: m, err: err}
+	}()
+	timer := time.NewTimer(15 * time.Second)
+	defer timer.Stop()
+	select {
+	case res := <-ch:
+		if res.err != nil {
+			t.Fatalf("decoding mount ready JSON failed: %v (stderr=%s)", res.err, stderr.String())
+		}
+		return res.out
+	case <-timer.C:
+		t.Fatalf("timed out waiting for mount ready JSON (stderr=%s)", stderr.String())
+		return mountOutputJSON{}
+	}
+}
+
+func awaitExitCode(t *testing.T, doneCh <-chan int, label string, stderr interface{ String() string }) int {
+	t.Helper()
+	timer := time.NewTimer(15 * time.Second)
+	defer timer.Stop()
+	select {
+	case code := <-doneCh:
+		return code
+	case <-timer.C:
+		t.Fatalf("timed out waiting for %s exit (stderr=%s)", label, stderr.String())
+		return -1
+	}
+}
+
+type busyOnWriteFailer struct {
+	exe        string
+	targetPath string
+	err        error
+
+	mu         sync.Mutex
+	written    bool
+	hold       *foreignHold
+	holdStderr string
+	holdErr    error
+}
+
+func (w *busyOnWriteFailer) Write([]byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.written {
+		w.written = true
+		w.hold, w.holdStderr, w.holdErr = startForeignHoldRaw(w.exe, w.targetPath)
+	}
+	return 0, w.err
+}
+
+func (w *busyOnWriteFailer) closeHold() error {
+	w.mu.Lock()
+	h := w.hold
+	w.hold = nil
+	w.mu.Unlock()
+	if h == nil {
+		return nil
+	}
+	return h.close()
+}
+
+func (w *busyOnWriteFailer) checkHeld(t *testing.T) {
+	t.Helper()
+	w.mu.Lock()
+	held := w.written && w.hold != nil
+	holdStderr := w.holdStderr
+	holdErr := w.holdErr
+	w.mu.Unlock()
+	if holdErr != nil {
+		t.Fatalf("hold %s during readiness write: %v (stderr=%s)", w.targetPath, holdErr, holdStderr)
+	}
+	if !held {
+		t.Fatalf("expected %s to remain held during busy broken-stdout retry", w.targetPath)
+	}
 }
 
 // TestLinuxMountSubprocessReadOnlyInspectReportAndSIGTERM builds the ocifs
-// binary, mounts an image with an omitted FIFO entry and extra directory,
+// binary, mounts an image with an omitted entry and extra directory,
 // synchronizes on the ready mountpoint line on stdout without polling,
 // inspects live mount & projection report state via `ocifs ls` and
 // `ocifs report`, and verifies clean SIGTERM unmount with exit code 0.
@@ -115,45 +658,17 @@ func TestLinuxMountSubprocessReadOnlyInspectReportAndSIGTERM(t *testing.T) {
 	})
 
 	bin := buildTestBinary(t)
-	rootDir := t.TempDir()
+	rootDir := newLinuxScratchDir(t)
 	mnt := filepath.Join(rootDir, "mnt")
 	work := filepath.Join(rootDir, "work")
 	if err := os.MkdirAll(mnt, 0o755); err != nil {
 		t.Fatal(err)
 	}
 
-	cmd := exec.Command(bin, "mount", refStr, mnt, "-w", work, "--id", "ro-live", "-e", "anchor")
-	stdoutPipe, err := cmd.StdoutPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var stderrBuf syncBuffer
-	cmd.Stderr = &stderrBuf
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	registerUnmountCleanup(t, mnt, cmd)
+	sm := startSubprocessMount(t, mnt, bin, "mount", refStr, mnt, "-w", work, "--id", "ro-live", "-e", "anchor")
 
-	// Wait reactively on the ready <mnt>\n line on stdout (zero sleep polling).
-	readyCh := make(chan string, 1)
-	readyErrCh := make(chan error, 1)
-	go func() {
-		line, rerr := bufio.NewReader(stdoutPipe).ReadString('\n')
-		if rerr != nil {
-			readyErrCh <- rerr
-			return
-		}
-		readyCh <- strings.TrimSuffix(line, "\n")
-	}()
-	select {
-	case gotMnt := <-readyCh:
-		if gotMnt != mnt {
-			t.Fatalf("ready mountpoint = %q, want %q", gotMnt, mnt)
-		}
-	case rerr := <-readyErrCh:
-		t.Fatalf("reading mount ready line failed: %v (stderr=%s)", rerr, stderrBuf.String())
-	case <-time.After(15 * time.Second):
-		t.Fatalf("timed out waiting for mount readiness (stderr=%s)", stderrBuf.String())
+	if gotMnt := readReadyLine(t, sm.stdout, &sm.stderr); gotMnt != mnt {
+		t.Fatalf("ready mountpoint = %q, want %q", gotMnt, mnt)
 	}
 
 	// Projected file and extra anchor directory are immediately readable!
@@ -166,7 +681,7 @@ func TestLinuxMountSubprocessReadOnlyInspectReportAndSIGTERM(t *testing.T) {
 	}
 
 	// Inspect live mount via `ocifs ls mounts --json` and `ocifs report ro-live` (JSON & human).
-	lsOut, err := exec.Command(bin, "ls", "mounts", "-w", work, "--json").CombinedOutput()
+	lsOut, err := runSubprocess(t, bin, "ls", "mounts", "-w", work, "--json")
 	if err != nil {
 		t.Fatalf("ocifs ls mounts: %v\n%s", err, lsOut)
 	}
@@ -178,7 +693,7 @@ func TestLinuxMountSubprocessReadOnlyInspectReportAndSIGTERM(t *testing.T) {
 		t.Fatalf("live mounts = %+v", mounts)
 	}
 
-	repJSONOut, err := exec.Command(bin, "report", "ro-live", "-w", work, "--json").CombinedOutput()
+	repJSONOut, err := runSubprocess(t, bin, "report", "ro-live", "-w", work, "--json")
 	if err != nil {
 		t.Fatalf("ocifs report --json: %v\n%s", err, repJSONOut)
 	}
@@ -190,26 +705,18 @@ func TestLinuxMountSubprocessReadOnlyInspectReportAndSIGTERM(t *testing.T) {
 		t.Fatalf("report JSON = %+v, want omitted kind-unknown entry", rep)
 	}
 
-	repHumanOut, err := exec.Command(bin, "report", "ro-live", "-w", work).CombinedOutput()
+	repHumanOut, err := runSubprocess(t, bin, "report", "ro-live", "-w", work)
 	if err != nil || !strings.Contains(string(repHumanOut), "kind-unknown") {
 		t.Fatalf("ocifs report human: err=%v out=%s", err, repHumanOut)
 	}
 
 	// SIGTERM triggers clean unmount and exit code 0.
-	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+	if err := sm.cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}
-	waitCh := make(chan error, 1)
-	go func() { waitCh <- cmd.Wait() }()
-	select {
-	case werr := <-waitCh:
-		if werr != nil {
-			t.Fatalf("ocifs mount exited non-zero after SIGTERM: %v (stderr=%s)", werr, stderrBuf.String())
-		}
-	case <-time.After(15 * time.Second):
-		t.Fatal("ocifs mount did not exit after SIGTERM")
+	if werr := sm.awaitExit(t, "read-only mount"); werr != nil {
+		t.Fatalf("ocifs mount exited non-zero after SIGTERM: %v (stderr=%s)", werr, sm.stderr.String())
 	}
-	cmd.Process = nil
 
 	if _, err := os.Stat(filepath.Join(mnt, "greeting")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("greeting still present after unmount: %v", err)
@@ -219,7 +726,7 @@ func TestLinuxMountSubprocessReadOnlyInspectReportAndSIGTERM(t *testing.T) {
 	}
 
 	// Mount row was deregistered cleanly upon exit.
-	lsAfterOut, err := exec.Command(bin, "ls", "mounts", "-w", work, "--json").CombinedOutput()
+	lsAfterOut, err := runSubprocess(t, bin, "ls", "mounts", "-w", work, "--json")
 	if err != nil {
 		t.Fatalf("ls mounts after unmount: %v\n%s", err, lsAfterOut)
 	}
@@ -248,49 +755,22 @@ func TestLinuxMountWritableUpperCommitExportAndPush(t *testing.T) {
 	})
 
 	bin := buildTestBinary(t)
-	rootDir := t.TempDir()
+	rootDir := newLinuxScratchDir(t)
 	mnt := filepath.Join(rootDir, "mnt-rw")
 	work := filepath.Join(rootDir, "work-rw")
 	if err := os.MkdirAll(mnt, 0o755); err != nil {
 		t.Fatal(err)
 	}
 
-	cmd := exec.Command(bin, "mount", "--upper", "dev", "--json", refStr, mnt, "-w", work)
-	stdoutPipe, err := cmd.StdoutPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var stderrBuf syncBuffer
-	cmd.Stderr = &stderrBuf
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	registerUnmountCleanup(t, mnt, cmd)
+	sm := startSubprocessMount(t, mnt, bin, "mount", "--upper", "dev", "--json", refStr, mnt, "-w", work)
 
-	readyCh := make(chan mountOutputJSON, 1)
-	readyErrCh := make(chan error, 1)
-	go func() {
-		var m mountOutputJSON
-		if derr := json.NewDecoder(stdoutPipe).Decode(&m); derr != nil {
-			readyErrCh <- derr
-			return
-		}
-		readyCh <- m
-	}()
-	var ready mountOutputJSON
-	select {
-	case ready = <-readyCh:
-	case rerr := <-readyErrCh:
-		t.Fatalf("decoding mount ready JSON failed: %v (stderr=%s)", rerr, stderrBuf.String())
-	case <-time.After(15 * time.Second):
-		t.Fatalf("timed out waiting for writable mount readiness (stderr=%s)", stderrBuf.String())
-	}
+	ready := readReadyJSON(t, sm.stdout, &sm.stderr)
 	if ready.ID == "" || ready.MountPoint != mnt || ready.UpperPath == "" {
 		t.Fatalf("unexpected writable mount ready JSON: %+v", ready)
 	}
 
 	// While mounted, `ls uppers --json` reports active: true.
-	uppersActiveRaw, err := exec.Command(bin, "ls", "uppers", "-w", work, "--json").CombinedOutput()
+	uppersActiveRaw, err := runSubprocess(t, bin, "ls", "uppers", "-w", work, "--json")
 	if err != nil {
 		t.Fatalf("ls uppers active: %v\n%s", err, uppersActiveRaw)
 	}
@@ -314,23 +794,15 @@ func TestLinuxMountWritableUpperCommitExportAndPush(t *testing.T) {
 	}
 
 	// Unmount via SIGTERM and assert exit 0.
-	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+	if err := sm.cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}
-	waitCh := make(chan error, 1)
-	go func() { waitCh <- cmd.Wait() }()
-	select {
-	case werr := <-waitCh:
-		if werr != nil {
-			t.Fatalf("writable mount exited non-zero after SIGTERM: %v (stderr=%s)", werr, stderrBuf.String())
-		}
-	case <-time.After(15 * time.Second):
-		t.Fatal("writable mount did not exit after SIGTERM")
+	if werr := sm.awaitExit(t, "writable mount"); werr != nil {
+		t.Fatalf("writable mount exited non-zero after SIGTERM: %v (stderr=%s)", werr, sm.stderr.String())
 	}
-	cmd.Process = nil
 
 	// After unmount, `ls uppers --json` reports active: false.
-	uppersIdleRaw, err := exec.Command(bin, "ls", "uppers", "-w", work, "--json").CombinedOutput()
+	uppersIdleRaw, err := runSubprocess(t, bin, "ls", "uppers", "-w", work, "--json")
 	if err != nil {
 		t.Fatalf("ls uppers idle: %v\n%s", err, uppersIdleRaw)
 	}
@@ -342,7 +814,7 @@ func TestLinuxMountWritableUpperCommitExportAndPush(t *testing.T) {
 	}
 
 	// Commit named upper, export --verify, push to registry, and remove upper!
-	commitRaw, err := exec.Command(bin, "commit", "--upper", "dev", refStr, "-w", work, "--json").CombinedOutput()
+	commitRaw, err := runSubprocess(t, bin, "commit", "--upper", "dev", refStr, "-w", work, "--json")
 	if err != nil {
 		t.Fatalf("ocifs commit --upper dev: %v\n%s", err, commitRaw)
 	}
@@ -352,7 +824,7 @@ func TestLinuxMountWritableUpperCommitExportAndPush(t *testing.T) {
 	}
 
 	exportOut := filepath.Join(rootDir, "committed-export")
-	if out, err := exec.Command(bin, "export", "--verify", committed.LocalRef, exportOut, "-w", work).CombinedOutput(); err != nil {
+	if out, err := runSubprocess(t, bin, "export", "--verify", committed.LocalRef, exportOut, "-w", work); err != nil {
 		t.Fatalf("export --verify committed image: %v\n%s", err, out)
 	}
 	if b, err := os.ReadFile(filepath.Join(exportOut, "created.txt")); err != nil || string(b) != "brand-new" {
@@ -366,11 +838,11 @@ func TestLinuxMountWritableUpperCommitExportAndPush(t *testing.T) {
 	}
 
 	pushedTag := host + "/linux/committed:v1"
-	if out, err := exec.Command(bin, "push", committed.LocalRef, pushedTag, "-w", work).CombinedOutput(); err != nil {
+	if out, err := runSubprocess(t, bin, "push", committed.LocalRef, pushedTag, "-w", work); err != nil {
 		t.Fatalf("push committed image: %v\n%s", err, out)
 	}
 
-	rmUpperOut, err := exec.Command(bin, "rm", "upper", "dev", "-w", work).CombinedOutput()
+	rmUpperOut, err := runSubprocess(t, bin, "rm", "upper", "dev", "-w", work)
 	if err != nil || !strings.Contains(string(rmUpperOut), "removed upper dev") {
 		t.Fatalf("rm upper dev: err=%v out=%s", err, rmUpperOut)
 	}
@@ -379,7 +851,7 @@ func TestLinuxMountWritableUpperCommitExportAndPush(t *testing.T) {
 // TestLinuxMountInProcessSignalAndBrokenStdout exercises runCLI("mount", ...)
 // directly in-process so -coverprofile accounts for the mount RunE path,
 // including store-managed mountpoint, --upper-dir, and clean unmount on stdout
-// write failure.
+// write failure (both idle and EBUSY retry).
 func TestLinuxMountInProcessSignalAndBrokenStdout(t *testing.T) {
 	skipIfMutationCampaign(t)
 
@@ -390,7 +862,7 @@ func TestLinuxMountInProcessSignalAndBrokenStdout(t *testing.T) {
 		{name: "contig.entry", typeflag: tar.TypeCont, mode: 0o644},
 	})
 
-	h := newHarness(t)
+	h := newLinuxHarness(t)
 	h.env.transport = srv.Client().Transport
 	storeDir := filepath.Join(h.rootDir, "store")
 	upperDir := filepath.Join(h.rootDir, "caller-upper")
@@ -413,28 +885,19 @@ func TestLinuxMountInProcessSignalAndBrokenStdout(t *testing.T) {
 	env.stderr = &inprocStderr
 	env.sigCh = sigs
 
-	doneCh := make(chan int, 1)
-	go func() {
-		doneCh <- runCLI(t.Context(), env, []string{
-			"mount", refStr,
-			"-w", storeDir,
-			"--id", "inproc-1",
-			"--platform", "linux/amd64",
-			"--upper-dir", upperDir,
-			"-e", "extra",
-		})
-		_ = readyW.Close()
-	}()
+	m1 := startInProcessMount(t, t.Context(), h.rootDir, env, []string{
+		"mount", refStr,
+		"-w", storeDir,
+		"--id", "inproc-1",
+		"--platform", "linux/amd64",
+		"--upper-dir", upperDir,
+		"-e", "extra",
+	}, func() { _ = readyW.Close() })
 
-	mntLine, err := bufio.NewReader(readyR).ReadString('\n')
-	if err != nil {
-		t.Fatalf("in-process mount ready read: %v", err)
-	}
-	storeMnt := strings.TrimSuffix(mntLine, "\n")
-	registerUnmountCleanup(t, storeMnt, nil)
+	storeMnt := readReadyLine(t, readyR, &inprocStderr)
 
-	if b, err := os.ReadFile(filepath.Join(storeMnt, "hello.txt")); err != nil || string(b) != "world" {
-		t.Fatalf("read store-managed mount file: %q, %v", b, err)
+	if got := readForeignFile(t, filepath.Join(storeMnt, "hello.txt")); got != "world" {
+		t.Fatalf("read store-managed mount file = %q, want world", got)
 	}
 	// Exercise in-process ls --json, ls mounts --json, report --json, and report human while mounted!
 	if code, out, _ := h.run("ls", "-w", storeDir, "--json"); code != 0 || !strings.Contains(out, `"inproc-1"`) {
@@ -450,72 +913,54 @@ func TestLinuxMountInProcessSignalAndBrokenStdout(t *testing.T) {
 		t.Fatalf("in-process report human: code=%d out=%s", code, out)
 	}
 
-	// Hold an open file inside storeMnt while sending SIGINT (and a second SIGTERM while still busy)
-	// so unmountWithRetry hits EBUSY, emits the busy-unmount warning, keeps serving, and unmounts
-	// automatically once busyFile closes.
-	busyFile, err := os.Open(filepath.Join(storeMnt, "hello.txt"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	// Hold an open file inside storeMnt from a foreign client process while sending SIGINT
+	// (and a second SIGTERM while still busy) so triggerUnmount hits EBUSY, emits the
+	// busy-unmount warning, keeps serving reads, and unmounts automatically once closed.
+	busyHold := startForeignHold(t, filepath.Join(storeMnt, "hello.txt"))
+	defer func() { _ = busyHold.close() }()
+
 	sigs <- syscall.SIGINT
 	inprocStderr.waitContains(t, "(retrying until idle)", 10*time.Second)
 	sigs <- syscall.SIGTERM
-	if b, rerr := os.ReadFile(filepath.Join(storeMnt, "hello.txt")); rerr != nil || string(b) != "world" {
-		_ = busyFile.Close()
-		t.Fatalf("mount stopped serving reads while busy: %q, %v", b, rerr)
+	if got := readForeignFile(t, filepath.Join(storeMnt, "hello.txt")); got != "world" {
+		t.Fatalf("mount stopped serving reads while busy: got %q, want world", got)
 	}
 	select {
-	case code := <-doneCh:
-		_ = busyFile.Close()
+	case code := <-m1.doneCh:
 		t.Fatalf("mount unexpectedly exited (%d) while busy file was open", code)
 	default:
 	}
-	if err := busyFile.Close(); err != nil {
+	if err := busyHold.close(); err != nil {
 		t.Fatal(err)
 	}
 
-	select {
-	case code := <-doneCh:
-		if code != 0 {
-			t.Fatalf("in-process mount exit = %d, want 0 (stderr=%s)", code, inprocStderr.String())
-		}
-	case <-time.After(15 * time.Second):
-		t.Fatal("in-process mount did not exit automatically after busy file closed")
+	if code := awaitExitCode(t, m1.doneCh, "inproc-1 mount", &inprocStderr); code != 0 {
+		t.Fatalf("in-process mount exit = %d, want 0 (stderr=%s)", code, inprocStderr.String())
 	}
 	close(sigs)
 
 	// 2. In-process writable named-upper mount (--json) -> unmount via context cancel -> ls uppers --json -> commit --upper -> rm upper (--json & human) -> gc human.
-	mountCtx2, cancelMountCtx2 := context.WithCancel(t.Context())
-	defer cancelMountCtx2()
 	readyR2, readyW2, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer readyR2.Close()
+	sigs2 := make(chan os.Signal, 1)
 	env2 := h.env
 	env2.stdout = readyW2
 	var inprocStderr2 syncBuffer
 	env2.stderr = &inprocStderr2
-	env2.sigCh = make(chan os.Signal)
-	doneCh2 := make(chan int, 1)
-	go func() {
-		doneCh2 <- runCLI(mountCtx2, env2, []string{
-			"mount", refStr,
-			"-w", storeDir,
-			"--policy", "never",
-			"--upper", "named-u1",
-			"--json",
-		})
-		_ = readyW2.Close()
-	}()
-	var readyJSON mountOutputJSON
-	if err := json.NewDecoder(readyR2).Decode(&readyJSON); err != nil {
-		t.Fatalf("decode in-process mount JSON: %v", err)
-	}
-	registerUnmountCleanup(t, readyJSON.MountPoint, nil)
-	if err := os.WriteFile(filepath.Join(readyJSON.MountPoint, "inproc.txt"), []byte("edit"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	env2.sigCh = sigs2
+	m2 := startInProcessMount(t, t.Context(), h.rootDir, env2, []string{
+		"mount", refStr,
+		"-w", storeDir,
+		"--policy", "never",
+		"--upper", "named-u1",
+		"--json",
+	}, func() { _ = readyW2.Close() })
+
+	readyJSON := readReadyJSON(t, readyR2, &inprocStderr2)
+	writeForeignFile(t, filepath.Join(readyJSON.MountPoint, "inproc.txt"), "edit")
 	if code, out, _ := h.run("ls", "uppers", "-w", storeDir, "--json"); code != 0 || !strings.Contains(out, `"named-u1"`) {
 		t.Fatalf("ls uppers --json: code=%d out=%s", code, out)
 	}
@@ -526,8 +971,9 @@ func TestLinuxMountInProcessSignalAndBrokenStdout(t *testing.T) {
 	if code, _, errOut := h.run("rm", "all", "-w", storeDir); code != 0 {
 		t.Fatalf("rm all while mounted: code=%d err=%s", code, errOut)
 	}
-	cancelMountCtx2()
-	if code := <-doneCh2; code != 0 {
+	close(sigs2)
+	m2.cancel()
+	if code := awaitExitCode(t, m2.doneCh, "named-u1 mount", &inprocStderr2); code != 0 {
 		t.Fatalf("in-process named-upper mount exit = %d (stderr=%s)", code, inprocStderr2.String())
 	}
 	if code, out, errOut := h.run("commit", "--upper", "named-u1", refStr, "-w", storeDir, "--json"); code != 0 || !strings.Contains(out, "ocifs.local/commits@") {
@@ -559,7 +1005,6 @@ func TestLinuxMountInProcessSignalAndBrokenStdout(t *testing.T) {
 	if err := os.MkdirAll(extMnt, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	registerUnmountCleanup(t, extMnt, nil)
 	readyR3, readyW3, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
@@ -569,52 +1014,123 @@ func TestLinuxMountInProcessSignalAndBrokenStdout(t *testing.T) {
 	env3.stdout = readyW3
 	var inprocStderr3 syncBuffer
 	env3.stderr = &inprocStderr3
-	doneCh3 := make(chan int, 1)
-	go func() {
-		doneCh3 <- runCLI(t.Context(), env3, []string{"mount", "--platform", "linux/amd64", localImgRef, extMnt, "-w", storeDir, "--id", "ext-1"})
-		_ = readyW3.Close()
-	}()
-	if _, err := bufio.NewReader(readyR3).ReadString('\n'); err != nil {
-		t.Fatalf("ext mount ready read: %v", err)
-	}
+	env3.sigCh = make(chan os.Signal, 1)
+	m3 := startInProcessMount(t, t.Context(), h.rootDir, env3, []string{
+		"mount", "--platform", "linux/amd64", localImgRef, extMnt, "-w", storeDir, "--id", "ext-1",
+	}, func() { _ = readyW3.Close() })
+
+	_ = readReadyLine(t, readyR3, &inprocStderr3)
 	if code, _, _ := h.run("rm", "image", localImgRef, "-w", storeDir); code != 1 {
 		t.Fatalf("rm image on live-mounted local image exit = %d, want 1", code)
 	}
-	if err := exec.Command("fusermount3", "-u", extMnt).Run(); err != nil {
-		if err2 := exec.Command("fusermount", "-u", extMnt).Run(); err2 != nil {
+	if _, err := runSubprocess(t, "fusermount3", "-u", extMnt); err != nil {
+		if _, err2 := runSubprocess(t, "fusermount", "-u", extMnt); err2 != nil {
 			t.Fatalf("external fusermount -u failed: %v / %v", err, err2)
 		}
 	}
-	select {
-	case code := <-doneCh3:
-		if code != 0 {
-			t.Fatalf("external unmount exit = %d, want 0 (stderr=%s)", code, inprocStderr3.String())
-		}
-	case <-time.After(15 * time.Second):
-		t.Fatal("mount did not exit after external unmount")
+	if code := awaitExitCode(t, m3.doneCh, "external unmount", &inprocStderr3); code != 0 {
+		t.Fatalf("external unmount exit = %d, want 0 (stderr=%s)", code, inprocStderr3.String())
+	}
+
+	// 3b. Idle signal unmount in-process triggers immediate unmount on first signal and exits 0.
+	readyRIdle, readyWIdle, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer readyRIdle.Close()
+	sigsIdle := make(chan os.Signal, 1)
+	envIdle := h.env
+	envIdle.stdout = readyWIdle
+	var inprocStderrIdle syncBuffer
+	envIdle.stderr = &inprocStderrIdle
+	envIdle.sigCh = sigsIdle
+	mIdle := startInProcessMount(t, t.Context(), h.rootDir, envIdle, []string{
+		"mount", "--platform", "linux/amd64", localImgRef, extMnt, "-w", storeDir, "--id", "idle-sig-1",
+	}, func() { _ = readyWIdle.Close() })
+	_ = readReadyLine(t, readyRIdle, &inprocStderrIdle)
+	sigsIdle <- syscall.SIGTERM
+	if code := awaitExitCode(t, mIdle.doneCh, "idle signal unmount", &inprocStderrIdle); code != 0 {
+		t.Fatalf("idle signal unmount exit = %d, want 0 (stderr=%s)", code, inprocStderrIdle.String())
 	}
 
 	// 4. In-process mount failure on missing image / incompatible platform returns exit 1 cleanly.
-	if code, _, _ := h.run("mount", refStr, "--platform", "linux/s390x", "-w", storeDir); code != 1 {
+	failCtx, cancelFail := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancelFail()
+	if code, _, _ := h.runCtx(failCtx, "mount", refStr, "--platform", "linux/s390x", "-w", storeDir); code != 1 {
 		t.Fatalf("incompatible platform mount exit = %d, want 1", code)
 	}
 
-	// 5. Broken stdout writer during readiness output unmounts cleanly via unmountWithRetry and returns exit code 1.
+	// 5a. Non-busy broken stdout writer during readiness output (with sigCh == nil covering ambient signal hook)
+	// unmounts cleanly and returns exit code 1 with zero leaked mount records.
 	brokenMnt := filepath.Join(h.rootDir, "broken-mnt")
 	if err := os.MkdirAll(brokenMnt, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	registerUnmountCleanup(t, brokenMnt, nil)
+	brokenCtx, cancelBroken := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancelBroken()
 	brokenEnv := h.env
 	brokenEnv.stdout = failingWriter{err: errStdoutClosed}
-	var brokenStderr bytes.Buffer
+	var brokenStderr syncBuffer
 	brokenEnv.stderr = &brokenStderr
-	if code := runCLI(t.Context(), brokenEnv, []string{"mount", refStr, brokenMnt, "-w", storeDir}); code != 1 {
-		t.Fatalf("broken stdout mount exit = %d, want 1", code)
+	mBroken := startInProcessMount(t, brokenCtx, h.rootDir, brokenEnv, []string{
+		"mount", refStr, brokenMnt, "-w", storeDir,
+	}, nil)
+	if code := awaitExitCode(t, mBroken.doneCh, "broken stdout mount", &brokenStderr); code != 1 {
+		t.Fatalf("broken stdout mount exit = %d, want 1 (stderr=%s)", code, brokenStderr.String())
 	}
 	codeLs, outLs, _ := h.run("ls", "mounts", "-w", storeDir, "--json")
 	if codeLs != 0 || strings.TrimSpace(outLs) != "[]" {
 		t.Fatalf("broken stdout mount leaked mount record: %s", outLs)
+	}
+
+	// 5b. Busy broken stdout writer during readiness output enters the unified busy-retry loop,
+	// emits the busy-unmount warning without returning early while still mounted, and unmounts
+	// cleanly with exit code 1 and zero leaked mount records once the foreign file hold closes.
+	brokenBusyMnt := filepath.Join(h.rootDir, "broken-busy-mnt")
+	if err := os.MkdirAll(brokenBusyMnt, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	busyWriter := &busyOnWriteFailer{
+		exe:        exe,
+		targetPath: filepath.Join(brokenBusyMnt, "hello.txt"),
+		err:        errStdoutClosed,
+	}
+	brokenBusyCtx, cancelBrokenBusy := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancelBrokenBusy()
+	brokenBusyEnv := h.env
+	brokenBusyEnv.stdout = busyWriter
+	var brokenBusyStderr syncBuffer
+	brokenBusyEnv.stderr = &brokenBusyStderr
+	brokenBusyEnv.sigCh = make(chan os.Signal, 1)
+	mBrokenBusy := startInProcessMount(t, brokenBusyCtx, h.rootDir, brokenBusyEnv, []string{
+		"mount", refStr, brokenBusyMnt, "-w", storeDir,
+	}, nil)
+	t.Cleanup(func() { _ = busyWriter.closeHold() })
+
+	warned := brokenBusyStderr.waitContains(t, "(retrying until idle)", 10*time.Second)
+	if !strings.Contains(warned, "ocifs: warning: unmount "+brokenBusyMnt+": ") {
+		t.Fatalf("unexpected broken-stdout busy unmount warning: %q", warned)
+	}
+	busyWriter.checkHeld(t)
+	select {
+	case code := <-mBrokenBusy.doneCh:
+		t.Fatalf("broken-stdout mount exited early (%d) while mountpoint was still busy", code)
+	default:
+	}
+
+	if err := busyWriter.closeHold(); err != nil {
+		t.Fatalf("close busy hold on broken-stdout mount: %v", err)
+	}
+	if code := awaitExitCode(t, mBrokenBusy.doneCh, "broken-busy stdout mount", &brokenBusyStderr); code != 1 {
+		t.Fatalf("broken-busy stdout mount exit = %d, want 1 (stderr=%s)", code, brokenBusyStderr.String())
+	}
+	codeLsBusy, outLsBusy, _ := h.run("ls", "mounts", "-w", storeDir, "--json")
+	if codeLsBusy != 0 || strings.TrimSpace(outLsBusy) != "[]" {
+		t.Fatalf("broken-busy stdout mount leaked mount record: %s", outLsBusy)
 	}
 }
 
@@ -636,7 +1152,7 @@ func TestLinuxDeadMountInspectPreservesAndGCReclaims(t *testing.T) {
 	})
 
 	bin := buildTestBinary(t)
-	h := newHarness(t)
+	h := newLinuxHarness(t)
 	h.env.transport = srv.Client().Transport
 	work := filepath.Join(h.rootDir, "work-dead")
 
@@ -645,29 +1161,17 @@ func TestLinuxDeadMountInspectPreservesAndGCReclaims(t *testing.T) {
 		if err := os.MkdirAll(mnt, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		cmd := exec.Command(bin, "mount", refStr, mnt, "-w", work, "--id", mountID)
-		stdoutPipe, err := cmd.StdoutPipe()
-		if err != nil {
-			t.Fatal(err)
-		}
-		var stderrBuf syncBuffer
-		cmd.Stderr = &stderrBuf
-		if err := cmd.Start(); err != nil {
-			t.Fatal(err)
-		}
-		registerUnmountCleanup(t, mnt, cmd)
+		sm := startSubprocessMount(t, mnt, bin, "mount", refStr, mnt, "-w", work, "--id", mountID)
+		_ = readReadyLine(t, sm.stdout, &sm.stderr)
 
-		if _, err := bufio.NewReader(stdoutPipe).ReadString('\n'); err != nil {
-			t.Fatalf("mount %s ready read failed: %v (stderr=%s)", mountID, err, stderrBuf.String())
-		}
 		// Abruptly SIGKILL the serving process so DeregisterMount cannot run!
-		if err := cmd.Process.Kill(); err != nil {
+		if err := sm.cmd.Process.Kill(); err != nil {
 			t.Fatal(err)
 		}
-		_ = cmd.Wait()
-		cmd.Process = nil
-		_ = exec.Command("fusermount3", "-u", mnt).Run()
-		_ = exec.Command("fusermount", "-u", mnt).Run()
+		_ = sm.awaitExit(t, "killed mount "+mountID)
+		if err := scratchtest.ReapMounts(mnt); err != nil {
+			t.Fatalf("reap dead mount %s: %v", mnt, err)
+		}
 	}
 
 	// Case A: Dead mount inspected by `ls`, `ls mounts`, and `report`, then reclaimed by `ocifs gc`.
@@ -731,7 +1235,7 @@ func TestLinuxDeadMountInspectPreservesAndGCReclaims(t *testing.T) {
 		t.Fatalf("ls mounts after gc = %s, want []", lsPostGC)
 	}
 
-	// Case B: Dead mount reclaimed and reported by `ocifs rm all --gc --json` and `ocifs gc --json`!
+	// Case B: Dead mount reclaimed and reported by `ocifs rm all --gc --json`!
 	createCrashStrandedDeadMount("dead-rmall")
 	deadLockB := filepath.Join(work, "locks", "mount-dead-rmall")
 	if _, err := os.Stat(deadLockB); err != nil {
@@ -769,15 +1273,12 @@ func TestLinuxMountBusyOpenDirAutoRetryOnSIGINTAndCancel(t *testing.T) {
 		{name: "dir/inside.txt", typeflag: tar.TypeReg, mode: 0o644, body: "still-serving"},
 	})
 
-	h := newHarness(t)
+	h := newLinuxHarness(t)
 	h.env.transport = srv.Client().Transport
 	storeDir := filepath.Join(h.rootDir, "busy-dir-store")
 
 	for _, trigger := range []string{"sigint", "cancel"} {
 		t.Run(trigger, func(t *testing.T) {
-			mountCtx, cancelMount := context.WithCancel(t.Context())
-			defer cancelMount()
-
 			sigs := make(chan os.Signal, 1)
 			readyR, readyW, err := os.Pipe()
 			if err != nil {
@@ -791,34 +1292,22 @@ func TestLinuxMountBusyOpenDirAutoRetryOnSIGINTAndCancel(t *testing.T) {
 			env.stderr = &stderrBuf
 			env.sigCh = sigs
 
-			doneCh := make(chan int, 1)
-			go func() {
-				doneCh <- runCLI(mountCtx, env, []string{
-					"mount", refStr,
-					"-w", storeDir,
-					"--id", "busy-" + trigger,
-				})
-				_ = readyW.Close()
-			}()
+			m := startInProcessMount(t, t.Context(), h.rootDir, env, []string{
+				"mount", refStr,
+				"-w", storeDir,
+				"--id", "busy-" + trigger,
+			}, func() { _ = readyW.Close() })
 
-			line, err := bufio.NewReader(readyR).ReadString('\n')
-			if err != nil {
-				t.Fatalf("mount ready read: %v (stderr=%s)", err, stderrBuf.String())
-			}
-			mnt := strings.TrimSuffix(line, "\n")
-			registerUnmountCleanup(t, mnt, nil)
+			mnt := readReadyLine(t, readyR, &stderrBuf)
 
-			// Hold an open directory descriptor inside the active FUSE mountpoint.
-			openDir, err := os.Open(filepath.Join(mnt, "dir"))
-			if err != nil {
-				t.Fatalf("open mounted directory: %v", err)
-			}
-			defer openDir.Close()
+			// Hold an open directory descriptor inside the active FUSE mountpoint from a foreign process.
+			openDir := startForeignHold(t, filepath.Join(mnt, "dir"))
+			defer func() { _ = openDir.close() }()
 
 			if trigger == "sigint" {
 				sigs <- syscall.SIGINT
 			} else {
-				cancelMount()
+				m.cancel()
 			}
 
 			warned := stderrBuf.waitContains(t, "(retrying until idle)", 10*time.Second)
@@ -826,32 +1315,26 @@ func TestLinuxMountBusyOpenDirAutoRetryOnSIGINTAndCancel(t *testing.T) {
 				t.Fatalf("unexpected busy unmount warning: %q", warned)
 			}
 
-			// Mount continues serving both directory enumeration and regular file reads while busy!
-			names, err := openDir.Readdirnames(-1)
-			if err != nil || len(names) != 1 || names[0] != "inside.txt" {
-				t.Fatalf("Readdirnames while busy = (%v, %v), want [inside.txt]", names, err)
+			// Mount continues serving both directory enumeration on the open fd and regular file reads while busy!
+			names := openDir.readdirnames(t)
+			if len(names) != 1 || names[0] != "inside.txt" {
+				t.Fatalf("Readdirnames while busy = %v, want [inside.txt]", names)
 			}
-			body, err := os.ReadFile(filepath.Join(mnt, "dir", "inside.txt"))
-			if err != nil || string(body) != "still-serving" {
-				t.Fatalf("ReadFile while busy = (%q, %v), want still-serving", body, err)
+			if body := readForeignFile(t, filepath.Join(mnt, "dir", "inside.txt")); body != "still-serving" {
+				t.Fatalf("ReadFile while busy = %q, want still-serving", body)
 			}
 			select {
-			case code := <-doneCh:
+			case code := <-m.doneCh:
 				t.Fatalf("mount exited early (%d) while open directory fd was held", code)
 			default:
 			}
 
 			// Closing the open directory fd lets the periodic retry ticker unmount cleanly without a 2nd signal.
-			if err := openDir.Close(); err != nil {
+			if err := openDir.close(); err != nil {
 				t.Fatalf("close openDir: %v", err)
 			}
-			select {
-			case code := <-doneCh:
-				if code != 0 {
-					t.Fatalf("mount exit = %d, want 0 (stderr=%s)", code, stderrBuf.String())
-				}
-			case <-time.After(15 * time.Second):
-				t.Fatal("mount did not unmount automatically after open directory fd closed")
+			if code := awaitExitCode(t, m.doneCh, "busy-"+trigger+" mount", &stderrBuf); code != 0 {
+				t.Fatalf("mount exit = %d, want 0 (stderr=%s)", code, stderrBuf.String())
 			}
 
 			codeLs, lsOut, _ := h.run("ls", "mounts", "-w", storeDir, "--json")

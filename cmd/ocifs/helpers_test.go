@@ -99,7 +99,10 @@ func (h *testHarness) cloneWithEnv(vars map[string]string) *testHarness {
 func startLoopbackRegistry(t *testing.T) (*httptest.Server, string) {
 	t.Helper()
 	srv := httptest.NewServer(registry.New(registry.Logger(log.New(io.Discard, "", 0))))
-	t.Cleanup(srv.Close)
+	t.Cleanup(func() {
+		srv.CloseClientConnections()
+		srv.Close()
+	})
 	u, err := url.Parse(srv.URL)
 	if err != nil {
 		t.Fatal(err)

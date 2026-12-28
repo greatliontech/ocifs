@@ -210,23 +210,6 @@ type mountOutputJSON struct {
 	UpperPath  string `json:"upper_path"`
 }
 
-func unmountWithRetry(im *mount.ImageMount, waitDone <-chan struct{}) error {
-	var lastErr error
-	for range 2 {
-		if err := im.Unmount(); err == nil {
-			return nil
-		} else {
-			lastErr = err
-		}
-		select {
-		case <-waitDone:
-			return nil
-		case <-time.After(20 * time.Millisecond):
-		}
-	}
-	return lastErr
-}
-
 func newMountCmd(env cliEnv) *cobra.Command {
 	var (
 		workdirFlag  string
@@ -310,7 +293,7 @@ func newMountCmd(env cliEnv) *cobra.Command {
 
 			mountCtx, cancelMount := context.WithCancel(cmd.Context())
 			defer cancelMount()
-			forwardSigs := make(chan os.Signal, 2)
+			forwardSigs := make(chan struct{}, 1)
 			stopForward := make(chan struct{})
 			defer close(stopForward)
 			go func() {
@@ -318,15 +301,14 @@ func newMountCmd(env cliEnv) *cobra.Command {
 					select {
 					case <-stopForward:
 						return
-					case sig, ok := <-sigCh:
+					case _, ok := <-sigCh:
 						if !ok {
 							return
 						}
 						cancelMount()
 						select {
-						case forwardSigs <- sig:
-						case <-stopForward:
-							return
+						case forwardSigs <- struct{}{}:
+						default:
 						}
 					}
 				}
@@ -375,13 +357,6 @@ func newMountCmd(env cliEnv) *cobra.Command {
 			} else {
 				writeErr = writeLine(cmd.OutOrStdout(), im.MountPoint())
 			}
-			if writeErr != nil {
-				if unmountWithRetry(im, waitDone) == nil {
-					<-waitDone
-				}
-				return writeErr
-			}
-
 			ctxDone := cmd.Context().Done()
 			var (
 				retryTicker *time.Ticker
@@ -393,7 +368,7 @@ func newMountCmd(env cliEnv) *cobra.Command {
 				}
 			}()
 			triggerUnmount := func() bool {
-				err := unmountWithRetry(im, waitDone)
+				err := im.Unmount()
 				if err == nil {
 					<-waitDone
 					return true
@@ -408,26 +383,28 @@ func newMountCmd(env cliEnv) *cobra.Command {
 				}
 				return false
 			}
-			for {
+			unmounted := false
+			if writeErr != nil {
+				cancelMount()
+				unmounted = triggerUnmount()
+			}
+			for !unmounted {
 				select {
 				case <-waitDone:
-					return nil
+					unmounted = true
 				case <-ctxDone:
 					ctxDone = nil
-					if triggerUnmount() {
-						return nil
-					}
+					unmounted = triggerUnmount()
 				case <-forwardSigs:
-					if triggerUnmount() {
-						return nil
-					}
+					unmounted = triggerUnmount()
 				case <-retryCh:
 					if im.Unmount() == nil {
 						<-waitDone
-						return nil
+						unmounted = true
 					}
 				}
 			}
+			return writeErr
 		},
 	}
 	cmd.Flags().StringVarP(&workdirFlag, "workdir", "w", "", "Store root directory")
