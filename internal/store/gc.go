@@ -535,55 +535,50 @@ func (s *Store) reachableFromTx(tx *pando.Tx, roots []oci.Digest) map[string]boo
 // does not name (REQ-store-gc-roots).
 func (s *Store) unreachableItems(ctx context.Context, reachable map[string]bool) ([]gcItem, error) {
 	var items []gcItem
-	// oci blobs.
-	if err := walkDigestTier(filepath.Join(s.path, "oci", "blobs"), func(h oci.Digest) {
+	addTempPath := func(p string) {
+		items = append(items, gcItem{tier: "path", path: p})
+	}
+	// Write temporaries in the content tiers are swept in the same
+	// single pass as digest blobs: the sweep holds the ingest lease,
+	// so no live writer exists — every dot-prefixed temporary here is
+	// a crashed write's orphan (including tier-root orphans created in
+	// blobs/ by cas.Put before rename into blobs/<algo>/).
+	if err := walkContentTier(filepath.Join(s.path, "oci", "blobs"), func(h oci.Digest) {
 		if !reachable["oci\x00"+h.Algorithm+"\x00"+h.Hex] {
 			items = append(items, gcItem{tier: "oci", digest: h})
 		}
-	}); err != nil {
+	}, addTempPath); err != nil {
 		return nil, err
 	}
-	// content CAS.
-	if err := walkDigestTier(filepath.Join(s.path, "blobs"), func(h oci.Digest) {
+	if err := walkContentTier(filepath.Join(s.path, "blobs"), func(h oci.Digest) {
 		if !reachable["cas\x00"+h.Algorithm+"\x00"+h.Hex] {
 			items = append(items, gcItem{tier: "cas", digest: h})
 		}
+	}, addTempPath); err != nil {
+		return nil, err
+	}
+	// exports tier and unowned export op temporaries in a single pass.
+	if err := walkExportsTier(filepath.Join(s.path, "exports"), func(h oci.Digest, p string) {
+		if !reachable["export\x00"+h.Algorithm+"\x00"+h.Hex] {
+			// Keyed by path, judged by digest: the re-mark under the
+			// write grant reads the digest, so an export rooted again
+			// since — a hold taken meanwhile (api.md REQ-api-hold) —
+			// stays.
+			items = append(items, gcItem{tier: "export", path: p, digest: h})
+		}
+	}, func(p string) {
+		if !s.tempOwnedByLiveOp(ctx, p) {
+			items = append(items, gcItem{tier: "path", path: p})
+		}
 	}); err != nil {
 		return nil, err
 	}
-	// exports tier.
-	exportsRoot := filepath.Join(s.path, "exports")
-	if algos, err := os.ReadDir(exportsRoot); err == nil {
-		for _, a := range algos {
-			if !a.IsDir() {
-				continue
-			}
-			entries, err := os.ReadDir(filepath.Join(exportsRoot, a.Name()))
-			if err != nil {
-				continue
-			}
-			for _, e := range entries {
-				if strings.HasPrefix(e.Name(), ".") {
-					continue
-				}
-				p := filepath.Join(exportsRoot, a.Name(), e.Name())
-				h := oci.Digest{Algorithm: a.Name(), Hex: e.Name()}
-				if !reachable["export\x00"+h.Algorithm+"\x00"+h.Hex] {
-					// Keyed by path, judged by digest: the re-mark
-					// under the write grant reads the digest, so an
-					// export rooted again since — a hold taken
-					// meanwhile (api.md REQ-api-hold) — stays.
-					items = append(items, gcItem{tier: "export", path: p, digest: h})
-				}
-			}
-		}
-	}
-	// In-store op temporaries owned by no live ops row.
-	orphanTemps, err := s.unownedOpTempPaths(ctx)
+	// In-store oci/.load-* archive-staging temporaries owned by no live ops row.
+	ociTemps, err := s.unownedOCILoadTempPaths(ctx)
 	if err != nil {
 		return nil, err
 	}
-	for _, p := range orphanTemps {
+	for _, p := range ociTemps {
 		items = append(items, gcItem{tier: "path", path: p})
 	}
 	// layeridx rows.
@@ -604,72 +599,116 @@ func (s *Store) unreachableItems(ctx context.Context, reachable map[string]bool)
 	if err != nil {
 		return nil, err
 	}
-	// Write temporaries in the content tiers: the sweep holds the
-	// ingest lease, so no live writer exists — every dot-prefixed
-	// temporary here is a crashed write's orphan.
-	for _, tier := range []string{filepath.Join(s.path, "oci", "blobs"), filepath.Join(s.path, "blobs")} {
-		algos, err := os.ReadDir(tier)
-		if err != nil {
-			continue
-		}
-		for _, a := range algos {
-			// The CAS writes its temporaries at the TIER ROOT
-			// (cas.Put creates in blobs/ and renames into
-			// blobs/<algo>/), so orphans appear both here and one
-			// level down.
-			if !a.IsDir() && strings.HasPrefix(a.Name(), ".") {
-				items = append(items, gcItem{tier: "path", path: filepath.Join(tier, a.Name())})
-				continue
-			}
-			entries, err := os.ReadDir(filepath.Join(tier, a.Name()))
-			if err != nil {
-				continue
-			}
-			for _, e := range entries {
-				if strings.HasPrefix(e.Name(), ".") {
-					items = append(items, gcItem{tier: "path", path: filepath.Join(tier, a.Name(), e.Name())})
-				}
-			}
-		}
-	}
 	// Rowless mount scaffolding — skipping any id whose claim is
 	// held: registration acquires the lock BEFORE its row exists
 	// (lock-before-row), so a mid-registration state directory is
 	// rowless yet claimed, and a grace-ignoring sweep must not eat
 	// it from under the registrant.
-	if entries, err := os.ReadDir(filepath.Join(s.path, "mounts")); err == nil {
-		for _, e := range entries {
-			if s.mountClaimHeld(e.Name()) {
-				continue
-			}
-			present, err := s.bk.MountRowPresent(ctx, e.Name())
-			if err != nil {
-				return nil, err
-			}
-			if !present {
-				items = append(items, gcItem{tier: "path", path: filepath.Join(s.path, "mounts", e.Name())})
-			}
+	entries, err := readOptionalDir(filepath.Join(s.path, "mounts"))
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range entries {
+		if s.mountClaimHeld(e.Name()) {
+			continue
+		}
+		present, err := s.bk.MountRowPresent(ctx, e.Name())
+		if err != nil {
+			return nil, err
+		}
+		if !present {
+			items = append(items, gcItem{tier: "path", path: filepath.Join(s.path, "mounts", e.Name())})
 		}
 	}
 	return items, nil
 }
 
-func walkDigestTier(root string, fn func(oci.Digest)) error {
-	algos, err := os.ReadDir(root)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
+// readOptionalDir reads dir, returning (nil, nil) strictly when dir is
+// genuinely absent under an existing directory ancestor. On Windows,
+// os.ReadDir and os.Lstat both return ERROR_PATH_NOT_FOUND (matching
+// os.ErrNotExist) when dir or an ancestor of dir is a regular file; on
+// Unix, os.ReadDir also returns os.ErrNotExist when dir or an ancestor
+// is a dangling symlink.
+func readOptionalDir(dir string) ([]os.DirEntry, error) {
+	entries, err := os.ReadDir(dir)
+	if err == nil {
+		return entries, nil
 	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	if _, lerr := os.Lstat(dir); !errors.Is(lerr, os.ErrNotExist) {
+		return nil, err
+	}
+	for cur := filepath.Clean(dir); ; {
+		parent := filepath.Dir(cur)
+		fi, statErr := os.Stat(parent)
+		if statErr == nil {
+			if fi.IsDir() {
+				return nil, nil
+			}
+			return nil, err
+		}
+		if !errors.Is(statErr, os.ErrNotExist) {
+			return nil, err
+		}
+		if _, lerr := os.Lstat(parent); !errors.Is(lerr, os.ErrNotExist) {
+			return nil, err
+		}
+		if parent == cur {
+			return nil, err
+		}
+		cur = parent
+	}
+}
+
+func walkContentTier(root string, onDigest func(oci.Digest), onTempPath func(string)) error {
+	algos, err := readOptionalDir(root)
 	if err != nil {
 		return err
 	}
 	for _, a := range algos {
-		entries, err := os.ReadDir(filepath.Join(root, a.Name()))
-		if err != nil {
+		p := filepath.Join(root, a.Name())
+		if strings.HasPrefix(a.Name(), ".") {
+			if !a.IsDir() {
+				onTempPath(p)
+			}
 			continue
 		}
+		entries, err := readOptionalDir(p)
+		if err != nil {
+			return err
+		}
 		for _, e := range entries {
-			if !e.IsDir() && !strings.HasPrefix(e.Name(), ".") {
-				fn(oci.Digest{Algorithm: a.Name(), Hex: e.Name()})
+			if strings.HasPrefix(e.Name(), ".") {
+				onTempPath(filepath.Join(p, e.Name()))
+			} else if !e.IsDir() {
+				onDigest(oci.Digest{Algorithm: a.Name(), Hex: e.Name()})
+			}
+		}
+	}
+	return nil
+}
+
+func walkExportsTier(exportsRoot string, onExport func(oci.Digest, string), onTemp func(string)) error {
+	algos, err := readOptionalDir(exportsRoot)
+	if err != nil {
+		return err
+	}
+	for _, a := range algos {
+		algoDir := filepath.Join(exportsRoot, a.Name())
+		entries, err := readOptionalDir(algoDir)
+		if err != nil {
+			return err
+		}
+		for _, e := range entries {
+			p := filepath.Join(algoDir, e.Name())
+			if strings.HasPrefix(e.Name(), ".") {
+				if onTemp != nil {
+					onTemp(p)
+				}
+			} else if onExport != nil {
+				onExport(oci.Digest{Algorithm: a.Name(), Hex: e.Name()}, p)
 			}
 		}
 	}
@@ -682,41 +721,27 @@ func walkDigestTier(root string, fn func(oci.Digest)) error {
 // atomicfile write temporaries untouched).
 func (s *Store) unownedOpTempPaths(ctx context.Context) ([]string, error) {
 	var paths []string
-	exportsRoot := filepath.Join(s.path, "exports")
-	algos, err := os.ReadDir(exportsRoot)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := walkExportsTier(filepath.Join(s.path, "exports"), nil, func(p string) {
+		if !s.tempOwnedByLiveOp(ctx, p) {
+			paths = append(paths, p)
+		}
+	}); err != nil {
 		return nil, err
 	}
-	for _, a := range algos {
-		if !a.IsDir() {
-			continue
-		}
-		entries, err := os.ReadDir(filepath.Join(exportsRoot, a.Name()))
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			return nil, err
-		}
-		for _, e := range entries {
-			if !strings.HasPrefix(e.Name(), ".") {
-				continue
-			}
-			p := filepath.Join(exportsRoot, a.Name(), e.Name())
-			if !s.tempOwnedByLiveOp(ctx, p) {
-				paths = append(paths, p)
-			}
-		}
+	ociTemps, err := s.unownedOCILoadTempPaths(ctx)
+	if err != nil {
+		return nil, err
 	}
+	return append(paths, ociTemps...), nil
+}
 
-	ociRoot := s.ociDir
-	if ociRoot == "" {
-		ociRoot = filepath.Join(s.path, "oci")
-	}
-	ociEntries, err := os.ReadDir(ociRoot)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+func (s *Store) unownedOCILoadTempPaths(ctx context.Context) ([]string, error) {
+	ociRoot := filepath.Join(s.path, "oci")
+	ociEntries, err := readOptionalDir(ociRoot)
+	if err != nil {
 		return nil, err
 	}
+	var paths []string
 	for _, e := range ociEntries {
 		if !strings.HasPrefix(e.Name(), ".load-") {
 			continue

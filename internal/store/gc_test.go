@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -2380,5 +2381,280 @@ func TestLoadOpTempAndForeignOpSweepProtection(t *testing.T) {
 	}
 	if _, err := os.Stat(atomicTmp); err != nil {
 		t.Fatalf("oci/.tmp-keep removed during Collect: %v", err)
+	}
+}
+
+func TestCollectFailsWhenDigestTierIsRegularFile(t *testing.T) {
+	s, dir := newTestStore(t, PullNever, nil)
+	ctx := context.Background()
+
+	// Fresh store with absent oci/blobs and deep absent subpaths under an
+	// existing directory succeed cleanly via readOptionalDir.
+	for _, absentPath := range []string{
+		filepath.Join(dir, "oci", "blobs"),
+		filepath.Join(dir, "oci", "blobs", "sha256"),
+	} {
+		entries, err := readOptionalDir(absentPath)
+		if err != nil || len(entries) != 0 {
+			t.Fatalf("readOptionalDir(%s) = (%v, %v), want (nil, nil)", absentPath, entries, err)
+		}
+	}
+	if _, err := s.Collect(ctx, CollectOpts{Grace: -1}); err != nil {
+		t.Fatalf("Collect with absent oci/blobs: %v", err)
+	}
+
+	// Symlink handling in readOptionalDir: a symlinked valid directory
+	// ancestor resolves as absent (nil, nil), whereas a dangling symlink
+	// target or dangling symlink ancestor returns an error.
+	symRoot := scratchDir(t)
+	realAncestor := filepath.Join(symRoot, "real-dir")
+	if err := os.MkdirAll(realAncestor, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	validDirLink := filepath.Join(symRoot, "dir-link")
+	if err := os.Symlink("real-dir", validDirLink); err == nil {
+		if entries, err := readOptionalDir(filepath.Join(validDirLink, "absent", "leaf")); err != nil || len(entries) != 0 {
+			t.Fatalf("readOptionalDir under symlinked directory ancestor = (%v, %v), want (nil, nil)", entries, err)
+		}
+		danglingLink := filepath.Join(symRoot, "dangling-link")
+		if err := os.Symlink("missing-target", danglingLink); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readOptionalDir(danglingLink); err == nil {
+			t.Fatalf("readOptionalDir(%s) succeeded on dangling symlink", danglingLink)
+		}
+		if _, err := readOptionalDir(filepath.Join(danglingLink, "absent", "child")); err == nil {
+			t.Fatalf("readOptionalDir succeeded under dangling-symlink ancestor %s", danglingLink)
+		}
+	} else if runtime.GOOS != "windows" {
+		t.Fatalf("os.Symlink failed on %s: %v", runtime.GOOS, err)
+	}
+
+	// Single-pass content-tier traversal sweeps dot-prefixed write
+	// temporaries inside <algo>/ while leaving dot-prefixed tier-root
+	// directories and non-dot subdirectories out of temp/digest deletion.
+	ociAlgoTemp := filepath.Join(dir, "oci", "blobs", "sha256", ".tmp-oci-orphan")
+	casAlgoTemp := filepath.Join(dir, "blobs", "sha256", ".tmp-cas-orphan")
+	casRootDotDir := filepath.Join(dir, "blobs", ".keepdir")
+	casSubDir := filepath.Join(dir, "blobs", "sha256", "subdir")
+	for _, d := range []string{filepath.Dir(ociAlgoTemp), filepath.Dir(casAlgoTemp), casRootDotDir, casSubDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, f := range []string{ociAlgoTemp, casAlgoTemp} {
+		if err := os.WriteFile(f, []byte("orphan"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tempRes, err := s.Collect(ctx, CollectOpts{Grace: -1})
+	if err != nil {
+		t.Fatalf("Collect with <algo>/.tmp-* orphans: %v", err)
+	}
+	for _, f := range []string{ociAlgoTemp, casAlgoTemp} {
+		if !slices.Contains(tempRes.CollectedPaths, f) {
+			t.Fatalf("CollectedPaths = %v, want %s", tempRes.CollectedPaths, f)
+		}
+		if _, err := os.Stat(f); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("orphan temp %s survived Collect: %v", f, err)
+		}
+	}
+	if len(tempRes.CollectedBlobs) != 0 || len(tempRes.Deferred) != 0 {
+		t.Fatalf("non-blob directories emitted as digest items: blobs=%v deferred=%v", tempRes.CollectedBlobs, tempRes.Deferred)
+	}
+	for _, d := range []string{casRootDotDir, casSubDir} {
+		if err := os.Remove(d); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Corrupting optional/store directories and <algo> sub-tiers into
+	// regular files must fail closed on every OS (including Windows, where
+	// ReadDir on or beneath a regular file returns ERROR_PATH_NOT_FOUND
+	// matching os.ErrNotExist).
+	for _, tc := range []struct {
+		rel         []string
+		debrisFails bool
+	}{
+		{rel: []string{"oci", "blobs"}},
+		{rel: []string{"oci", "blobs", "sha256"}},
+		{rel: []string{"blobs"}},
+		{rel: []string{"blobs", "sha256"}},
+		{rel: []string{"exports"}, debrisFails: true},
+		{rel: []string{"exports", "sha256"}, debrisFails: true},
+		{rel: []string{"mounts"}},
+	} {
+		target := filepath.Join(append([]string{dir}, tc.rel...)...)
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.RemoveAll(target); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(target, []byte("not-a-dir"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Collect(ctx, CollectOpts{Grace: -1}); err == nil {
+			t.Fatalf("Collect succeeded when %s was replaced by a regular file", target)
+		}
+		if tc.debrisFails {
+			if _, err := s.DebrisSweep(ctx); err == nil {
+				t.Fatalf("DebrisSweep succeeded when %s was replaced by a regular file", target)
+			}
+		}
+		if err := os.Remove(target); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(target, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// NewMountState validation, reuse, and rollback preservation contracts.
+	if _, _, err := (*Store)(nil).NewMountState("m-nil"); !errors.Is(err, ErrNilStore) {
+		t.Fatalf("nil Store.NewMountState = %v, want ErrNilStore", err)
+	}
+	autoState, autoMnt, err := s.NewMountState("")
+	if err != nil {
+		t.Fatalf("NewMountState(\"\") = %v", err)
+	}
+	if filepath.Dir(autoMnt) != autoState {
+		t.Fatalf("NewMountState(\"\") returned (%q, %q)", autoState, autoMnt)
+	}
+	// Reusing an unclaimed state directory with an empty mnt/ succeeds,
+	// whereas a non-empty mnt/ refuses with InUseMountpointNotEmpty.
+	if _, _, err := s.NewMountState("m-reuse-empty"); err != nil {
+		t.Fatalf("initial NewMountState(m-reuse-empty): %v", err)
+	}
+	if _, _, err := s.NewMountState("m-reuse-empty"); err != nil {
+		t.Fatalf("reuse empty NewMountState(m-reuse-empty): %v", err)
+	}
+	nonEmptyMnt := filepath.Join(dir, "mounts", "m-nonempty", "mnt")
+	if err := os.MkdirAll(nonEmptyMnt, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nonEmptyMnt, "leftover"), []byte("busy"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var inUseErr *InUseError
+	if _, _, err := s.NewMountState("m-nonempty"); !errors.Is(err, ErrInUse) || !errors.As(err, &inUseErr) || inUseErr.Kind != InUseMountpointNotEmpty || inUseErr.Resource != "m-nonempty" {
+		t.Fatalf("NewMountState(m-nonempty) = %v (%+v), want InUseMountpointNotEmpty", err, inUseErr)
+	}
+	// NewMountState refuses a leftover mount state directory whose mnt entry is a regular file.
+	corruptStateDir := filepath.Join(dir, "mounts", "m-corrupt-mnt")
+	if err := os.MkdirAll(corruptStateDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(corruptStateDir, "mnt"), []byte("not-a-dir"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.NewMountState("m-corrupt-mnt"); err == nil {
+		t.Fatal("NewMountState succeeded when mounts/m-corrupt-mnt/mnt was a regular file")
+	}
+	// NewMountState refuses when mounts/<id> itself is a regular file and
+	// preserves that pre-existing file intact on disk.
+	corruptStateFile := filepath.Join(dir, "mounts", "m-corrupt-state")
+	if err := os.WriteFile(corruptStateFile, []byte("keep-file"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.NewMountState("m-corrupt-state"); err == nil {
+		t.Fatal("NewMountState succeeded when mounts/m-corrupt-state was a regular file")
+	}
+	if got, err := os.ReadFile(corruptStateFile); err != nil || string(got) != "keep-file" {
+		t.Fatalf("mounts/m-corrupt-state after failed NewMountState = (%q, %v), want preserved regular file", got, err)
+	}
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		// Pre-existing read-only mounts/<id> fails Mkdir(mountDir) without
+		// deleting the pre-existing state directory on rollback.
+		roStateDir := filepath.Join(dir, "mounts", "m-ro-state")
+		if err := os.MkdirAll(roStateDir, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(roStateDir, 0o755) })
+		if err := os.Chmod(roStateDir, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := s.NewMountState("m-ro-state"); err == nil {
+			t.Fatal("NewMountState succeeded under read-only mounts/m-ro-state")
+		}
+		if fi, err := os.Stat(roStateDir); err != nil || !fi.IsDir() {
+			t.Fatalf("pre-existing mounts/m-ro-state deleted on Mkdir(mnt) rollback: fi=%v err=%v", fi, err)
+		}
+		// Unwritable mounts/ fails Mkdir(stateDir) with a non-ErrExist error.
+		mountsRoot := filepath.Join(dir, "mounts")
+		if err := os.Chmod(mountsRoot, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		_, _, mkdirErr := s.NewMountState("m-unwritable-parent")
+		if err := os.Chmod(mountsRoot, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if mkdirErr == nil {
+			t.Fatal("NewMountState succeeded under read-only mounts/ tier")
+		}
+		// Traverse-only (0111) <store>/oci allows oci/blobs traversal yet
+		// fails unownedOCILoadTempPaths in both DebrisSweep and Collect.
+		ociDirPath := filepath.Join(dir, "oci")
+		if err := os.Chmod(ociDirPath, 0o111); err != nil {
+			t.Fatal(err)
+		}
+		_, debrisOCIErr := s.DebrisSweep(ctx)
+		_, collectOCIErr := s.Collect(ctx, CollectOpts{Grace: -1})
+		if err := os.Chmod(ociDirPath, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if debrisOCIErr == nil {
+			t.Fatal("DebrisSweep succeeded when <store>/oci was unreadable (0111)")
+		}
+		if collectOCIErr == nil {
+			t.Fatal("Collect succeeded when <store>/oci was unreadable (0111)")
+		}
+	}
+
+	// Corrupting <store>/oci/blobs/sha256 into a regular file on a store
+	// with live rooted images must fail Collect without condemning or
+	// deleting live content-CAS blobs.
+	algoStore, algoDir, _, _ := pullTwo(t)
+	algoKeepCAS := algoStore.BlobPath(digestOfBytes("keep-bytes"))
+	if _, err := os.Stat(algoKeepCAS); err != nil {
+		t.Fatalf("precondition: expected rooted CAS blob at %s: %v", algoKeepCAS, err)
+	}
+	ociSHA256 := filepath.Join(algoDir, "oci", "blobs", "sha256")
+	if err := os.RemoveAll(ociSHA256); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ociSHA256, []byte("not-a-dir"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := algoStore.Collect(ctx, CollectOpts{Grace: -1}); err == nil {
+		t.Fatal("Collect succeeded when <store>/oci/blobs/sha256 was replaced by a regular file")
+	}
+	if _, err := os.Stat(algoKeepCAS); err != nil {
+		t.Fatalf("Collect deleted live rooted CAS blob %s when <store>/oci/blobs/sha256 was corrupted: %v", algoKeepCAS, err)
+	}
+
+	// Corrupting <store>/oci itself into a regular file on a store with live
+	// rooted images must fail both DebrisSweep and Collect without condemning
+	// or deleting live content-CAS blobs.
+	rootedStore, rootedDir, _, _ := pullTwo(t)
+	keepCASPath := rootedStore.BlobPath(digestOfBytes("keep-bytes"))
+	if _, err := os.Stat(keepCASPath); err != nil {
+		t.Fatalf("precondition: expected rooted CAS blob at %s: %v", keepCASPath, err)
+	}
+	ociRoot := filepath.Join(rootedDir, "oci")
+	if err := os.RemoveAll(ociRoot); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ociRoot, []byte("not-a-dir"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rootedStore.DebrisSweep(ctx); err == nil {
+		t.Fatal("DebrisSweep succeeded when <store>/oci was replaced by a regular file")
+	}
+	if _, err := rootedStore.Collect(ctx, CollectOpts{Grace: -1}); err == nil {
+		t.Fatal("Collect succeeded when <store>/oci was replaced by a regular file")
+	}
+	if _, err := os.Stat(keepCASPath); err != nil {
+		t.Fatalf("Collect deleted live rooted CAS blob %s when <store>/oci was corrupted: %v", keepCASPath, err)
 	}
 }

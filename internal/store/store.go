@@ -366,10 +366,12 @@ func (s *Store) prepareMountState(id string, alreadyClaimed bool) (stateDir, mou
 	}
 	stateDir = filepath.Join(s.path, "mounts", id)
 	mountDir = filepath.Join(stateDir, "mnt")
+	createdState := true
 	if err := os.Mkdir(stateDir, 0o755); err != nil {
 		if !errors.Is(err, os.ErrExist) {
 			return "", "", err
 		}
+		createdState = false
 		// Check liveness FIRST — before detachStaleMount — because
 		// mountClaimHeld only inspects locks/mount-<id> (never a
 		// potentially wedged mountDir), whereas detaching first would
@@ -381,8 +383,8 @@ func (s *Store) prepareMountState(id string, alreadyClaimed bool) (stateDir, mou
 		// killed predecessor before ReadDir so a dead FUSE endpoint
 		// cannot wedge directory inspection.
 		detachStaleMount(mountDir)
-		entries, err := os.ReadDir(mountDir)
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
+		entries, err := readOptionalDir(mountDir)
+		if err != nil {
 			return "", "", err
 		}
 		if len(entries) != 0 {
@@ -390,7 +392,9 @@ func (s *Store) prepareMountState(id string, alreadyClaimed bool) (stateDir, mou
 		}
 	}
 	if err := os.Mkdir(mountDir, 0o755); err != nil && !errors.Is(err, os.ErrExist) {
-		os.Remove(stateDir)
+		if createdState {
+			os.Remove(stateDir)
+		}
 		return "", "", err
 	}
 	return stateDir, mountDir, nil
