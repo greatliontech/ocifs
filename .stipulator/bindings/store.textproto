@@ -418,7 +418,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/ocifs/internal/store.selectChild"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "a080f952a5b80af6afc8a49083d479c997ccfa94c44894e3ca598800791d19ec"
+  shape_hash: "712adab9865f9e79fc2615060d667b56853de0357f986bb7c8683c0f5791c88b"
 }
 
 bindings {
@@ -1138,7 +1138,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/ocifs/internal/store.Store.newFetcher"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "e07778bc9932d767cf09774447cd7c1078dc6392d0a276e3095e0f44bfeb5c59"
+  shape_hash: "192f3feed4385e3350726e4236bef6f4d4e8b72d49b8cd5eb14afe24b9588fbe"
 }
 
 bindings {

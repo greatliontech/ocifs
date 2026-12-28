@@ -3,20 +3,14 @@ package ocifs
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"slices"
 
-	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 
 	"github.com/greatliontech/ocifs/internal/oci"
 	"github.com/greatliontech/ocifs/internal/store"
 )
-
-// ErrTagTaken refuses pushing to a tag that already names a different
-// artifact unless PushWithForce is supplied.
-const ErrTagTaken Error = "ocifs: tag already names another artifact"
 
 // Registry is a stateless OCI registry client usable standalone without
 // opening a store on disk or retrieved from a constructed store via
@@ -75,7 +69,7 @@ func (r *Registry) remoteOpts(ctx context.Context) []remote.Option {
 // (api.md REQ-api-registry).
 func (r *Registry) Resolve(ctx context.Context, reference string) (Digest, error) {
 	if r == nil {
-		return Digest{}, errors.New("ocifs: nil Registry")
+		return Digest{}, ErrNilRegistry
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -83,17 +77,13 @@ func (r *Registry) Resolve(ctx context.Context, reference string) (Digest, error
 	if err := ctx.Err(); err != nil {
 		return Digest{}, err
 	}
-	parsed, err := oci.ParseRemoteReference(reference)
+	ref, err := oci.ParseRemoteGGCRReference(reference)
 	if err != nil {
-		return Digest{}, fmt.Errorf("resolve: reference %q: %w", reference, err)
-	}
-	ref, err := oci.ToGGCRReference(parsed)
-	if err != nil {
-		return Digest{}, fmt.Errorf("resolve: reference %q: %w", reference, err)
+		return Digest{}, err
 	}
 	desc, err := remote.Head(ref, r.remoteOpts(ctx)...)
 	if err != nil {
-		return Digest{}, fmt.Errorf("resolve %s: %w", reference, store.WrapRegistryError(err))
+		return Digest{}, store.WrapRegistryErrorContext(ctx, err)
 	}
 	return oci.FromV1Hash(desc.Digest), nil
 }
@@ -104,7 +94,7 @@ func (r *Registry) Resolve(ctx context.Context, reference string) (Digest, error
 // REQ-api-registry).
 func (r *Registry) ListTags(ctx context.Context, repository string) ([]string, error) {
 	if r == nil {
-		return nil, errors.New("ocifs: nil Registry")
+		return nil, ErrNilRegistry
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -112,17 +102,13 @@ func (r *Registry) ListTags(ctx context.Context, repository string) ([]string, e
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	parsed, err := oci.ParseRepository(repository)
+	repo, err := oci.ParseGGCRRepository(repository)
 	if err != nil {
-		return nil, fmt.Errorf("list tags: repository %q: %w", repository, err)
-	}
-	repo, err := name.NewRepository(parsed.RepositoryName(), name.StrictValidation)
-	if err != nil {
-		return nil, fmt.Errorf("list tags: repository %q: %w", repository, err)
+		return nil, err
 	}
 	tags, err := remote.List(repo, r.remoteOpts(ctx)...)
 	if err != nil {
-		return nil, fmt.Errorf("list tags %s: %w", repository, store.WrapRegistryError(err))
+		return nil, store.WrapRegistryErrorContext(ctx, err)
 	}
 	if tags == nil {
 		return []string{}, nil
@@ -162,10 +148,10 @@ type Pushed struct {
 // PushWithForce is supplied (api.md REQ-api-publish).
 func (r *Registry) Push(ctx context.Context, reference string, idx *Index, opts ...PushOption) (*Pushed, error) {
 	if r == nil {
-		return nil, errors.New("ocifs: nil Registry")
+		return nil, ErrNilRegistry
 	}
 	if idx == nil || idx.idx == nil {
-		return nil, errors.New("push: nil Index")
+		return nil, ErrNilIndex
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -179,13 +165,9 @@ func (r *Registry) Push(ctx context.Context, reference string, idx *Index, opts 
 			opt(&cfg)
 		}
 	}
-	parsedTag, err := oci.ParseTag(reference)
+	tag, err := oci.ParseGGCRTag(reference)
 	if err != nil {
-		return nil, fmt.Errorf("push: reference %q: %w", reference, err)
-	}
-	tag, err := name.NewTag(parsedTag.String(), name.StrictValidation)
-	if err != nil {
-		return nil, fmt.Errorf("push: reference %q: %w", reference, err)
+		return nil, err
 	}
 
 	remoteOpts := r.remoteOpts(ctx)
@@ -198,22 +180,27 @@ func (r *Registry) Push(ctx context.Context, reference string, idx *Index, opts 
 
 	held, err := remote.Head(tag, remoteOpts...)
 	if err == nil {
-		if oci.FromV1Hash(held.Digest) == digest {
+		existing := oci.FromV1Hash(held.Digest)
+		if existing == digest {
 			out.Unchanged = true
 			return out, nil
 		}
 		if !cfg.force {
-			return nil, fmt.Errorf("push: %s holds %s, index is %s: %w", reference, held.Digest, digest, ErrTagTaken)
+			return nil, &TagTakenError{
+				Reference: reference,
+				Existing:  existing,
+				Incoming:  digest,
+			}
 		}
 	} else {
-		werr := store.WrapRegistryError(err)
-		if !errors.Is(werr, ErrNotFound) {
-			return nil, fmt.Errorf("push: checking %s: %w", reference, werr)
+		werr := store.WrapRegistryErrorContext(ctx, err)
+		if !errors.Is(werr, ErrNotFound) || store.ContextErr(ctx, werr) != nil {
+			return nil, werr
 		}
 	}
 
 	if err := remote.WriteIndex(tag, idx.imageIndex(), remoteOpts...); err != nil {
-		return nil, fmt.Errorf("push: pushing %s: %w", reference, store.WrapRegistryError(err))
+		return nil, store.WrapRegistryErrorContext(ctx, err)
 	}
 	return out, nil
 }

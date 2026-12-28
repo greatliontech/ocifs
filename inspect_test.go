@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
@@ -802,12 +803,12 @@ func TestInspectPublicFaultMatrix(t *testing.T) {
 		t.Fatalf("UpperBaseError alias mismatch: %+v", targetUBE)
 	}
 
-	// Closed store handle propagates pando.ErrClosed.
+	// Closed store handle surfaces fs.ErrClosed without leaking pando.ErrClosed.
 	if err := ofs.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ofs.Refs(ctx); !errors.Is(err, pando.ErrClosed) {
-		t.Fatalf("Refs after Close = %v, want pando.ErrClosed", err)
+	if _, err := ofs.Refs(ctx); !errors.Is(err, fs.ErrClosed) || errors.Is(err, pando.ErrClosed) {
+		t.Fatalf("Refs after Close = %v, want fs.ErrClosed without pando.ErrClosed", err)
 	}
 
 	// Foreign-version mounts row surfaces ForeignVersion: true via OCIFS.Mounts / MountStatus.

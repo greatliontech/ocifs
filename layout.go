@@ -6,11 +6,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	v1 "github.com/google/go-containerregistry/pkg/v1"
@@ -39,14 +39,14 @@ func ReadLayout(ctx context.Context, dir string) (*Index, error) {
 // staging directories on any failure (api.md REQ-api-layout).
 func (i *Index) WriteLayout(dir string) error {
 	if i == nil || i.idx == nil {
-		return errors.New("layout: nil Index")
+		return ErrNilIndex
 	}
 	if strings.TrimSpace(dir) == "" {
-		return errors.New("layout: empty target directory")
+		return ErrEmptyPath
 	}
 	cleanDir := filepath.Clean(dir)
 	if _, err := os.Lstat(cleanDir); err == nil {
-		return fmt.Errorf("layout: target %s already exists: %w", dir, fs.ErrExist)
+		return &os.PathError{Op: "layout", Path: dir, Err: fs.ErrExist}
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
@@ -80,31 +80,31 @@ func (i *Index) WriteLayout(dir string) error {
 
 	rawIdx, err := i.idx.RawManifest()
 	if err != nil {
-		return err
+		return store.WrapArtifactCause(ArtifactInvalidIndex, "", i.digest, err)
 	}
 	if got := oci.SHA256Bytes(rawIdx); got != i.digest {
-		return fmt.Errorf("layout: index digest mismatch: got %s, want %s", got, i.digest)
+		return store.NewArtifactError(ArtifactDigestMismatch, "index.json", i.digest, got, 0, nil, "")
 	}
 	im, err := v1.ParseIndexManifest(bytes.NewReader(rawIdx))
 	if err != nil {
-		return fmt.Errorf("layout: parsing index manifest: %w", err)
+		return store.NewArtifactError(ArtifactInvalidIndex, "index.json", i.digest, Digest{}, 0, nil, err.Error())
 	}
 	if len(im.Manifests) == 0 {
-		return errors.New("layout: index contains no manifests")
+		return store.NewArtifactError(ArtifactInvalidIndex, "index.json", i.digest, Digest{}, 0, nil, "index contains no manifests")
 	}
 
 	writtenBlobs := make(map[Digest]int64)
 	writeBlob := func(wantHash v1.Hash, wantSize int64, open func() (io.ReadCloser, error)) error {
 		want := oci.FromV1Hash(wantHash)
 		if !want.Valid() {
-			return fmt.Errorf("layout: invalid blob digest %q", wantHash)
+			return store.NewArtifactError(ArtifactMissingDigest, "", want, Digest{}, 0, nil, "")
 		}
 		if wantSize < 0 {
-			return fmt.Errorf("layout: blob %s carries negative descriptor size %d", want, wantSize)
+			return store.NewArtifactError(ArtifactSizeMismatch, "", want, Digest{}, wantSize, nil, "negative descriptor size")
 		}
 		if prevSize, ok := writtenBlobs[want]; ok {
 			if prevSize != wantSize {
-				return fmt.Errorf("layout: blob %s size %d conflicts with previously written %d bytes", want, wantSize, prevSize)
+				return store.NewArtifactError(ArtifactSizeMismatch, "", want, Digest{}, wantSize, nil, "conflicting descriptor size")
 			}
 			return nil
 		}
@@ -114,7 +114,7 @@ func (i *Index) WriteLayout(dir string) error {
 		}
 		rc, err := open()
 		if err != nil {
-			return err
+			return store.WrapArtifactCause(ArtifactInvalidLayer, "", want, err)
 		}
 		defer rc.Close()
 		if err := writeLayoutFile(filepath.Join(algoDir, want.Hex), rc, &want, wantSize); err != nil {
@@ -125,52 +125,62 @@ func (i *Index) WriteLayout(dir string) error {
 	}
 
 	for _, md := range im.Manifests {
+		mdDigest := oci.FromV1Hash(md.Digest)
 		if md.MediaType.IsIndex() {
-			return fmt.Errorf("layout: child %s is a nested index", md.Digest)
+			return store.NewArtifactError(ArtifactNestedIndex, "", mdDigest, Digest{}, 0, nil, "")
 		}
 		img, err := i.idx.Image(md.Digest)
 		if err != nil {
-			return fmt.Errorf("layout: child %s: %w", md.Digest, err)
+			return store.WrapArtifactCause(ArtifactInvalidManifest, "", mdDigest, err)
 		}
 		rawMan, err := img.RawManifest()
 		if err != nil {
-			return fmt.Errorf("layout: child %s: %w", md.Digest, err)
+			return store.WrapArtifactCause(ArtifactInvalidManifest, "", mdDigest, err)
 		}
 		m, err := v1.ParseManifest(bytes.NewReader(rawMan))
 		if err != nil {
-			return fmt.Errorf("layout: child %s: %w", md.Digest, err)
+			return store.NewArtifactError(ArtifactInvalidManifest, "", mdDigest, Digest{}, 0, nil, err.Error())
 		}
 		rawCfg, err := img.RawConfigFile()
 		if err != nil {
-			return fmt.Errorf("layout: child %s config: %w", md.Digest, err)
+			return store.WrapArtifactCause(ArtifactInvalidConfig, "", oci.FromV1Hash(m.Config.Digest), err)
 		}
 		layers, err := img.Layers()
 		if err != nil {
-			return fmt.Errorf("layout: child %s layers: %w", md.Digest, err)
+			return store.WrapArtifactCause(ArtifactInvalidLayer, "", mdDigest, err)
 		}
 		if len(layers) != len(m.Layers) {
-			return fmt.Errorf("layout: child %s returned %d layers for %d descriptors", md.Digest, len(layers), len(m.Layers))
+			return store.NewArtifactError(
+				ArtifactInvalidManifest,
+				"",
+				mdDigest,
+				Digest{},
+				0,
+				nil,
+				"returned "+strconv.Itoa(len(layers))+" layers for "+strconv.Itoa(len(m.Layers))+" descriptors",
+			)
 		}
 		for k, ld := range m.Layers {
+			ldDigest := oci.FromV1Hash(ld.Digest)
 			if ld.MediaType.IsIndex() {
-				return fmt.Errorf("layout: child %s layer %d carries index mediaType %q", md.Digest, k, ld.MediaType)
+				return store.NewArtifactError(ArtifactNestedIndex, "", ldDigest, Digest{}, 0, nil, "")
 			}
 			lyr := layers[k]
 			if err := writeBlob(ld.Digest, ld.Size, func() (io.ReadCloser, error) {
 				return lyr.Compressed()
 			}); err != nil {
-				return fmt.Errorf("layout: child %s layer %s: %w", md.Digest, ld.Digest, err)
+				return store.WrapArtifactCause(ArtifactInvalidLayer, "", ldDigest, err)
 			}
 		}
 		if err := writeBlob(m.Config.Digest, m.Config.Size, func() (io.ReadCloser, error) {
 			return io.NopCloser(bytes.NewReader(rawCfg)), nil
 		}); err != nil {
-			return fmt.Errorf("layout: child %s config %s: %w", md.Digest, m.Config.Digest, err)
+			return store.WrapArtifactCause(ArtifactInvalidConfig, "", oci.FromV1Hash(m.Config.Digest), err)
 		}
 		if err := writeBlob(md.Digest, md.Size, func() (io.ReadCloser, error) {
 			return io.NopCloser(bytes.NewReader(rawMan)), nil
 		}); err != nil {
-			return fmt.Errorf("layout: child %s: %w", md.Digest, err)
+			return store.WrapArtifactCause(ArtifactInvalidManifest, "", mdDigest, err)
 		}
 	}
 
@@ -179,7 +189,7 @@ func (i *Index) WriteLayout(dir string) error {
 	}
 
 	if _, err := os.Lstat(cleanDir); err == nil {
-		return fmt.Errorf("layout: target %s already exists: %w", dir, fs.ErrExist)
+		return &os.PathError{Op: "layout", Path: dir, Err: fs.ErrExist}
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
@@ -199,7 +209,11 @@ func mkdirMode(dir string, perm fs.FileMode) error {
 
 func writeLayoutFile(dst string, r io.Reader, wantHash *Digest, wantSize int64) error {
 	if wantSize < 0 {
-		return fmt.Errorf("layout: invalid negative size %d", wantSize)
+		var d Digest
+		if wantHash != nil {
+			d = *wantHash
+		}
+		return store.NewArtifactError(ArtifactSizeMismatch, dst, d, Digest{}, wantSize, nil, "negative size")
 	}
 	f, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
@@ -213,17 +227,25 @@ func writeLayoutFile(dst string, r io.Reader, wantHash *Digest, wantSize int64) 
 	written, copyErr := io.Copy(dstWriter, r)
 	if copyErr != nil {
 		_ = f.Close()
-		return copyErr
+		var d Digest
+		if wantHash != nil {
+			d = *wantHash
+		}
+		return store.WrapArtifactCause(ArtifactInvalidLayer, "", d, copyErr)
 	}
 	if written != wantSize {
 		_ = f.Close()
-		return fmt.Errorf("wrote %d bytes, want %d", written, wantSize)
+		var d Digest
+		if wantHash != nil {
+			d = *wantHash
+		}
+		return store.NewArtifactError(ArtifactSizeMismatch, dst, d, Digest{}, wantSize, nil, "wrote "+strconv.FormatInt(written, 10)+" bytes")
 	}
 	if wantHash != nil {
 		got := Digest{Algorithm: "sha256", Hex: hex.EncodeToString(h.Sum(nil))}
 		if got != *wantHash {
 			_ = f.Close()
-			return fmt.Errorf("digest mismatch: got %s, want %s", got, *wantHash)
+			return store.NewArtifactError(ArtifactDigestMismatch, dst, *wantHash, got, 0, nil, "")
 		}
 	}
 	if err := f.Chmod(0o644); err != nil {

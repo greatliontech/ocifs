@@ -3,10 +3,10 @@ package ocifs
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"iter"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/google/go-containerregistry/pkg/name"
@@ -34,14 +34,6 @@ const (
 // MaxCarrierBytes bounds the byte size of any single discovered
 // signature carrier layer (4 MiB).
 const MaxCarrierBytes = 4 << 20
-
-// ErrRejectedCarrier classifies a discovered signature carrier whose
-// structure or size violates the carrier format (such as an invalid
-// referrer digest, an unexpected index manifest, a Sigstore bundle
-// referrer with other than one layer, or a carrier exceeding
-// MaxCarrierBytes), distinguishing malformed carrier evidence from
-// registry transport failures.
-const ErrRejectedCarrier Error = "ocifs: malformed or oversized signature carrier"
 
 // CarrierKind identifies the wire format of a discovered OCI signature
 // carrier.
@@ -98,7 +90,7 @@ func (o *OCIFS) DiscoverCarriers(ctx context.Context, imageRefOrRepo string, dig
 // REQ-api-carriers, REQ-api-registry).
 func (r *Registry) DiscoverCarriers(ctx context.Context, imageRefOrRepo string, digest Digest) iter.Seq2[Carrier, error] {
 	if r == nil {
-		return singleCarrierError(errors.New("ocifs: nil Registry"))
+		return singleCarrierError(ErrNilRegistry)
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -107,13 +99,9 @@ func (r *Registry) DiscoverCarriers(ctx context.Context, imageRefOrRepo string, 
 	if err != nil {
 		return singleCarrierError(err)
 	}
-	if !digest.Valid() {
-		return singleCarrierError(oci.NewReferenceError(RefInvalidDigest, digest.String(), ""))
-	}
-	nameOpts := repoNameOpts(repo)
-	subjectRef, err := name.NewDigest(repo.Name()+"@"+digest.String(), nameOpts...)
+	subjectRef, err := oci.CarrierSubjectDigest(repo, digest)
 	if err != nil {
-		return singleCarrierError(fmt.Errorf("ocifs: invalid digest %q: %w", digest, err))
+		return singleCarrierError(err)
 	}
 	opts := r.remoteOpts(ctx)
 
@@ -124,12 +112,12 @@ func (r *Registry) DiscoverCarriers(ctx context.Context, imageRefOrRepo string, 
 		}
 		idx, err := remote.Referrers(subjectRef, opts...)
 		if err != nil {
-			yield(Carrier{}, fmt.Errorf("discover: referrers of %s: %w", digest, store.WrapRegistryError(err)))
+			yield(Carrier{}, store.WrapRegistryErrorContext(ctx, err))
 			return
 		}
 		im, err := idx.IndexManifest()
 		if err != nil {
-			yield(Carrier{}, fmt.Errorf("discover: referrers of %s: %w", digest, store.WrapRegistryError(err)))
+			yield(Carrier{}, store.WrapRegistryErrorContext(ctx, err))
 			return
 		}
 		referrers := slices.Clone(im.Manifests)
@@ -148,7 +136,7 @@ func (r *Registry) DiscoverCarriers(ctx context.Context, imageRefOrRepo string, 
 			if pred, ok := d.Annotations[sigstorePredicateKey]; ok && pred != cosignSignPredicate {
 				continue
 			}
-			c, evidence, err := fetchBundleReferrer(repo, d, opts)
+			c, evidence, err := fetchBundleReferrer(ctx, repo, d, opts)
 			if !evidence {
 				continue
 			}
@@ -169,16 +157,16 @@ func (r *Registry) DiscoverCarriers(ctx context.Context, imageRefOrRepo string, 
 				continue
 			}
 			where := "referrer " + d.Digest.String()
-			refDigest, err := parseReferrerDigest(repo, d.Digest)
+			refDigest, err := parseReferrerDigest(repo, where, d.Digest)
 			if err != nil {
-				if !yield(Carrier{}, fmt.Errorf("discover: %s: %w", where, err)) {
+				if !yield(Carrier{}, err) {
 					return
 				}
 				continue
 			}
-			img, m, present, err := fetchCarrierImage(refDigest, opts)
+			img, m, present, err := fetchCarrierImage(ctx, refDigest, where, opts)
 			if err != nil {
-				if !yield(Carrier{}, fmt.Errorf("discover: %s: %w", where, err)) {
+				if !yield(Carrier{}, err) {
 					return
 				}
 				if !errors.Is(err, ErrRejectedCarrier) {
@@ -199,17 +187,11 @@ func (r *Registry) DiscoverCarriers(ctx context.Context, imageRefOrRepo string, 
 			return
 		}
 		tagStr := digest.Algorithm + "-" + digest.Hex + signatureTagSuffix
-		sigTag, err := name.NewTag(repo.Name()+":"+tagStr, nameOpts...)
-		if err != nil {
-			// Overlong non-sha256 digests cannot form a valid 128-char
-			// OCI tag, so no .sig fallback tag can exist in any
-			// compliant registry.
-			return
-		}
+		sigTag := repo.Tag(tagStr)
 		where := "tag " + sigTag.TagStr()
-		img, m, present, err := fetchCarrierImage(sigTag, opts)
+		img, m, present, err := fetchCarrierImage(ctx, sigTag, where, opts)
 		if err != nil {
-			yield(Carrier{}, fmt.Errorf("discover: %s: %w", where, err))
+			yield(Carrier{}, err)
 			return
 		}
 		if !present {
@@ -225,68 +207,96 @@ func singleCarrierError(err error) iter.Seq2[Carrier, error] {
 	}
 }
 
-func repoNameOpts(repo name.Repository) []name.Option {
-	if repo.Scheme() == "http" {
-		return []name.Option{name.StrictValidation, name.Insecure}
+func parseReferrerDigest(repo name.Repository, where string, d v1.Hash) (name.Digest, error) {
+	if !oci.FromV1Hash(d).Valid() {
+		return name.Digest{}, &CarrierError{
+			Kind:   CarrierInvalidReferrerDigest,
+			Where:  where,
+			detail: d.String(),
+		}
 	}
-	return []name.Option{name.StrictValidation}
+	return repo.Digest(d.String()), nil
 }
 
-func parseReferrerDigest(repo name.Repository, d v1.Hash) (name.Digest, error) {
-	if d.Algorithm == "" || d.Hex == "" {
-		return name.Digest{}, fmt.Errorf("empty referrer digest %q: %w", d, ErrRejectedCarrier)
+func validateCarrierLayerDigest(where string, d v1.Hash) error {
+	if !oci.FromV1Hash(d).Valid() {
+		return &CarrierError{
+			Kind:   CarrierInvalidLayerDigest,
+			Where:  where,
+			detail: d.String(),
+		}
 	}
-	ref, err := name.NewDigest(repo.Name()+"@"+d.String(), repoNameOpts(repo)...)
-	if err != nil {
-		return name.Digest{}, fmt.Errorf("invalid referrer digest %q: %w: %v", d, ErrRejectedCarrier, err)
-	}
-	return ref, nil
+	return nil
+}
+
+func sanitizedCarrierDetail(werr error) string {
+	return strings.TrimPrefix(werr.Error(), "ocifs: ")
 }
 
 // fetchCarrierImage fetches an optional carrier image manifest,
 // treating ErrNotFound as absent (present == false, err == nil) and
 // classifying structural or digest verification violations (mismatched
 // manifest digest, index media types, corrupt manifest JSON, missing
-// config descriptor) as ErrRejectedCarrier so malformed carriers never
-// poison subsequent valid carriers.
-func fetchCarrierImage(ref name.Reference, opts []remote.Option) (v1.Image, *v1.Manifest, bool, error) {
+// config descriptor) as *CarrierError (ErrRejectedCarrier) so malformed
+// carriers never poison subsequent valid carriers or misclassify as
+// ErrRegistry.
+func fetchCarrierImage(ctx context.Context, ref name.Reference, where string, opts []remote.Option) (v1.Image, *v1.Manifest, bool, error) {
 	desc, err := remote.Get(ref, opts...)
 	if err != nil {
-		werr := store.WrapRegistryError(err)
-		if errors.Is(werr, ErrNotFound) {
+		werr := store.WrapRegistryErrorContext(ctx, err)
+		if errors.Is(werr, ErrNotFound) && store.ContextErr(ctx, werr) == nil {
 			return nil, nil, false, nil
 		}
-		if store.IsRegistryVerificationError(err) {
-			return nil, nil, true, fmt.Errorf("corrupt carrier manifest: %w: %v", ErrRejectedCarrier, werr)
+		if store.IsRegistryVerificationErrorContext(ctx, err) {
+			return nil, nil, true, &CarrierError{
+				Kind:   CarrierCorruptManifest,
+				Where:  where,
+				detail: sanitizedCarrierDetail(werr),
+			}
 		}
 		return nil, nil, false, werr
 	}
 	if desc.MediaType.IsIndex() {
-		return nil, nil, true, fmt.Errorf("unexpected index media type %q: %w", desc.MediaType, ErrRejectedCarrier)
+		return nil, nil, true, &CarrierError{
+			Kind:   CarrierUnexpectedIndex,
+			Where:  where,
+			detail: string(desc.MediaType),
+		}
 	}
 	img, err := desc.Image()
 	if err != nil {
-		return nil, nil, true, fmt.Errorf("invalid carrier image: %w: %v", ErrRejectedCarrier, err)
+		return nil, nil, true, &CarrierError{
+			Kind:   CarrierCorruptManifest,
+			Where:  where,
+			detail: err.Error(),
+		}
 	}
 	m, err := img.Manifest()
 	if err != nil {
-		return nil, nil, true, fmt.Errorf("invalid carrier manifest: %w: %v", ErrRejectedCarrier, err)
+		return nil, nil, true, &CarrierError{
+			Kind:   CarrierCorruptManifest,
+			Where:  where,
+			detail: err.Error(),
+		}
 	}
 	if m.Config.Digest == (v1.Hash{}) {
-		return nil, nil, true, fmt.Errorf("carrier manifest missing config descriptor: %w", ErrRejectedCarrier)
+		return nil, nil, true, &CarrierError{
+			Kind:  CarrierMissingConfig,
+			Where: where,
+		}
 	}
 	return img, m, true, nil
 }
 
-func fetchBundleReferrer(repo name.Repository, d v1.Descriptor, opts []remote.Option) (Carrier, bool, error) {
+func fetchBundleReferrer(ctx context.Context, repo name.Repository, d v1.Descriptor, opts []remote.Option) (Carrier, bool, error) {
 	where := "referrer " + d.Digest.String()
-	refDigest, err := parseReferrerDigest(repo, d.Digest)
+	refDigest, err := parseReferrerDigest(repo, where, d.Digest)
 	if err != nil {
-		return Carrier{}, true, fmt.Errorf("discover: %s: %w", where, err)
+		return Carrier{}, true, err
 	}
-	img, m, present, err := fetchCarrierImage(refDigest, opts)
+	img, m, present, err := fetchCarrierImage(ctx, refDigest, where, opts)
 	if err != nil {
-		return Carrier{}, true, fmt.Errorf("discover: %s: %w", where, err)
+		return Carrier{}, true, err
 	}
 	if !present {
 		return Carrier{}, false, nil
@@ -295,27 +305,33 @@ func fetchBundleReferrer(repo name.Repository, d v1.Descriptor, opts []remote.Op
 		return Carrier{}, false, nil
 	}
 	if len(m.Layers) != 1 {
-		return Carrier{}, true, fmt.Errorf("discover: %s: %d layers, want 1: %w", where, len(m.Layers), ErrRejectedCarrier)
+		return Carrier{}, true, &CarrierError{
+			Kind:   CarrierLayerCount,
+			Where:  where,
+			detail: strconv.Itoa(len(m.Layers)) + " layers, want 1",
+		}
 	}
 	if m.Layers[0].Size < 0 || m.Layers[0].Size > MaxCarrierBytes {
-		return Carrier{}, true, fmt.Errorf("discover: %s: layer size %d out of bounds [0, %d]: %w", where, m.Layers[0].Size, MaxCarrierBytes, ErrRejectedCarrier)
+		return Carrier{}, true, &CarrierError{
+			Kind:  CarrierSizeOutOfBounds,
+			Where: where,
+			Size:  m.Layers[0].Size,
+		}
 	}
-	if m.Layers[0].Digest.Algorithm == "" || m.Layers[0].Digest.Hex == "" {
-		return Carrier{}, true, fmt.Errorf("discover: %s: empty layer digest: %w", where, ErrRejectedCarrier)
-	}
-	if _, err := v1.NewHash(m.Layers[0].Digest.String()); err != nil {
-		return Carrier{}, true, fmt.Errorf("discover: %s: invalid layer digest %q: %w: %v", where, m.Layers[0].Digest, ErrRejectedCarrier, err)
+	if err := validateCarrierLayerDigest(where, m.Layers[0].Digest); err != nil {
+		return Carrier{}, true, err
 	}
 	layers, err := img.Layers()
 	if err != nil {
-		return Carrier{}, true, fmt.Errorf("discover: %s: %w: %v", where, ErrRejectedCarrier, err)
+		return Carrier{}, true, &CarrierError{
+			Kind:   CarrierCorruptManifest,
+			Where:  where,
+			detail: err.Error(),
+		}
 	}
-	if len(layers) != 1 {
-		return Carrier{}, true, fmt.Errorf("discover: %s: %d layers, want 1: %w", where, len(layers), ErrRejectedCarrier)
-	}
-	raw, err := readBoundedCarrierLayer(layers[0])
+	raw, err := readBoundedCarrierLayer(ctx, layers[0], where)
 	if err != nil {
-		return Carrier{}, true, fmt.Errorf("discover: %s: %w", where, err)
+		return Carrier{}, true, err
 	}
 	return Carrier{
 		Where:      where,
@@ -325,12 +341,20 @@ func fetchBundleReferrer(repo name.Repository, d v1.Descriptor, opts []remote.Op
 }
 
 func yieldSimpleSigningLayers(ctx context.Context, img v1.Image, m *v1.Manifest, where string, yield func(Carrier, error) bool) bool {
+	if len(m.Layers) == 0 {
+		return yield(Carrier{}, &CarrierError{
+			Kind:   CarrierLayerCount,
+			Where:  where,
+			detail: "0 layers, want at least 1",
+		})
+	}
 	layers, err := img.Layers()
 	if err != nil {
-		return yield(Carrier{}, fmt.Errorf("discover: %s: %w: %v", where, ErrRejectedCarrier, err))
-	}
-	if len(layers) != len(m.Layers) {
-		return yield(Carrier{}, fmt.Errorf("discover: %s: %d layers for %d descriptors: %w", where, len(layers), len(m.Layers), ErrRejectedCarrier))
+		return yield(Carrier{}, &CarrierError{
+			Kind:   CarrierCorruptManifest,
+			Where:  where,
+			detail: err.Error(),
+		})
 	}
 	for i, d := range m.Layers {
 		if err := ctx.Err(); err != nil {
@@ -340,28 +364,26 @@ func yieldSimpleSigningLayers(ctx context.Context, img v1.Image, m *v1.Manifest,
 		if string(d.MediaType) != simpleSigningMediaType {
 			continue
 		}
-		at := fmt.Sprintf("%s layer %d", where, i)
+		at := where + " layer " + strconv.Itoa(i)
 		if d.Size < 0 || d.Size > MaxCarrierBytes {
-			if !yield(Carrier{}, fmt.Errorf("discover: %s: layer size %d out of bounds [0, %d]: %w", at, d.Size, MaxCarrierBytes, ErrRejectedCarrier)) {
+			if !yield(Carrier{}, &CarrierError{
+				Kind:  CarrierSizeOutOfBounds,
+				Where: at,
+				Size:  d.Size,
+			}) {
 				return false
 			}
 			continue
 		}
-		if d.Digest.Algorithm == "" || d.Digest.Hex == "" {
-			if !yield(Carrier{}, fmt.Errorf("discover: %s: empty layer digest: %w", at, ErrRejectedCarrier)) {
+		if err := validateCarrierLayerDigest(at, d.Digest); err != nil {
+			if !yield(Carrier{}, err) {
 				return false
 			}
 			continue
 		}
-		if _, err := v1.NewHash(d.Digest.String()); err != nil {
-			if !yield(Carrier{}, fmt.Errorf("discover: %s: invalid layer digest %q: %w: %v", at, d.Digest, ErrRejectedCarrier, err)) {
-				return false
-			}
-			continue
-		}
-		payload, err := readBoundedCarrierLayer(layers[i])
+		payload, err := readBoundedCarrierLayer(ctx, layers[i], at)
 		if err != nil {
-			if !yield(Carrier{}, fmt.Errorf("discover: %s: %w", at, err)) {
+			if !yield(Carrier{}, err) {
 				return false
 			}
 			if !errors.Is(err, ErrRejectedCarrier) {
@@ -388,29 +410,45 @@ func yieldSimpleSigningLayers(ctx context.Context, img v1.Image, m *v1.Manifest,
 	return true
 }
 
-func readBoundedCarrierLayer(l v1.Layer) ([]byte, error) {
+func readBoundedCarrierLayer(ctx context.Context, l v1.Layer, where string) ([]byte, error) {
 	rc, err := l.Compressed()
 	if err != nil {
-		werr := store.WrapRegistryError(err)
-		if errors.Is(werr, ErrNotFound) {
-			return nil, fmt.Errorf("missing carrier layer blob: %w: %v", ErrRejectedCarrier, werr)
+		werr := store.WrapRegistryErrorContext(ctx, err)
+		if errors.Is(werr, ErrNotFound) && store.ContextErr(ctx, werr) == nil {
+			return nil, &CarrierError{
+				Kind:   CarrierMissingLayerBlob,
+				Where:  where,
+				detail: sanitizedCarrierDetail(werr),
+			}
 		}
-		if store.IsRegistryVerificationError(err) {
-			return nil, fmt.Errorf("corrupt carrier layer blob: %w: %v", ErrRejectedCarrier, werr)
+		if store.IsRegistryVerificationErrorContext(ctx, err) {
+			return nil, &CarrierError{
+				Kind:   CarrierCorruptLayerBlob,
+				Where:  where,
+				detail: sanitizedCarrierDetail(werr),
+			}
 		}
 		return nil, werr
 	}
 	defer rc.Close()
 	raw, err := io.ReadAll(io.LimitReader(rc, MaxCarrierBytes+1))
 	if err != nil {
-		werr := store.WrapRegistryError(err)
-		if store.IsRegistryVerificationError(err) {
-			return nil, fmt.Errorf("corrupt carrier layer blob: %w: %v", ErrRejectedCarrier, werr)
+		werr := store.WrapRegistryErrorContext(ctx, err)
+		if store.IsRegistryVerificationErrorContext(ctx, err) {
+			return nil, &CarrierError{
+				Kind:   CarrierCorruptLayerBlob,
+				Where:  where,
+				detail: sanitizedCarrierDetail(werr),
+			}
 		}
 		return nil, werr
 	}
 	if len(raw) > MaxCarrierBytes {
-		return nil, fmt.Errorf("carrier exceeds %d bytes: %w", MaxCarrierBytes, ErrRejectedCarrier)
+		return nil, &CarrierError{
+			Kind:  CarrierSizeOutOfBounds,
+			Where: where,
+			Size:  int64(len(raw)),
+		}
 	}
 	return raw, nil
 }

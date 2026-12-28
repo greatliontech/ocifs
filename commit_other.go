@@ -11,5 +11,8 @@ func (o *OCIFS) Commit(ctx context.Context, baseRef string, opts ...CommitOption
 	if o == nil || o.store == nil {
 		return nil, ErrNilStore
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	return nil, ErrCommitUnsupported
 }

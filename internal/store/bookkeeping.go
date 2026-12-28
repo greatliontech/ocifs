@@ -5,11 +5,12 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/greatliontech/pando"
@@ -23,9 +24,10 @@ import (
 // database lives under bookkeeping/ and is owned entirely by pando.
 // ocifs never touches the files directly.
 type bookkeeping struct {
-	db  *pando.DB
-	dir string // the bookkeeping/ tier, for concurrent test handles
-	s   *Store
+	db   *pando.DB
+	root string
+	dir  string // the bookkeeping/ tier, for concurrent test handles
+	s    *Store
 }
 
 // Keyspace names are wire contract (REQ-store-bookkeeping).
@@ -105,7 +107,7 @@ func probeDBFile(root, dbPath string) (bool, error) {
 		return false, err
 	}
 	if st.IsDir() {
-		return false, fmt.Errorf("%s: %w", root, ErrPrePandoStore)
+		return false, &StoreError{Kind: StorePrePando, Path: root}
 	}
 	f, err := openProbeReadOnly(dbPath)
 	if errors.Is(err, os.ErrNotExist) {
@@ -129,7 +131,7 @@ func probeDBFile(root, dbPath string) (bool, error) {
 	magic0, ver0 := classifyPandoSlot(hdr0[:], n0)
 	magic1, ver1 := classifyPandoSlot(hdr1[:], n1)
 	if !magic0 && !magic1 {
-		return false, fmt.Errorf("%s: %w", root, ErrPrePandoStore)
+		return false, &StoreError{Kind: StorePrePando, Path: root}
 	}
 	if (magic0 && ver0 == pandoFormatVersion) || (magic1 && ver1 == pandoFormatVersion) {
 		return true, nil
@@ -141,7 +143,12 @@ func probeDBFile(root, dbPath string) (bool, error) {
 		incompatibleVer = ver1
 	}
 	if incompatibleVer != 0 {
-		return false, fmt.Errorf("%s: %w (format version %d, want %d)", root, ErrIncompatibleBookkeepingStore, incompatibleVer, pandoFormatVersion)
+		return false, &StoreError{
+			Kind:        StoreIncompatibleBookkeeping,
+			Path:        root,
+			GotVersion:  incompatibleVer,
+			WantVersion: pandoFormatVersion,
+		}
 	}
 	return true, nil
 }
@@ -165,11 +172,11 @@ func checkPrePandoBookkeeping(root, bkDir string) error {
 		return err
 	}
 	if !bkStat.IsDir() {
-		return fmt.Errorf("%s: %w", root, ErrPrePandoStore)
+		return &StoreError{Kind: StorePrePando, Path: root}
 	}
 	for _, legacy := range []string{"db.wal", "db-wal", "db-shm"} {
 		if _, err := os.Stat(filepath.Join(bkDir, legacy)); err == nil {
-			return fmt.Errorf("%s: %w", root, ErrPrePandoStore)
+			return &StoreError{Kind: StorePrePando, Path: root}
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
@@ -188,7 +195,7 @@ func checkPrePandoBookkeeping(root, bkDir string) error {
 		return err
 	}
 	if lst.IsDir() {
-		return fmt.Errorf("%s: %w", root, ErrPrePandoStore)
+		return &StoreError{Kind: StorePrePando, Path: root}
 	}
 	if dbPresent {
 		return nil
@@ -214,9 +221,96 @@ func checkPrePandoBookkeeping(root, bkDir string) error {
 		return lerr
 	}
 	if ln != 8 || string(lhdr[:]) != pandoLockMagic {
-		return fmt.Errorf("%s: %w", root, ErrPrePandoStore)
+		return &StoreError{Kind: StorePrePando, Path: root}
 	}
 	return nil
+}
+
+func wrapBookkeepingErr(root string, err error) error {
+	return wrapBookkeepingErrContext(nil, root, err)
+}
+
+func wrapBookkeepingErrContext(ctx context.Context, root string, err error) error {
+	if err == nil {
+		return nil
+	}
+	if ctxErr := ContextErr(ctx, err); ctxErr != nil {
+		return ctxErr
+	}
+	if errors.Is(err, pando.ErrClosed) || errors.Is(err, pando.ErrSnapshotClosed) {
+		return fs.ErrClosed
+	}
+	if errors.Is(err, pando.ErrCorrupt) || errors.Is(err, pando.ErrTreeNotFound) {
+		return &StoreError{Kind: StoreCorruptBookkeeping, Path: root, detail: err.Error()}
+	}
+	switch err {
+	case os.ErrNotExist, fs.ErrPermission, fs.ErrExist, fs.ErrClosed, fs.ErrInvalid:
+		return err
+	}
+	if _, ok := err.(oci.Error); ok {
+		return err
+	}
+	var se *StoreError
+	if errors.As(err, &se) {
+		return se
+	}
+	var iue *InUseError
+	if errors.As(err, &iue) {
+		return iue
+	}
+	var ge *GoneError
+	if errors.As(err, &ge) {
+		return ge
+	}
+	var ae *ArtifactError
+	if errors.As(err, &ae) {
+		return ae
+	}
+	var pole *PolicyError
+	if errors.As(err, &pole) {
+		return pole
+	}
+	var ple *oci.PlatformError
+	if errors.As(err, &ple) {
+		return ple
+	}
+	var refe *oci.ReferenceError
+	if errors.As(err, &refe) {
+		return refe
+	}
+	var ube *UpperBaseError
+	if errors.As(err, &ube) {
+		return ube
+	}
+	var re *RegistryError
+	if errors.As(err, &re) {
+		return re
+	}
+	var ve *VerificationError
+	if errors.As(err, &ve) {
+		return ve
+	}
+	var oe oci.Error
+	if errors.As(err, &oe) {
+		return oe
+	}
+	var pe *os.PathError
+	if errors.As(err, &pe) {
+		return pe
+	}
+	var le *os.LinkError
+	if errors.As(err, &le) {
+		return le
+	}
+	var sysErr *os.SyscallError
+	if errors.As(err, &sysErr) {
+		return sysErr
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		return errno
+	}
+	return &StoreError{Kind: StoreBookkeepingIO, Path: root, detail: err.Error()}
 }
 
 func openBookkeeping(root string) (*bookkeeping, error) {
@@ -230,7 +324,7 @@ func openBookkeeping(root string) (*bookkeeping, error) {
 	dbPath := filepath.Join(dir, "db")
 	db, err := pando.OpenOrCreate(dbPath, bkOptions(), initBookkeepingTrees)
 	if err != nil {
-		return nil, fmt.Errorf("bookkeeping database: %w", err)
+		return nil, wrapBookkeepingErr(root, err)
 	}
 	var missing []string
 	if err := db.View(func(tx *pando.Tx) error {
@@ -247,7 +341,7 @@ func openBookkeeping(root string) (*bookkeeping, error) {
 		missing = all[:]
 	} else if err != nil {
 		_ = db.Close()
-		return nil, fmt.Errorf("bookkeeping keyspaces: %w", err)
+		return nil, wrapBookkeepingErr(root, err)
 	}
 	if len(missing) > 0 {
 		if err := db.Update(context.Background(), func(tx *pando.Tx) error {
@@ -260,10 +354,10 @@ func openBookkeeping(root string) (*bookkeeping, error) {
 			return nil
 		}); err != nil {
 			_ = db.Close()
-			return nil, fmt.Errorf("bookkeeping keyspaces: %w", err)
+			return nil, wrapBookkeepingErr(root, err)
 		}
 	}
-	return &bookkeeping{db: db, dir: dir}, nil
+	return &bookkeeping{db: db, root: root, dir: dir}, nil
 }
 
 func (b *bookkeeping) Close() error {
@@ -271,16 +365,35 @@ func (b *bookkeeping) Close() error {
 		return nil
 	}
 	if err := b.db.Close(); err != nil && !errors.Is(err, pando.ErrClosed) {
-		return err
+		return wrapBookkeepingErr(b.root, err)
 	}
 	return nil
 }
 
-func viewContext(ctx context.Context, db *pando.DB, fn func(*pando.Tx) error) error {
+func (b *bookkeeping) view(ctx context.Context, fn func(*pando.Tx) error) error {
+	if b == nil || b.db == nil {
+		return ErrNilStore
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return db.View(fn)
+	return wrapBookkeepingErrContext(ctx, b.root, b.db.View(fn))
+}
+
+func (b *bookkeeping) update(ctx context.Context, fn func(*pando.Tx) error) error {
+	if b == nil || b.db == nil {
+		return ErrNilStore
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return wrapBookkeepingErrContext(ctx, b.root, b.db.Update(ctx, fn))
 }
 
 func walkTree(tr *pando.Tree, fn func(k, v []byte) error) error {
@@ -326,7 +439,7 @@ func refKey(ref name.Reference) []byte {
 func (b *bookkeeping) RefGet(ctx context.Context, ref name.Reference) (oci.Digest, bool, error) {
 	var h oci.Digest
 	found := false
-	err := viewContext(ctx, b.db, func(rtx *pando.Tx) error {
+	err := b.view(ctx, func(rtx *pando.Tx) error {
 		ks, err := rtx.Tree(ksRefs)
 		if err != nil {
 			return err
@@ -339,7 +452,7 @@ func (b *bookkeeping) RefGet(ctx context.Context, ref name.Reference) (oci.Diges
 		// inside the transaction.
 		parsed, err := oci.ParseDigest(string(v))
 		if err != nil {
-			return fmt.Errorf("invalid hash in refs row %q: %w", ref, err)
+			return ErrCorruptBookkeeping
 		}
 		h, found = parsed, true
 		return nil
@@ -355,7 +468,7 @@ func (b *bookkeeping) RefGet(ctx context.Context, ref name.Reference) (oci.Diges
 // to be: a row over a missing blob is the absence self-heal
 // re-derives or re-fetches (REQ-store-self-heal).
 func (b *bookkeeping) RefPut(ctx context.Context, ref name.Reference, hash oci.Digest) error {
-	return b.db.Update(ctx, func(tx *pando.Tx) error {
+	return b.update(ctx, func(tx *pando.Tx) error {
 		// A root over a digest a live sweep is deleting must back
 		// out to acquisition (REQ-store-gc-safe): this write may
 		// run unleased (cached-content publication), so the
@@ -379,7 +492,7 @@ func (b *bookkeeping) RefPut(ctx context.Context, ref name.Reference, hash oci.D
 // for validation.
 func (b *bookkeeping) UpperBind(ctx context.Context, name string, base oci.Digest) (oci.Digest, error) {
 	var recorded oci.Digest
-	err := b.db.Update(ctx, func(tx *pando.Tx) error {
+	err := b.update(ctx, func(tx *pando.Tx) error {
 		ks, err := tx.Tree(ksUppers)
 		if err != nil {
 			return err
@@ -389,8 +502,12 @@ func (b *bookkeeping) UpperBind(ctx context.Context, name string, base oci.Diges
 			return err
 		}
 		if ok {
-			recorded, err = oci.ParseDigest(string(v))
-			return err
+			parsed, perr := oci.ParseDigest(string(v))
+			if perr != nil {
+				return ErrCorruptBookkeeping
+			}
+			recorded = parsed
+			return nil
 		}
 		// The binding is a root: consult the condemned set — this
 		// write runs unleased (REQ-store-gc-safe).
@@ -409,7 +526,7 @@ func (b *bookkeeping) UpperBind(ctx context.Context, name string, base oci.Diges
 // is os.ErrNotExist.
 func (b *bookkeeping) UpperBinding(ctx context.Context, name string) (oci.Digest, error) {
 	var recorded oci.Digest
-	err := viewContext(ctx, b.db, func(rtx *pando.Tx) error {
+	err := b.view(ctx, func(rtx *pando.Tx) error {
 		ks, err := rtx.Tree(ksUppers)
 		if err != nil {
 			return err
@@ -419,10 +536,14 @@ func (b *bookkeeping) UpperBinding(ctx context.Context, name string) (oci.Digest
 			return err
 		}
 		if !ok {
-			return fmt.Errorf("upper %q has no base binding: %w", name, os.ErrNotExist)
+			return os.ErrNotExist
 		}
-		recorded, err = oci.ParseDigest(string(v))
-		return err
+		parsed, perr := oci.ParseDigest(string(v))
+		if perr != nil {
+			return ErrCorruptBookkeeping
+		}
+		recorded = parsed
+		return nil
 	})
 	return recorded, err
 }
@@ -432,7 +553,7 @@ const localImageVersion = 1
 // LocalImagePut records a committed image — the root that keeps it
 // reachable (REQ-store-gc-roots) until explicitly removed.
 func (b *bookkeeping) LocalImagePut(ctx context.Context, manifest oci.Digest, createdUnix int64) error {
-	return b.db.Update(ctx, func(tx *pando.Tx) error {
+	return b.update(ctx, func(tx *pando.Tx) error {
 		// The row is a root: consult the condemned set like every
 		// root-publishing write (REQ-store-gc-safe). Commit holds
 		// the ingest lease here, which already excludes the sweep —
@@ -458,7 +579,7 @@ func (b *bookkeeping) LocalImagePut(ctx context.Context, manifest oci.Digest, cr
 // exists.
 func (b *bookkeeping) LocalImagePresent(ctx context.Context, manifest oci.Digest) (bool, error) {
 	present := false
-	err := viewContext(ctx, b.db, func(rtx *pando.Tx) error {
+	err := b.view(ctx, func(rtx *pando.Tx) error {
 		ks, err := rtx.Tree(ksLocalImages)
 		if err != nil {
 			return err

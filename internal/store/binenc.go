@@ -1,9 +1,6 @@
 package store
 
-import (
-	"encoding/binary"
-	"fmt"
-)
+import "encoding/binary"
 
 // Bookkeeping values are versioned binary records
 // (docs/specs/store.md REQ-store-bookkeeping): every string field is
@@ -136,7 +133,7 @@ func (r *binReader) str() (string, error) {
 
 func (r *binReader) done() error {
 	if len(r.buf) != 0 {
-		return fmt.Errorf("%w (%d bytes)", errBinTrailing, len(r.buf))
+		return errBinTrailing
 	}
 	return nil
 }

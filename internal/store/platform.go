@@ -1,7 +1,6 @@
 package store
 
 import (
-	"fmt"
 	"runtime"
 	"strings"
 
@@ -99,7 +98,7 @@ func platformMatches(req oci.Platform, cand *v1.Platform) bool {
 // platform. Zero matches and multiple matches both fail: choosing
 // among several would be a fallback, and the caller's remedy is a
 // more specific request (REQ-store-platform-strict).
-func selectChild(idx *v1.IndexManifest, req oci.Platform) (v1.Descriptor, error) {
+func selectChild(top oci.Digest, idx *v1.IndexManifest, req oci.Platform) (v1.Descriptor, error) {
 	var matches []v1.Descriptor
 	for _, d := range idx.Manifests {
 		if platformMatches(req, d.Platform) {
@@ -110,27 +109,34 @@ func selectChild(idx *v1.IndexManifest, req oci.Platform) (v1.Descriptor, error)
 	case 1:
 		return matches[0], nil
 	case 0:
-		return v1.Descriptor{}, fmt.Errorf("no manifest for platform %s in index (platforms: %s)", req.String(), indexPlatforms(idx))
+		return v1.Descriptor{}, &oci.PlatformError{
+			Kind:      oci.PlatformNotFound,
+			Digest:    top,
+			Requested: req.String(),
+			Available: indexPlatformList(idx),
+		}
 	default:
-		var alts []string
+		alts := make([]string, 0, len(matches))
 		for _, d := range matches {
 			alts = append(alts, d.Platform.String())
 		}
-		return v1.Descriptor{}, fmt.Errorf("platform %s is ambiguous in index: matches %s; request a more specific platform", req.String(), strings.Join(alts, ", "))
+		return v1.Descriptor{}, &oci.PlatformError{
+			Kind:      oci.PlatformAmbiguous,
+			Digest:    top,
+			Requested: req.String(),
+			Available: alts,
+		}
 	}
 }
 
-func indexPlatforms(idx *v1.IndexManifest) string {
+func indexPlatformList(idx *v1.IndexManifest) []string {
 	var ps []string
 	for _, d := range idx.Manifests {
 		if d.Platform != nil {
 			ps = append(ps, d.Platform.String())
 		}
 	}
-	if len(ps) == 0 {
-		return "none"
-	}
-	return strings.Join(ps, ", ")
+	return ps
 }
 
 // configMatchesPlatform applies the request-field match rule to a

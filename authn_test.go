@@ -40,6 +40,9 @@ func runFakeCredHelper(mode string) {
 	server := string(input)
 	switch mode {
 	case "hang":
+		if marker := os.Getenv("OCIFS_TEST_CRED_HANG_READY"); marker != "" {
+			_ = os.WriteFile(marker, []byte("ready"), 0o600)
+		}
 		time.Sleep(30 * time.Second)
 	case "flood":
 		chunk := strings.Repeat("A", 64<<10)
@@ -50,6 +53,9 @@ func runFakeCredHelper(mode string) {
 		}
 	case "notfound":
 		_, _ = os.Stdout.WriteString("credentials not found in native keychain\n")
+		os.Exit(1)
+	case "notfoundstderr":
+		_, _ = os.Stderr.WriteString("credentials not found in native keychain\n")
 		os.Exit(1)
 	case "token":
 		_, _ = fmt.Fprintf(os.Stdout, `{"ServerURL":%q,"Username":"<token>","Secret":"tok-secret-123"}`, server)
@@ -67,6 +73,34 @@ func runFakeCredHelper(mode string) {
 		dbus := os.Getenv("DBUS_SESSION_BUS_ADDRESS")
 		custom := os.Getenv("OCIFS_CUSTOM_VAULT_VAR")
 		_, _ = fmt.Fprintf(os.Stdout, `{"ServerURL":%q,"Username":%q,"Secret":%q}`, server, dbus+"|"+custom, "ok")
+	case "vaulturlerr":
+		if custom := os.Getenv("OCIFS_TEST_CRED_STDERR"); custom != "" {
+			_, _ = os.Stderr.WriteString(custom + "\n")
+			os.Exit(1)
+		}
+		_, _ = os.Stderr.WriteString("vault failure at https://user:secret@vault.local/v1\n")
+		os.Exit(1)
+	case "crashsecret":
+		_, _ = os.Stdout.WriteString(`{"ServerURL":"https://vault.local","Username":"u","Secret":"top-secret-stdout-token"}`)
+		_, _ = os.Stderr.WriteString("helper crashed talking to https://vaultuser:vaultsecret@vault.local/v1\n")
+		os.Exit(1)
+	case "verifytext":
+		if countFile := os.Getenv("OCIFS_TEST_CRED_CALL_FILE"); countFile != "" {
+			raw, _ := os.ReadFile(countFile)
+			n, _ := strconv.Atoi(strings.TrimSpace(string(raw)))
+			n++
+			_ = os.WriteFile(countFile, []byte(strconv.Itoa(n)), 0o600)
+			if n == 1 {
+				return
+			}
+		}
+		_, _ = os.Stderr.WriteString("helper proxy: Content-Length header 5 does not match expected size 9\n")
+		os.Exit(1)
+	case "badjson":
+		_, _ = os.Stdout.WriteString("{not-valid-helper-json\n")
+	case "emptyout":
+	case "emptyjson":
+		_, _ = os.Stdout.WriteString(`{"ServerURL":"https://vault.local","Username":"","Secret":""}`)
 	default:
 		_, _ = fmt.Fprintf(os.Stderr, "unknown helper %s\n", mode)
 		os.Exit(1)
@@ -331,7 +365,7 @@ func TestKeychainExportedResolvesAsTheStore(t *testing.T) {
 
 func TestKeychainContextCancellationAndHelperBounds(t *testing.T) {
 	isolateAmbientAuthEnv(t)
-	installFakeCredHelpers(t, "hang", "flood", "notfound", "token", "echo", "chatter")
+	installFakeCredHelpers(t, "hang", "flood", "notfound", "token", "echo", "chatter", "crashsecret", "badjson")
 
 	// 1. Hung credential helper aborts promptly when ctx cancels.
 	hangDir := t.TempDir()
@@ -353,14 +387,43 @@ func TestKeychainContextCancellationAndHelperBounds(t *testing.T) {
 		t.Fatalf("hung helper took %s after 120ms deadline", elapsed)
 	}
 
-	// 2. Oversized helper stdout (> MaxAuthHelperBytes) fails closed.
+	// 2. Oversized helper stdout (> MaxAuthHelperBytes) fails closed, and crashing/malformed helpers
+	//    exclude raw subprocess stdout/stderr at construction while preserving typed causes.
 	floodDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(floodDir, "config.json"), []byte(`{"credsStore":"flood"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("DOCKER_CONFIG", floodDir)
-	if _, err := kc.ResolveAuth(context.Background(), "r.io/team/app"); err == nil || !strings.Contains(err.Error(), "exceeded") {
-		t.Fatalf("flooding helper err = %v, want output-exceeded error", err)
+	var floodAE *AuthError
+	if _, err := kc.ResolveAuth(context.Background(), "r.io/team/app"); !errors.Is(err, ErrAuth) || !errors.As(err, &floodAE) || floodAE.Kind != AuthHelperOutputTooLarge || floodAE.Source != "docker-credential-flood" {
+		t.Fatalf("flooding helper err = %v (%+v), want AuthHelperOutputTooLarge", err, floodAE)
+	}
+
+	crashDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(crashDir, "config.json"), []byte(`{"credsStore":"crashsecret"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DOCKER_CONFIG", crashDir)
+	var crashAE *AuthError
+	var crashExit *exec.ExitError
+	_, crashErr := kc.ResolveAuth(context.Background(), "r.io/team/app")
+	if !errors.Is(crashErr, ErrAuth) || !errors.As(crashErr, &crashAE) || crashAE.Kind != AuthHelperExec || crashAE.Source != "docker-credential-crashsecret" || crashAE.Unwrap() == nil || !errors.As(crashErr, &crashExit) {
+		t.Fatalf("crashing helper err = %v (%+v), want AuthHelperExec unwrapping *exec.ExitError", crashErr, crashAE)
+	}
+	for _, secret := range []string{"top-secret-stdout-token", "vaultsecret", "vault.local"} {
+		if strings.Contains(crashErr.Error(), secret) {
+			t.Fatalf("crashing helper leaked subprocess output %q in %q", secret, crashErr.Error())
+		}
+	}
+
+	badJSONDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(badJSONDir, "config.json"), []byte(`{"credsStore":"badjson"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DOCKER_CONFIG", badJSONDir)
+	var parseAE *AuthError
+	if _, err := kc.ResolveAuth(context.Background(), "r.io/team/app"); !errors.Is(err, ErrAuth) || !errors.As(err, &parseAE) || parseAE.Kind != AuthHelperOutputParse || parseAE.Source != "docker-credential-badjson" || parseAE.Unwrap() != nil {
+		t.Fatalf("badjson helper err = %v (%+v), want AuthHelperOutputParse with nil Unwrap", err, parseAE)
 	}
 
 	// 3. Path-traversal and colon-bearing helper names are refused before exec.
@@ -370,8 +433,9 @@ func TestKeychainContextCancellationAndHelperBounds(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Setenv("DOCKER_CONFIG", travDir)
-		if _, err := kc.ResolveAuth(context.Background(), "r.io/team/app"); err == nil || !strings.Contains(err.Error(), "invalid credential helper name") {
-			t.Fatalf("bad helper %q err = %v, want invalid helper name error", badHelper, err)
+		var nameAE *AuthError
+		if _, err := kc.ResolveAuth(context.Background(), "r.io/team/app"); !errors.Is(err, ErrAuth) || !errors.As(err, &nameAE) || nameAE.Kind != AuthInvalidHelperName || nameAE.Source != badHelper {
+			t.Fatalf("bad helper %q err = %v (%+v), want AuthInvalidHelperName", badHelper, err, nameAE)
 		}
 	}
 
@@ -845,6 +909,9 @@ func TestWithAuthSourceCanonicalizationAndEndToEndAuth(t *testing.T) {
 	cancel()
 	if _, err := nilKC.ResolveAuth(canceledCtx, "docker.io/library/alpine"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("nilKC.ResolveAuth(canceled, ...) = %v, want context.Canceled", err)
+	}
+	if _, _, err := nilKC.execCredentialHelper(canceledCtx, "echo", "docker.io"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("nilKC.execCredentialHelper(canceled, ...) = %v, want context.Canceled", err)
 	}
 
 	// Deterministic last-option-wins across Docker Hub aliases + case/scheme/slash canonicalization

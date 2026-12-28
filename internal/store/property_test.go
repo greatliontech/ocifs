@@ -206,7 +206,7 @@ func TestPropertySelectChildExactlyOneMatch(t *testing.T) {
 			}
 		}
 
-		got, err := selectChild(idx, req)
+		got, err := selectChild(oci.Digest{}, idx, req)
 		if len(want) == 1 {
 			if err != nil {
 				rt.Fatalf("unique match rejected: %v", err)

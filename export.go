@@ -7,15 +7,6 @@ import (
 	"github.com/greatliontech/ocifs/internal/store"
 )
 
-// IntegrityError classifies unrecoverable content-CAS corruption detected
-// during verified export (export.md REQ-export-verify).
-type IntegrityError = store.IntegrityError
-
-// ErrIntegrity is the sentinel matched by IntegrityError via errors.Is
-// when verified export detects content-CAS corruption (export.md
-// REQ-export-verify).
-const ErrIntegrity Error = store.ErrIntegrity
-
 type ExportOption func(*exportReq)
 
 type exportReq struct {
@@ -63,6 +54,9 @@ func (o *OCIFS) Export(ctx context.Context, imageRef string, opts ...ExportOptio
 	if o == nil || o.store == nil {
 		return "", ErrNilStore
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var r exportReq
 	for _, opt := range opts {
 		if opt != nil {
@@ -95,6 +89,12 @@ func (o *OCIFS) Export(ctx context.Context, imageRef string, opts ...ExportOptio
 // snapshot of that acquisition: content collected from under it
 // since fails the export rather than being fetched again.
 func (i *Image) Export(ctx context.Context) (string, error) {
+	if !i.valid() {
+		return "", ErrNilImage
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	return i.ofs.store.Export(ctx, i.img)
 }
 
@@ -104,6 +104,12 @@ func (i *Image) Export(ctx context.Context) (string, error) {
 // verified CAS blobs when dirtied, and failing closed with
 // ErrIntegrity when CAS blobs are corrupt (REQ-export-verify).
 func (i *Image) ExportVerified(ctx context.Context) (string, error) {
+	if !i.valid() {
+		return "", ErrNilImage
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	return i.ofs.store.ExportVerified(ctx, i.img)
 }
 
@@ -127,6 +133,15 @@ const (
 // span, and one a collection took before fails as ErrGone, nothing
 // written.
 func (i *Image) Archive(ctx context.Context, w io.Writer, form ArchiveForm) (Digest, error) {
+	if !i.valid() {
+		return Digest{}, ErrNilImage
+	}
+	if w == nil {
+		return Digest{}, ErrNilWriter
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	return i.ofs.store.Archive(ctx, i.img, w, form)
 }
 
@@ -135,6 +150,12 @@ func (i *Image) Archive(ctx context.Context, w io.Writer, form ArchiveForm) (Dig
 // returns that directory. As for Export, the acquisition that
 // produced the image — a pull or a commit — is the only one.
 func (i *Image) ExportTo(ctx context.Context, dir string) (string, error) {
+	if !i.valid() {
+		return "", ErrNilImage
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	view, err := i.img.Unify()
 	if err != nil {
 		return "", err
@@ -149,6 +170,12 @@ func (i *Image) ExportTo(ctx context.Context, dir string) (string, error) {
 // (which must not exist yet) after verifying all referenced CAS blobs
 // hash to their SHA-256 digests.
 func (i *Image) ExportVerifiedTo(ctx context.Context, dir string) (string, error) {
+	if !i.valid() {
+		return "", ErrNilImage
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	view, err := i.img.Unify()
 	if err != nil {
 		return "", err

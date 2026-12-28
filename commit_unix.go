@@ -2,10 +2,7 @@
 
 package ocifs
 
-import (
-	"context"
-	"fmt"
-)
+import "context"
 
 // Commit serializes an upper's canonical diff over its base image
 // into a new image in the store (docs/specs/writable.md
@@ -24,14 +21,20 @@ func (o *OCIFS) Commit(ctx context.Context, baseRef string, opts ...CommitOption
 	if o == nil || o.store == nil {
 		return nil, ErrNilStore
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var r commitReq
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&r)
 		}
 	}
-	if (r.upperDir == "") == (r.upperName == "") {
-		return nil, fmt.Errorf("commit needs exactly one upper: CommitWithUpperDir or CommitWithNamedUpper")
+	if r.upperDir == "" && r.upperName == "" {
+		return nil, ErrMissingUpper
+	}
+	if r.upperDir != "" && r.upperName != "" {
+		return nil, ErrMultipleUppers
 	}
 	base, err := o.store.Image(ctx, baseRef, r.platform)
 	if err != nil {
@@ -48,7 +51,7 @@ func (o *OCIFS) Commit(ctx context.Context, baseRef string, opts ...CommitOption
 	}
 	img, err := o.store.Image(ctx, LocalRef(digest), nil)
 	if err != nil {
-		return nil, fmt.Errorf("committed image %s does not materialize: %w", digest, err)
+		return nil, err
 	}
 	return o.newImage(img), nil
 }

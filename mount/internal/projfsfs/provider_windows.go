@@ -4,7 +4,6 @@ package projfsfs
 
 import (
 	"encoding/hex"
-	"fmt"
 	"os"
 	"strings"
 	"sync"
@@ -16,6 +15,8 @@ import (
 	"github.com/greatliontech/ocifs/internal/oci"
 	"github.com/greatliontech/ocifs/internal/projection"
 )
+
+const errInstanceUnavailable oci.Error = "projfsfs: virtualization instance never became available"
 
 // Capabilities is the ProjFS fidelity envelope (REQ-proj-fidelity):
 // PrjFileNameCompare ordering and case folding (REQ-proj-case),
@@ -42,7 +43,7 @@ func ProbeSymlinkSupport(scratchDir string) (bool, error) {
 	defer os.RemoveAll(scratchDir)
 	inst, err := projfs.Start(scratchDir, probeProvider{}, nil)
 	if err != nil {
-		return false, fmt.Errorf("symlink support probe: %w", err)
+		return false, err
 	}
 	defer inst.Stop()
 	return inst.Supports(projfs.FeatureSymlinkProjection), nil
@@ -199,7 +200,7 @@ func (pr *provider) instance() (*projfs.Instance, error) {
 			return inst, nil
 		}
 		if time.Now().After(deadline) {
-			return nil, fmt.Errorf("virtualization instance never became available")
+			return nil, errInstanceUnavailable
 		}
 		time.Sleep(time.Millisecond)
 	}
@@ -229,7 +230,7 @@ func (pr *provider) GetFileData(ctx projfs.FileContext, offset uint64, length ui
 	f, err := os.Open(pr.blobPath(e.ContentDigest()))
 	if err != nil {
 		// Local trust boundary: a missing blob is store damage.
-		return fmt.Errorf("content blob for %s: %w", ctx.FilePathName, err)
+		return err
 	}
 	defer f.Close()
 
@@ -250,7 +251,7 @@ func (pr *provider) GetFileData(ctx projfs.FileContext, offset uint64, length ui
 		writeLen = size - alignedOff
 	}
 	if _, err := f.ReadAt(buf.Bytes()[:writeLen], int64(alignedOff)); err != nil {
-		return fmt.Errorf("content read for %s: %w", ctx.FilePathName, err)
+		return err
 	}
 	return inst.WriteFileData(buf, ctx.DataStreamID, alignedOff, uint32(writeLen))
 }

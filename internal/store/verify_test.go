@@ -295,8 +295,8 @@ func TestVerifierRunsPerRequestCachedIncluded(t *testing.T) {
 	if _, err := rej.Image(context.Background(), refStr, nil); !errors.As(err, &verr) {
 		t.Fatalf("fully-cached rejected request returned %v, want VerificationError", err)
 	}
-	if msg := verr.Error(); !strings.Contains(msg, refStr) || !strings.Contains(msg, verr.Digest.String()) {
-		t.Fatalf("VerificationError message %q does not name the rejected identity", msg)
+	if verr.Reference != refStr || verr.Digest.IsZero() || !errors.Is(verr, errRejected) {
+		t.Fatalf("VerificationError = %+v, want Reference=%q and errRejected", verr, refStr)
 	}
 }
 
@@ -530,8 +530,9 @@ func TestResolveUnderHealsPerCall(t *testing.T) {
 	digestRef := testHost + "/seam/heal@" + digest.String()
 	cut := newStoreAt(t, dir, PullIfNotPresent, linuxAMD64, cutTransport(t))
 	cut.verifier = func(context.Context, ResolvedIdentity) error { return nil }
-	if _, err := cut.ResolveUnder(context.Background(), digestRef, PullNever); err == nil || !strings.Contains(err.Error(), "pull policy Never forbids fetching") {
-		t.Fatalf("Never for the call over an absent artifact: %v", err)
+	var pe *PolicyError
+	if _, err := cut.ResolveUnder(context.Background(), digestRef, PullNever); !errors.Is(err, ErrPolicyNever) || !errors.As(err, &pe) || pe.Kind != PolicyMissingArtifact || pe.Digest != digest || pe.Policy != PullNever {
+		t.Fatalf("Never for the call over an absent artifact: %v (%+v)", err, pe)
 	}
 	healing := newStoreAt(t, dir, PullIfNotPresent, linuxAMD64, reg)
 	healing.verifier = func(context.Context, ResolvedIdentity) error { return nil }

@@ -1,22 +1,6 @@
 package ocifs
 
-import (
-	"github.com/greatliontech/ocifs/internal/oci"
-	"github.com/greatliontech/ocifs/internal/store"
-)
-
-// ErrCommitUnsupported refuses Commit on platforms without the POSIX upper
-// dialect reader (docs/specs/writable.md non-goals).
-// ErrInvalidUpperName refuses a store-managed upper name that is not a single
-// printable path element (docs/specs/api.md REQ-api-mount-id).
-const (
-	ErrCommitUnsupported Error = "commit is not available on this platform: the POSIX upper dialect reader is linux/darwin; the windows arm lands with the ProjFS dialect"
-	ErrInvalidUpperName  Error = store.ErrInvalidUpperName
-)
-
-// UpperBaseError reports that a store-managed named upper is already bound to
-// a different base image digest (docs/specs/writable.md REQ-writable-base-binding).
-type UpperBaseError = store.UpperBaseError
+import "github.com/greatliontech/ocifs/internal/oci"
 
 // LocalRef renders a committed image's digest as its acquirable
 // reference under the store's local namespace (docs/specs/store.md

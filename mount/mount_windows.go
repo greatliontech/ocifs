@@ -4,7 +4,6 @@ package mount
 
 import (
 	"context"
-	"fmt"
 	"path/filepath"
 
 	"github.com/greatliontech/ocifs/internal/layer"
@@ -15,7 +14,7 @@ import (
 
 func platformResolveUpper(im *ImageMount, _ *store.Image) error {
 	if im.upperDir != "" || im.upperName != "" {
-		return fmt.Errorf("writable mounts are not served here: the ProjFS write arm is an explicit non-goal of this stage")
+		return ErrWritableUnsupported
 	}
 	return nil
 }
@@ -23,7 +22,7 @@ func platformResolveUpper(im *ImageMount, _ *store.Image) error {
 func platformMount(im *ImageMount, _ string, _ *store.Image, view *layer.View, mountID, stateDir, mountPoint, _ string) (mountServer, error) {
 	symlinks, err := projfsfs.ProbeSymlinkSupport(filepath.Join(stateDir, "probe"))
 	if err != nil {
-		return nil, err
+		return nil, wrapMountBackendErr("mount", mountPoint, err)
 	}
 	proj, err := projection.New(view, im.extraDirs, projfsfs.Capabilities(symlinks))
 	if err != nil {
@@ -35,5 +34,9 @@ func platformMount(im *ImageMount, _ string, _ *store.Image, view *layer.View, m
 	if err := sink(proj.Report()); err != nil {
 		return nil, err
 	}
-	return projfsfs.Serve(proj, im.st.BlobPath, sink, mountPoint)
+	srv, err := projfsfs.Serve(proj, im.st.BlobPath, sink, mountPoint)
+	if err != nil {
+		return nil, wrapMountBackendErr("mount", mountPoint, err)
+	}
+	return srv, nil
 }

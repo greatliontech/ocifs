@@ -5,13 +5,13 @@ package mount
 import (
 	"archive/tar"
 	"bytes"
+	"errors"
 	"io"
 	"log"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -97,9 +97,8 @@ func TestWritableMountSurface(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := Mount(ofs, refStr, WithUpperDir(upperDir), WithNamedUpper("x")); err == nil ||
-		!strings.Contains(err.Error(), "at most one upper") {
-		t.Fatalf("double upper: %v", err)
+	if _, err := Mount(ofs, refStr, WithUpperDir(upperDir), WithNamedUpper("x")); !errors.Is(err, ErrMultipleUppers) {
+		t.Fatalf("double upper: %v, want ErrMultipleUppers", err)
 	}
 
 	im, err := Mount(ofs, refStr, WithUpperDir(upperDir))
@@ -180,9 +179,9 @@ func TestWritableNamedUpper(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Mount(ofs, refStr, WithNamedUpper("scratchpad")); err == nil ||
-		!strings.Contains(err.Error(), "already serves") {
-		t.Fatalf("second writable mount: %v", err)
+	var upperIUE *ocifs.InUseError
+	if _, err := Mount(ofs, refStr, WithNamedUpper("scratchpad")); !errors.Is(err, ErrInUse) || !errors.As(err, &upperIUE) || upperIUE.Kind != ocifs.InUseUpper || upperIUE.Resource != "scratchpad" {
+		t.Fatalf("second writable mount: %v (%+v)", err, upperIUE)
 	}
 	if err := os.WriteFile(filepath.Join(im.MountPoint(), "note"), []byte("n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -203,9 +202,9 @@ func TestWritableNamedUpper(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Mount(ofs, ocifs.LocalRef(committed.Digest()), WithNamedUpper("scratchpad")); err == nil ||
-		!strings.Contains(err.Error(), "bound to base") {
-		t.Fatalf("foreign base accepted: %v", err)
+	var ube *ocifs.UpperBaseError
+	if _, err := Mount(ofs, ocifs.LocalRef(committed.Digest()), WithNamedUpper("scratchpad")); !errors.As(err, &ube) || ube.Name != "scratchpad" {
+		t.Fatalf("foreign base accepted or wrong error: %v (%+v)", err, ube)
 	}
 	im3, err := Mount(ofs, refStr, WithNamedUpper("scratchpad"))
 	if err != nil {
@@ -257,8 +256,9 @@ func TestDuplicateLiveMountIDRefusedWithoutDetachingLiveMount(t *testing.T) {
 
 	// Sequential duplicate mount with the same ID must fail without
 	// detaching the live mount's kernel mountpoint or deleting mounts/live-id.
-	if _, err := Mount(ofs, refStr, WithID("live-id")); err == nil || !strings.Contains(err.Error(), "in use by a live mount") {
-		t.Fatalf("sequential duplicate live ID = %v, want in-use error", err)
+	var dupIUE *ocifs.InUseError
+	if _, err := Mount(ofs, refStr, WithID("live-id")); !errors.Is(err, ErrInUse) || !errors.As(err, &dupIUE) || dupIUE.Kind != ocifs.InUseMountID || dupIUE.Resource != "live-id" {
+		t.Fatalf("sequential duplicate live ID = %v (%+v), want InUseMountID", err, dupIUE)
 	}
 
 	// Concurrent duplicate mounts with the same ID must also all fail cleanly.
@@ -270,8 +270,11 @@ func TestDuplicateLiveMountIDRefusedWithoutDetachingLiveMount(t *testing.T) {
 			if m, err := Mount(ofs, refStr, WithID("live-id")); err == nil {
 				_ = m.Unmount()
 				t.Errorf("concurrent duplicate live ID succeeded")
-			} else if !strings.Contains(err.Error(), "in use by a live mount") {
-				t.Errorf("concurrent duplicate live ID = %v, want in-use error", err)
+			} else {
+				var iue *ocifs.InUseError
+				if !errors.Is(err, ErrInUse) || !errors.As(err, &iue) || iue.Kind != ocifs.InUseMountID || iue.Resource != "live-id" {
+					t.Errorf("concurrent duplicate live ID = %v (%+v), want InUseMountID", err, iue)
+				}
 			}
 		}()
 	}
@@ -298,9 +301,9 @@ func TestNamedUpperClaimPrecedesUpperCreation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Mount(ofs, refStr, WithNamedUpper("ux")); err == nil ||
-		!strings.Contains(err.Error(), "already serves") {
-		t.Fatalf("mount against a held upper claim: %v", err)
+	var heldUpperIUE *ocifs.InUseError
+	if _, err := Mount(ofs, refStr, WithNamedUpper("ux")); !errors.Is(err, ErrInUse) || !errors.As(err, &heldUpperIUE) || heldUpperIUE.Kind != ocifs.InUseUpper || heldUpperIUE.Resource != "ux" {
+		t.Fatalf("mount against a held upper claim: %v (%+v)", err, heldUpperIUE)
 	}
 	if _, err := os.Stat(filepath.Join(work, "uppers", "ux")); !os.IsNotExist(err) {
 		t.Fatalf("refused mount created the upper tree: %v", err)

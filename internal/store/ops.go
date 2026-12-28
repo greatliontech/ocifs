@@ -3,7 +3,6 @@ package store
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
 
 	"github.com/google/uuid"
@@ -36,10 +35,6 @@ const (
 	opKindHold    = "hold"
 )
 
-// ErrGone refuses a hold over an image a collection took before it:
-// the consumer re-acquires.
-const ErrGone Error = "the image is no longer the store's; re-acquire"
-
 // Hold takes a consumer's hold over an image (api.md REQ-api-hold):
 // an op of its own kind pinning the manifest, a collection root while
 // the holder lives, crash-released with it. The manifest is checked
@@ -50,13 +45,19 @@ const ErrGone Error = "the image is no longer the store's; re-acquire"
 // not see, an export under the pin then failing on the missing layer
 // as the snapshot rule has it.
 func (s *Store) Hold(ctx context.Context, manifest oci.Digest) (*OpClaim, error) {
+	if s == nil || s.bk == nil {
+		return nil, ErrNilStore
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	claim, err := s.BeginOp(ctx, opKindHold, []oci.Digest{manifest}, nil)
 	if err != nil {
 		return nil, err
 	}
 	if _, err := os.Stat(s.ociBlobPath(manifest)); err != nil {
 		_ = s.EndOp(ctx, claim)
-		return nil, fmt.Errorf("hold %s: %w", manifest, ErrGone)
+		return nil, &GoneError{Kind: GoneCollected, Digest: manifest}
 	}
 	return claim, nil
 }
@@ -112,7 +113,7 @@ func decodeOpRecord(data []byte) (OpRecord, error) {
 		return rec, err
 	}
 	if ver != opRecVersion {
-		return rec, fmt.Errorf("%w: op record version %d (want %d)", errForeignOpVersion, ver, opRecVersion)
+		return rec, errForeignOpVersion
 	}
 	if rec.Kind, err = r.str(); err != nil {
 		return rec, err
@@ -177,9 +178,15 @@ func decodeOpRecord(data []byte) (OpRecord, error) {
 // spans content writes through the root-row commit. The caller
 // releases with ReleaseIngestLease.
 func (s *Store) AcquireIngestLease(ctx context.Context) (*oslock.Lock, error) {
+	if s == nil {
+		return nil, ErrNilStore
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	l, err := oslock.Acquire(ctx, s.ingestLockPath())
 	if err != nil {
-		return nil, fmt.Errorf("ingest lease: %w", err)
+		return nil, unwrapOSLockErr(ctx, err)
 	}
 	return l, nil
 }
@@ -192,7 +199,7 @@ func (s *Store) ReleaseIngestLease(ctx context.Context, l *oslock.Lock) error {
 	if l == nil {
 		return nil
 	}
-	return l.Close()
+	return unwrapOSLockErr(ctx, l.Close())
 }
 
 // OpClaim is an in-flight operation's held claim: its id names the
@@ -211,12 +218,18 @@ type OpClaim struct {
 // transaction consults the condemned set — op registration runs
 // unleased (REQ-store-gc-safe).
 func (s *Store) BeginOp(ctx context.Context, kind string, pins []oci.Digest, temps []string) (*OpClaim, error) {
+	if s == nil || s.bk == nil {
+		return nil, ErrNilStore
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	id := kind + "-" + uuid.NewString()
 	l, err := s.tryAcquireClaim(s.opLockPath(id))
 	if err != nil {
-		return nil, fmt.Errorf("op %s claim: %w", id, err)
+		return nil, unwrapOSLockErr(ctx, err)
 	}
-	err = s.bk.db.Update(ctx, func(tx *pando.Tx) error {
+	err = s.bk.update(ctx, func(tx *pando.Tx) error {
 		for _, p := range pins {
 			if cond, cerr := s.condemnedByLiveSweep(ctx, tx, p); cerr != nil {
 				return cerr
@@ -252,7 +265,13 @@ func (s *Store) EndOp(ctx context.Context, claim *OpClaim) error {
 	if claim == nil {
 		return nil
 	}
-	err := s.bk.db.Update(ctx, func(tx *pando.Tx) error {
+	if s == nil || s.bk == nil {
+		return ErrNilStore
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	err := s.bk.update(ctx, func(tx *pando.Tx) error {
 		ks, err := tx.Tree(ksOps)
 		if err != nil {
 			return err
@@ -266,7 +285,7 @@ func (s *Store) EndOp(ctx context.Context, claim *OpClaim) error {
 		claim.lock.Close()
 		return err
 	}
-	return retired(claim.lock.Retire())
+	return unwrapOSLockErr(ctx, retired(claim.lock.Retire()))
 }
 
 // EndOpWithTemps removes an operation's temporary paths before
@@ -278,6 +297,12 @@ func (s *Store) EndOp(ctx context.Context, claim *OpClaim) error {
 func (s *Store) EndOpWithTemps(ctx context.Context, c *OpClaim, temps ...string) error {
 	if c == nil {
 		return nil
+	}
+	if s == nil || s.bk == nil {
+		return ErrNilStore
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	acted := true
 	var firstErr error
@@ -327,7 +352,10 @@ func retired(err error) error {
 			rest = append(rest, e)
 		}
 	}
-	return errors.Join(rest...)
+	if len(rest) == 0 {
+		return nil
+	}
+	return rest[0]
 }
 
 // opClaimHeld is the judge-only three-valued verdict on an op id's

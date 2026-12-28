@@ -7,7 +7,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -135,13 +134,13 @@ type helperResponse struct {
 func (o *ocifsKeychain) resolveAmbientKeychain(ctx context.Context, target string) (AuthConfig, error) {
 	if envRaw := o.env("DOCKER_AUTH_CONFIG"); envRaw != "" {
 		if len(envRaw) > MaxAuthConfigBytes {
-			return AuthConfig{}, fmt.Errorf("ocifs: DOCKER_AUTH_CONFIG exceeds %d bytes", MaxAuthConfigBytes)
+			return AuthConfig{}, &AuthError{Kind: AuthConfigTooLarge, Source: "DOCKER_AUTH_CONFIG"}
 		}
 		var envCfg dockerConfigFile
 		if err := json.Unmarshal([]byte(envRaw), &envCfg); err != nil {
-			return AuthConfig{}, fmt.Errorf("ocifs: parsing DOCKER_AUTH_CONFIG: %w", err)
+			return AuthConfig{}, &AuthError{Kind: AuthConfigParse, Source: "DOCKER_AUTH_CONFIG", detail: err.Error()}
 		}
-		auth, err := o.resolveFromConfig(ctx, &envCfg, target)
+		auth, err := o.resolveFromConfig(ctx, &envCfg, "DOCKER_AUTH_CONFIG", target)
 		if err != nil {
 			return AuthConfig{}, err
 		}
@@ -162,7 +161,7 @@ func (o *ocifsKeychain) resolveAmbientKeychain(ctx context.Context, target strin
 			}
 			return AuthConfig{}, err
 		}
-		auth, err := o.resolveFromConfig(ctx, cfg, target)
+		auth, err := o.resolveFromConfig(ctx, cfg, cfgPath, target)
 		if err != nil {
 			return AuthConfig{}, err
 		}
@@ -224,27 +223,30 @@ func regularFileExists(path string) bool {
 func loadDockerConfigFile(path string) (*dockerConfigFile, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
+		return nil, &AuthError{Kind: AuthConfigParse, Source: path, Err: err}
 	}
 	defer f.Close()
 	raw, err := io.ReadAll(io.LimitReader(f, MaxAuthConfigBytes+1))
 	if err != nil {
-		return nil, err
+		return nil, &AuthError{Kind: AuthConfigParse, Source: path, Err: err}
 	}
 	if len(raw) > MaxAuthConfigBytes {
-		return nil, fmt.Errorf("ocifs: auth config %s exceeds %d bytes", path, MaxAuthConfigBytes)
+		return nil, &AuthError{Kind: AuthConfigTooLarge, Source: path}
 	}
 	var cfg dockerConfigFile
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return &cfg, nil
 	}
 	if err := json.Unmarshal(raw, &cfg); err != nil {
-		return nil, fmt.Errorf("ocifs: parsing auth config %s: %w", path, err)
+		return nil, &AuthError{Kind: AuthConfigParse, Source: path, detail: err.Error()}
 	}
 	return &cfg, nil
 }
 
-func (o *ocifsKeychain) resolveFromConfig(ctx context.Context, cfg *dockerConfigFile, target string) (AuthConfig, error) {
+func (o *ocifsKeychain) resolveFromConfig(ctx context.Context, cfg *dockerConfigFile, source, target string) (AuthConfig, error) {
 	normTarget := normalizeAuthKey(target)
 	if normTarget == "" {
 		return AuthConfig{}, nil
@@ -282,6 +284,12 @@ func (o *ocifsKeychain) resolveFromConfig(ctx context.Context, cfg *dockerConfig
 	for _, pfx := range prefixes {
 		ac, err := matchFileAuth(cfg.Auths, pfx)
 		if err != nil {
+			var ae *AuthError
+			if errors.As(err, &ae) && ae.Source == "" {
+				cp := *ae
+				cp.Source = source
+				return AuthConfig{}, &cp
+			}
 			return AuthConfig{}, err
 		}
 		if !ac.IsZero() {
@@ -443,11 +451,11 @@ func decodeAuthEntry(e dockerAuthEntry) (AuthConfig, error) {
 	if e.Auth != "" {
 		raw, err := base64.StdEncoding.DecodeString(e.Auth)
 		if err != nil {
-			return AuthConfig{}, fmt.Errorf("ocifs: decoding base64 auth entry: %w", err)
+			return AuthConfig{}, &AuthError{Kind: AuthInvalidBase64, detail: err.Error()}
 		}
 		u, p, ok := strings.Cut(string(raw), ":")
 		if !ok {
-			return AuthConfig{}, errors.New("ocifs: invalid base64 auth entry (missing ':')")
+			return AuthConfig{}, &AuthError{Kind: AuthInvalidBase64, detail: "missing ':' separator"}
 		}
 		username = u
 		password = strings.Trim(p, "\x00")
@@ -618,7 +626,7 @@ func lookPathInEnv(prog, pathEnv, pathExtEnv string) (string, error) {
 
 func (o *ocifsKeychain) execCredentialHelper(ctx context.Context, helper, serverKey string) (AuthConfig, bool, error) {
 	if helper == "" || strings.ContainsAny(helper, `/\:`+"\x00") || helper == "." || helper == ".." {
-		return AuthConfig{}, false, fmt.Errorf("ocifs: invalid credential helper name %q", helper)
+		return AuthConfig{}, false, &AuthError{Kind: AuthInvalidHelperName, Source: helper}
 	}
 	if err := ctx.Err(); err != nil {
 		return AuthConfig{}, false, err
@@ -630,7 +638,7 @@ func (o *ocifsKeychain) execCredentialHelper(ctx context.Context, helper, server
 	if o != nil && o.getenv != nil {
 		resolved, lErr := lookPathInEnv(prog, o.getenv("PATH"), o.getenv("PATHEXT"))
 		if lErr != nil {
-			return AuthConfig{}, false, fmt.Errorf("ocifs: credential helper %s: %w", prog, lErr)
+			return AuthConfig{}, false, &AuthError{Kind: AuthHelperExec, Source: prog, Err: lErr}
 		}
 		execPath = resolved
 		childEnv = buildHelperEnv(o.getenv)
@@ -651,25 +659,17 @@ func (o *ocifsKeychain) execCredentialHelper(ctx context.Context, helper, server
 	err := cmd.Run()
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return AuthConfig{}, false, fmt.Errorf("ocifs: credential helper %s: %w", prog, ctxErr)
+			return AuthConfig{}, false, &AuthError{Kind: AuthHelperExec, Source: prog, Err: ctxErr}
 		}
 		if stdout.exceeded {
-			return AuthConfig{}, false, fmt.Errorf("ocifs: credential helper %s output exceeded %d bytes", prog, MaxAuthHelperBytes)
+			return AuthConfig{}, false, &AuthError{Kind: AuthHelperOutputTooLarge, Source: prog}
 		}
-		msg := strings.TrimSpace(stdout.buf.String())
-		if msg == "" {
-			msg = strings.TrimSpace(stderr.buf.String())
-		}
-		if msg == credsNotFoundMsg {
+		outTrim := strings.TrimSpace(stdout.buf.String())
+		errTrim := strings.TrimSpace(stderr.buf.String())
+		if outTrim == credsNotFoundMsg || errTrim == credsNotFoundMsg {
 			return AuthConfig{}, false, nil
 		}
-		if msg != "" {
-			return AuthConfig{}, false, fmt.Errorf("ocifs: credential helper %s: %w: %s", prog, err, msg)
-		}
-		return AuthConfig{}, false, fmt.Errorf("ocifs: credential helper %s: %w", prog, err)
-	}
-	if stdout.exceeded {
-		return AuthConfig{}, false, fmt.Errorf("ocifs: credential helper %s output exceeded %d bytes", prog, MaxAuthHelperBytes)
+		return AuthConfig{}, false, &AuthError{Kind: AuthHelperExec, Source: prog, Err: err}
 	}
 
 	raw := bytes.TrimSpace(stdout.buf.Bytes())
@@ -678,7 +678,7 @@ func (o *ocifsKeychain) execCredentialHelper(ctx context.Context, helper, server
 	}
 	var resp helperResponse
 	if err := json.Unmarshal(raw, &resp); err != nil {
-		return AuthConfig{}, false, fmt.Errorf("ocifs: parsing credential helper %s output: %w", prog, err)
+		return AuthConfig{}, false, &AuthError{Kind: AuthHelperOutputParse, Source: prog, detail: err.Error()}
 	}
 	if resp.Username == "" && resp.Secret == "" {
 		return AuthConfig{}, false, nil
@@ -708,5 +708,5 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 	if b.discardOnOverflow {
 		return len(p), nil
 	}
-	return 0, errors.New("output limit exceeded")
+	return 0, errAuthOutputLimit
 }

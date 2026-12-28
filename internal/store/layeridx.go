@@ -3,7 +3,6 @@ package store
 import (
 	"context"
 	"encoding/binary"
-	"fmt"
 	"os"
 	"time"
 
@@ -88,7 +87,7 @@ func decodeLayer(data []byte) (layer.Layer, error) {
 	if ver != layerIdxVersion {
 		// Foreign version: unparseable state healing as an absent
 		// index (REQ-store-self-heal).
-		return nil, fmt.Errorf("layer index version %d (want %d): %w", ver, layerIdxVersion, os.ErrNotExist)
+		return nil, os.ErrNotExist
 	}
 	n, err := r.u64()
 	if err != nil {
@@ -250,12 +249,12 @@ func layerIdxGetTx(tx *pando.Tx, layerDigest oci.Digest) (layer.Layer, error) {
 		return nil, err
 	}
 	if !ok {
-		return nil, fmt.Errorf("layer index %s: %w", layerDigest, os.ErrNotExist)
+		return nil, os.ErrNotExist
 	}
 	// Decode inside the transaction: the value is borrowed.
 	l, err := decodeLayer(v)
 	if err != nil {
-		return nil, fmt.Errorf("layer index %s: %w", layerDigest, err)
+		return nil, err
 	}
 	return l, nil
 }
@@ -265,7 +264,7 @@ func layerIdxGetTx(tx *pando.Tx, layerDigest oci.Digest) (layer.Layer, error) {
 // version.
 func (b *bookkeeping) LayerIdxGet(ctx context.Context, layerDigest oci.Digest) (layer.Layer, error) {
 	var l layer.Layer
-	err := viewContext(ctx, b.db, func(rtx *pando.Tx) error {
+	err := b.view(ctx, func(rtx *pando.Tx) error {
 		var err error
 		l, err = layerIdxGetTx(rtx, layerDigest)
 		return err
@@ -281,7 +280,7 @@ func (b *bookkeeping) LayerIdxGetBatch(ctx context.Context, digests []oci.Digest
 		return nil, nil
 	}
 	out := make([]layer.Layer, len(digests))
-	err := viewContext(ctx, b.db, func(rtx *pando.Tx) error {
+	err := b.view(ctx, func(rtx *pando.Tx) error {
 		for i, d := range digests {
 			l, err := layerIdxGetTx(rtx, d)
 			if err != nil {
@@ -299,7 +298,7 @@ func (b *bookkeeping) LayerIdxGetBatch(ctx context.Context, digests []oci.Digest
 
 // LayerIdxPut publishes the index for layerDigest.
 func (b *bookkeeping) LayerIdxPut(ctx context.Context, layerDigest oci.Digest, l layer.Layer) error {
-	return b.db.Update(ctx, func(tx *pando.Tx) error {
+	return b.update(ctx, func(tx *pando.Tx) error {
 		ks, err := tx.Tree(ksLayerIdx)
 		if err != nil {
 			return err

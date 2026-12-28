@@ -247,10 +247,9 @@ func TestExplicitPlatformStrict(t *testing.T) {
 		t.Fatalf("wrong child selected")
 	}
 
-	if _, err := s.Image(context.Background(), refStr, pp(oci.Platform{OS: "linux", Architecture: "riscv64"})); err == nil {
-		t.Fatal("absent platform served (fallback?)")
-	} else if !strings.Contains(err.Error(), "no manifest for platform") {
-		t.Fatalf("unexpected error: %v", err)
+	var pe *oci.PlatformError
+	if _, err := s.Image(context.Background(), refStr, pp(oci.Platform{OS: "linux", Architecture: "riscv64"})); !errors.Is(err, oci.ErrPlatformMismatch) || !errors.As(err, &pe) || pe.Kind != oci.PlatformNotFound || pe.Requested != "linux/riscv64" {
+		t.Fatalf("absent platform served or wrong error: %v (%+v)", err, pe)
 	}
 	if _, err := s.Image(context.Background(), refStr, pp(oci.Platform{OS: "windows", Architecture: "amd64"})); err == nil {
 		t.Fatal("absent os served")
@@ -274,10 +273,9 @@ func TestExplicitPlatformAmbiguous(t *testing.T) {
 	dir := scratchDir(t)
 	s := newStoreAt(t, dir, PullIfNotPresent, linuxAMD64, reg)
 
-	if _, err := s.Image(context.Background(), refStr, pp(linuxARM64)); err == nil {
-		t.Fatal("ambiguous platform served")
-	} else if !strings.Contains(err.Error(), "ambiguous") {
-		t.Fatalf("unexpected error: %v", err)
+	var ambPE *oci.PlatformError
+	if _, err := s.Image(context.Background(), refStr, pp(linuxARM64)); !errors.Is(err, oci.ErrPlatformMismatch) || !errors.As(err, &ambPE) || ambPE.Kind != oci.PlatformAmbiguous || len(ambPE.Available) != 2 {
+		t.Fatalf("ambiguous platform served or wrong error: %v (%+v)", err, ambPE)
 	}
 
 	// A fully specified request disambiguates.
@@ -339,10 +337,9 @@ func TestDirectManifestExplicitPlatformChecked(t *testing.T) {
 	}
 
 	// Explicit mismatch fails.
-	if _, err := s.Image(context.Background(), refStr, pp(linuxAMD64)); err == nil {
-		t.Fatal("mismatched explicit platform served")
-	} else if !strings.Contains(err.Error(), "not the requested") {
-		t.Fatalf("unexpected error: %v", err)
+	var misPE *oci.PlatformError
+	if _, err := s.Image(context.Background(), refStr, pp(linuxAMD64)); !errors.Is(err, oci.ErrPlatformMismatch) || !errors.As(err, &misPE) || misPE.Kind != oci.PlatformMismatch || misPE.Requested != "linux/amd64" {
+		t.Fatalf("mismatched explicit platform served or wrong error: %v (%+v)", err, misPE)
 	}
 }
 
@@ -430,10 +427,9 @@ func TestNeverPlatformNotMaterializedFails(t *testing.T) {
 	if _, err := never.Image(context.Background(), refStr, nil); err != nil {
 		t.Fatalf("materialized platform under Never: %v", err)
 	}
-	if _, err := never.Image(context.Background(), refStr, pp(linuxARM64)); err == nil {
-		t.Fatal("unmaterialized platform served under Never")
-	} else if !strings.Contains(err.Error(), "forbids fetching") {
-		t.Fatalf("unexpected error: %v", err)
+	var polErr *PolicyError
+	if _, err := never.Image(context.Background(), refStr, pp(linuxARM64)); !errors.Is(err, ErrPolicyNever) || !errors.As(err, &polErr) || polErr.Kind != PolicyMissingArtifact || polErr.Policy != PullNever {
+		t.Fatalf("unmaterialized platform under Never: %v (%+v)", err, polErr)
 	}
 }
 
@@ -680,14 +676,9 @@ func TestPullThroughUnderNeverFailsNamingBlob(t *testing.T) {
 
 	never := newStoreAt(t, dir, PullNever, oci.Platform{}, cutTransport(t))
 	_, err := never.Image(context.Background(), refStr, nil)
-	if err == nil {
-		t.Fatal("served with a missing oci/ blob under Never")
-	}
-	if !strings.Contains(err.Error(), ld.Hex) {
-		t.Fatalf("heal failure does not identify the missing blob: %v", err)
-	}
-	if !strings.Contains(err.Error(), "forbids fetching") {
-		t.Fatalf("unexpected error: %v", err)
+	var missBlobErr *PolicyError
+	if !errors.Is(err, ErrPolicyNever) || !errors.As(err, &missBlobErr) || missBlobErr.Kind != PolicyMissingBlob || missBlobErr.Digest != ld || missBlobErr.Policy != PullNever {
+		t.Fatalf("heal failure under Never = %v (%+v), want PolicyMissingBlob for %s", err, missBlobErr, ld)
 	}
 }
 
@@ -747,11 +738,9 @@ func TestDigestlessIndexChildRejected(t *testing.T) {
 	dir := scratchDir(t)
 	s := newStoreAt(t, dir, PullIfNotPresent, linuxAMD64, rt)
 	_, err := s.Image(context.Background(), testHost+"/test/digestless:v1", nil)
-	if err == nil {
-		t.Fatal("digest-less index child accepted")
-	}
-	if !strings.Contains(err.Error(), "has no digest") {
-		t.Fatalf("unclassified failure: %v", err)
+	var ae *ArtifactError
+	if !errors.Is(err, ErrArtifactFormat) || !errors.As(err, &ae) || ae.Kind != ArtifactMissingDigest {
+		t.Fatalf("digest-less index child = %v (%+v), want ArtifactMissingDigest", err, ae)
 	}
 }
 

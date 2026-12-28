@@ -3,7 +3,6 @@
 package mount
 
 import (
-	"fmt"
 	"net/url"
 	"os/exec"
 	"path/filepath"
@@ -22,7 +21,7 @@ const fskitShortName = "OcifsFS"
 
 func platformResolveUpper(im *ImageMount, _ *store.Image) error {
 	if im.upperDir != "" || im.upperName != "" {
-		return fmt.Errorf("writable mounts are not served here: darwin mounts are appex-mediated; the FSKit write arm is an explicit non-goal of this stage")
+		return ErrWritableUnsupported
 	}
 	return nil
 }
@@ -44,7 +43,13 @@ func platformMount(im *ImageMount, imgRef string, img *store.Image, _ *layer.Vie
 	cmd := exec.Command("mount", "-F", "-t", fskitShortName,
 		"-o", strings.Join(opts, ","), im.workDir, mountPoint)
 	if out, err := cmd.CombinedOutput(); err != nil {
-		return nil, fmt.Errorf("appex-mediated mount failed: %w: %s", err, strings.TrimSpace(string(out)))
+		return nil, &MountError{
+			Kind:   MountBackendExec,
+			Op:     "mount",
+			Path:   mountPoint,
+			Err:    err,
+			detail: strings.TrimSpace(string(out)),
+		}
 	}
 	canonical := mountPoint
 	if resolved, err := filepath.EvalSymlinks(mountPoint); err == nil {
@@ -88,7 +93,13 @@ func isMountpoint(path string) bool {
 func (m *darwinMount) Unmount() error {
 	if out, err := exec.Command("umount", m.mountPoint).CombinedOutput(); err != nil {
 		if isMountpoint(m.canonical) {
-			return fmt.Errorf("umount %s: %w: %s", m.mountPoint, err, strings.TrimSpace(string(out)))
+			return &MountError{
+				Kind:   MountBackendExec,
+				Op:     "umount",
+				Path:   m.mountPoint,
+				Err:    err,
+				detail: strings.TrimSpace(string(out)),
+			}
 		}
 	}
 	m.stop.Do(func() { close(m.done) })

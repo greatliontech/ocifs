@@ -432,8 +432,9 @@ func TestDiscoverCarriersRejectsMalformedInputsWithoutPanicOrPoisoning(t *testin
 	for _, cerr := range ofsLocal.DiscoverCarriers(context.Background(), "ocifs.local/commits:v1", validHash) {
 		gotLocalErr = cerr
 	}
-	if gotLocalErr == nil || !strings.Contains(gotLocalErr.Error(), "ocifs.local") {
-		t.Fatalf("ocifs.local DiscoverCarriers = %v, want reserved local namespace error", gotLocalErr)
+	var localRE *ReferenceError
+	if !errors.Is(gotLocalErr, ErrLocalNamespace) || !errors.Is(gotLocalErr, ErrInvalidReference) || !errors.As(gotLocalErr, &localRE) || localRE.Kind != RefLocalReserved {
+		t.Fatalf("ocifs.local DiscoverCarriers = %v (%+v), want RefLocalReserved", gotLocalErr, localRE)
 	}
 
 	// 2. Invalid or unsupported caller digests (short sha256 or sha512) must return
@@ -840,5 +841,229 @@ func TestDiscoverCarriersMismatchedReferrerContentSizeAndDigestContinuesToSigTag
 		if !sawHugeTransportErr || sigHits.Load() != 0 {
 			t.Fatalf("HTTP %d >64KiB control: saw=%v sigHits=%d, want true/0", errStatus, sawHugeTransportErr, sigHits.Load())
 		}
+	}
+}
+
+func TestDiscoverCarriersStructuredCarrierErrorKindsAndNoStutter(t *testing.T) {
+	var sigHits atomic.Int64
+	reg := newTestReferrersRegistry(true, &sigHits).(*testReferrersRegistry)
+
+	rawIdx, _ := json.Marshal(v1.IndexManifest{SchemaVersion: 2, MediaType: types.OCIImageIndex})
+	indexDigest := sha256HashOf(rawIdx)
+
+	noConfigRaw := []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.empty.v1+json","size":2},"layers":[]}`)
+	noConfigDigest := sha256HashOf(noConfigRaw)
+
+	badBundleLayerRaw := []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.empty.v1+json","size":2,"digest":"sha256:` + strings.Repeat("1", 64) + `"},"annotations":{"dev.sigstore.bundle.predicateType":"https://sigstore.dev/cosign/sign/v1"},"layers":[{"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json","size":16}]}`)
+	badBundleLayerDigest := sha256HashOf(badBundleLayerRaw)
+
+	badSimpleLayerRaw := []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.dev.cosign.artifact.sig.v1+json","size":2,"digest":"sha256:` + strings.Repeat("2", 64) + `"},"layers":[{"mediaType":"application/vnd.dev.cosign.simplesigning.v1+json","size":16}]}`)
+	badSimpleLayerDigest := sha256HashOf(badSimpleLayerRaw)
+
+	zeroSimpleLayersRaw := []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.dev.cosign.artifact.sig.v1+json","size":2,"digest":"sha256:` + strings.Repeat("3", 64) + `"},"layers":[]}`)
+	zeroSimpleLayersDigest := sha256HashOf(zeroSimpleLayersRaw)
+
+	sentinelZeroA := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("e", 64)}
+	sentinelZeroB := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("f", 64)}
+
+	streamOverMaxBlob := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("c", 64)}
+	missingLayerBlob := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("d", 64)}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/manifests/"+indexDigest.String()):
+			w.Header().Set("Content-Type", string(types.OCIImageIndex))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(rawIdx)
+			return
+		case strings.HasSuffix(r.URL.Path, "/manifests/"+noConfigDigest.String()):
+			w.Header().Set("Content-Type", string(types.OCIManifestSchema1))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(noConfigRaw)
+			return
+		case strings.HasSuffix(r.URL.Path, "/manifests/"+badBundleLayerDigest.String()):
+			w.Header().Set("Content-Type", string(types.OCIManifestSchema1))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(badBundleLayerRaw)
+			return
+		case strings.HasSuffix(r.URL.Path, "/manifests/"+badSimpleLayerDigest.String()):
+			w.Header().Set("Content-Type", string(types.OCIManifestSchema1))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(badSimpleLayerRaw)
+			return
+		case strings.HasSuffix(r.URL.Path, "/manifests/"+zeroSimpleLayersDigest.String()):
+			w.Header().Set("Content-Type", string(types.OCIManifestSchema1))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(zeroSimpleLayersRaw)
+			return
+		case strings.HasSuffix(r.URL.Path, "/blobs/"+streamOverMaxBlob.String()):
+			w.WriteHeader(http.StatusOK)
+			chunk := bytes.Repeat([]byte("S"), 64<<10)
+			for written := 0; written < MaxCarrierBytes+1024; written += len(chunk) {
+				_, _ = w.Write(chunk)
+			}
+			return
+		case strings.HasSuffix(r.URL.Path, "/blobs/"+missingLayerBlob.String()):
+			w.WriteHeader(http.StatusNotFound)
+			return
+		case testReferrersPath.MatchString(r.URL.Path) && r.Method == http.MethodGet:
+			rec := httptest.NewRecorder()
+			reg.ServeHTTP(rec, r)
+			body := bytes.ReplaceAll(rec.Body.Bytes(), []byte(`"digest":"`+sentinelZeroA.String()+`",`), nil)
+			body = bytes.ReplaceAll(body, []byte(`"digest":"`+sentinelZeroB.String()+`",`), nil)
+			w.Header().Set("Content-Type", rec.Header().Get("Content-Type"))
+			w.WriteHeader(rec.Code)
+			_, _ = w.Write(body)
+			return
+		}
+		reg.ServeHTTP(w, r)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repoStr := u.Host + "/team/carrier-kinds"
+	repo, err := name.NewRepository(repoStr)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	subjectImg := testPlatformImage(t, v1.Platform{OS: "linux", Architecture: "amd64"}, "bin/app", "subject")
+	subjectDigest, err := subjectImg.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.Write(repo.Tag("v1.0.0"), subjectImg); err != nil {
+		t.Fatal(err)
+	}
+	subjectRaw, _ := subjectImg.RawManifest()
+	subjectDesc := v1.Descriptor{MediaType: types.OCIManifestSchema1, Size: int64(len(subjectRaw)), Digest: subjectDigest}
+
+	// Referrer with negative declared layer size (-1) -> CarrierSizeOutOfBounds,
+	// referrer with declared size 64 whose stream mismatches -> CarrierCorruptLayerBlob,
+	// plus referrer whose layer blob returns 404 -> CarrierMissingLayerBlob.
+	_ = putRawReferrer(
+		t, repo, subjectDesc,
+		sigstoreBundleMediaType, "application/vnd.oci.empty.v1+json",
+		map[string]string{sigstorePredicateKey: cosignSignPredicate},
+		[]v1.Descriptor{{
+			MediaType: types.MediaType(sigstoreBundleMediaType),
+			Size:      -1,
+			Digest:    streamOverMaxBlob,
+		}},
+		nil, "",
+	)
+	for _, blob := range []v1.Hash{streamOverMaxBlob, missingLayerBlob} {
+		_ = putRawReferrer(
+			t, repo, subjectDesc,
+			sigstoreBundleMediaType, "application/vnd.oci.empty.v1+json",
+			map[string]string{sigstorePredicateKey: cosignSignPredicate},
+			[]v1.Descriptor{{
+				MediaType: types.MediaType(sigstoreBundleMediaType),
+				Size:      64,
+				Digest:    blob,
+			}},
+			nil, "",
+		)
+	}
+
+	subjectKey := "team/carrier-kinds@" + subjectDigest.String()
+	reg.mu.Lock()
+	reg.by[subjectKey] = append(reg.by[subjectKey],
+		v1.Descriptor{
+			MediaType:    types.OCIManifestSchema1,
+			Size:         100,
+			Digest:       sentinelZeroA,
+			ArtifactType: sigstoreBundleMediaType,
+		},
+		v1.Descriptor{
+			MediaType:    types.OCIManifestSchema1,
+			Size:         100,
+			Digest:       sentinelZeroB,
+			ArtifactType: legacySigConfigType,
+		},
+		v1.Descriptor{
+			MediaType:    types.OCIImageIndex,
+			Size:         int64(len(rawIdx)),
+			Digest:       indexDigest,
+			ArtifactType: sigstoreBundleMediaType,
+		},
+		v1.Descriptor{
+			MediaType:    types.OCIManifestSchema1,
+			Size:         int64(len(noConfigRaw)),
+			Digest:       noConfigDigest,
+			ArtifactType: sigstoreBundleMediaType,
+		},
+		v1.Descriptor{
+			MediaType:    types.OCIManifestSchema1,
+			Size:         int64(len(badBundleLayerRaw)),
+			Digest:       badBundleLayerDigest,
+			ArtifactType: sigstoreBundleMediaType,
+		},
+		v1.Descriptor{
+			MediaType:    types.OCIManifestSchema1,
+			Size:         int64(len(badSimpleLayerRaw)),
+			Digest:       badSimpleLayerDigest,
+			ArtifactType: legacySigConfigType,
+		},
+		v1.Descriptor{
+			MediaType:    types.OCIManifestSchema1,
+			Size:         int64(len(zeroSimpleLayersRaw)),
+			Digest:       zeroSimpleLayersDigest,
+			ArtifactType: legacySigConfigType,
+		},
+	)
+	reg.mu.Unlock()
+
+	client := NewRegistry(WithGetenv(func(string) string { return "" }))
+	seenKinds := make(map[CarrierErrorKind]int)
+	for _, cerr := range client.DiscoverCarriers(context.Background(), repoStr, oci.FromV1Hash(subjectDigest)) {
+		if cerr == nil {
+			t.Fatal("expected only rejected carrier errors")
+		}
+		if !errors.Is(cerr, ErrRejectedCarrier) {
+			t.Fatalf("cerr = %v, want ErrRejectedCarrier", cerr)
+		}
+		if errors.Is(cerr, ErrInvalidReference) || errors.Is(cerr, ErrRegistry) {
+			t.Fatalf("cerr falsely matched ErrInvalidReference or ErrRegistry: %v", cerr)
+		}
+		var ce *CarrierError
+		if !errors.As(cerr, &ce) {
+			t.Fatalf("cerr = %T, want *CarrierError", cerr)
+		}
+		if errors.Unwrap(cerr) != nil {
+			t.Fatalf("CarrierError(%v) leaked non-nil Unwrap: %v", ce.Kind, errors.Unwrap(cerr))
+		}
+		if strings.Contains(cerr.Error(), ": ocifs: ") {
+			t.Fatalf("CarrierError.Error() stuttered 'ocifs: ' prefix: %q", cerr.Error())
+		}
+		seenKinds[ce.Kind]++
+	}
+
+	for _, wantKind := range []CarrierErrorKind{
+		CarrierInvalidReferrerDigest,
+		CarrierUnexpectedIndex,
+		CarrierMissingConfig,
+		CarrierInvalidLayerDigest,
+		CarrierLayerCount,
+		CarrierSizeOutOfBounds,
+		CarrierMissingLayerBlob,
+		CarrierCorruptLayerBlob,
+	} {
+		if seenKinds[wantKind] == 0 {
+			t.Fatalf("missing expected CarrierErrorKind %v in %+v", wantKind, seenKinds)
+		}
+	}
+
+	// Standalone totality guard on readBoundedCarrierLayer when an unverified v1.Layer streams > MaxCarrierBytes.
+	overLayer := static.NewLayer(bytes.Repeat([]byte("S"), MaxCarrierBytes+1), types.MediaType(sigstoreBundleMediaType))
+	_, overErr := readBoundedCarrierLayer(context.Background(), overLayer, "referrer sha256:standalone")
+	var overCE *CarrierError
+	if !errors.Is(overErr, ErrRejectedCarrier) || !errors.As(overErr, &overCE) || overCE.Kind != CarrierSizeOutOfBounds || overCE.Size != MaxCarrierBytes+1 {
+		t.Fatalf("readBoundedCarrierLayer(>MaxCarrierBytes) = %v (%+v), want CarrierSizeOutOfBounds(%d)", overErr, overCE, MaxCarrierBytes+1)
 	}
 }

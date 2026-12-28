@@ -10,7 +10,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -18,6 +17,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -45,10 +45,10 @@ const (
 // It returns path.Clean(target).
 func ValidateContainerSymlinkTarget(entrySlash, target string) (string, error) {
 	if target == "" {
-		return "", fmt.Errorf("symlink %s has empty target", entrySlash)
+		return "", &ArtifactError{Kind: ArtifactSymlink, Path: entrySlash, detail: "empty symlink target"}
 	}
 	if strings.ContainsAny(target, "\\\x00") {
-		return "", fmt.Errorf("symlink %s target %q contains invalid character", entrySlash, target)
+		return "", &ArtifactError{Kind: ArtifactSymlink, Path: entrySlash, detail: "symlink target contains invalid character"}
 	}
 	var depth int
 	var rest string
@@ -68,7 +68,7 @@ func ValidateContainerSymlinkTarget(entrySlash, target string) (string, error) {
 		}
 		if seg == ".." {
 			if depth == 0 {
-				return "", fmt.Errorf("symlink %s -> %q escapes container root", entrySlash, target)
+				return "", &ArtifactError{Kind: ArtifactPathTraversal, Path: entrySlash, detail: "symlink escapes container root"}
 			}
 			depth--
 			continue
@@ -142,14 +142,14 @@ func (img *VerifiedImage) LayerByDigest(h v1.Hash) (v1.Layer, error) {
 	if l, ok := img.byDigest[h]; ok {
 		return l, nil
 	}
-	return nil, fmt.Errorf("layer %s not found in image %s", h, img.digest)
+	return nil, &ArtifactError{Kind: ArtifactInvalidLayer, Digest: oci.FromV1Hash(h), detail: "layer not found in image"}
 }
 
 func (img *VerifiedImage) LayerByDiffID(h v1.Hash) (v1.Layer, error) {
 	if l, ok := img.byDiffID[h]; ok {
 		return l, nil
 	}
-	return nil, fmt.Errorf("layer diffID %s not found in image %s", h, img.digest)
+	return nil, &ArtifactError{Kind: ArtifactDiffIDMismatch, Digest: oci.FromV1Hash(h), detail: "layer diff_id not found in image"}
 }
 
 // PlatformEntry pairs a resolved platform with its child manifest
@@ -183,11 +183,11 @@ func (idx *VerifiedIndex) Image(h v1.Hash) (v1.Image, error) {
 	if img, ok := idx.images[h]; ok {
 		return img, nil
 	}
-	return nil, fmt.Errorf("image %s not found in index %s", h, idx.digest)
+	return nil, &ArtifactError{Kind: ArtifactInvalidManifest, Digest: oci.FromV1Hash(h), detail: "manifest not found in index"}
 }
 
 func (idx *VerifiedIndex) ImageIndex(h v1.Hash) (v1.ImageIndex, error) {
-	return nil, fmt.Errorf("nested image index %s not supported", h)
+	return nil, &ArtifactError{Kind: ArtifactNestedIndex, Digest: oci.FromV1Hash(h)}
 }
 
 // Entries returns the index's platform entries sorted in canonical
@@ -209,14 +209,14 @@ func openDecompressedBytes(comp []byte) (io.ReadCloser, types.MediaType, error) 
 	if oci.IsGzipMagic(comp) {
 		gr, err := gzip.NewReader(bytes.NewReader(comp))
 		if err != nil {
-			return nil, "", fmt.Errorf("invalid gzip layer stream: %w", err)
+			return nil, "", &ArtifactError{Kind: ArtifactInvalidLayer, detail: "invalid gzip layer stream: " + err.Error()}
 		}
 		return gr, types.OCILayer, nil
 	}
 	if oci.IsZstdMagic(comp) {
 		zr, err := zstd.NewReader(bytes.NewReader(comp), zstd.WithDecoderConcurrency(1))
 		if err != nil {
-			return nil, "", fmt.Errorf("invalid zstd layer stream: %w", err)
+			return nil, "", &ArtifactError{Kind: ArtifactInvalidLayer, detail: "invalid zstd layer stream: " + err.Error()}
 		}
 		return zr.IOReadCloser(), types.OCILayerZStd, nil
 	}
@@ -241,7 +241,7 @@ func computeUncompressedDiffID(ctx context.Context, comp []byte) (v1.Hash, types
 		if n > 0 {
 			total += int64(n)
 			if total > maxUncompressedLayerBytes {
-				return v1.Hash{}, "", fmt.Errorf("uncompressed layer exceeds %d bytes", maxUncompressedLayerBytes)
+				return v1.Hash{}, "", &ArtifactError{Kind: ArtifactSizeLimit, Limit: maxUncompressedLayerBytes, detail: "uncompressed layer exceeds size limit"}
 			}
 			_, _ = h.Write(buf[:n])
 		}
@@ -249,11 +249,11 @@ func computeUncompressedDiffID(ctx context.Context, comp []byte) (v1.Hash, types
 			break
 		}
 		if rerr != nil {
-			return v1.Hash{}, "", rerr
+			return v1.Hash{}, "", &ArtifactError{Kind: ArtifactInvalidLayer, detail: rerr.Error()}
 		}
 	}
 	if cerr := rc.Close(); cerr != nil {
-		return v1.Hash{}, "", cerr
+		return v1.Hash{}, "", &ArtifactError{Kind: ArtifactInvalidLayer, detail: cerr.Error()}
 	}
 	return v1.Hash{
 		Algorithm: "sha256",
@@ -271,31 +271,31 @@ func checkNoSymlinksInRoot(ctx context.Context, root *os.Root, relSlash string) 
 	}
 	lfi, err := root.Lstat(dirOS)
 	if err != nil {
-		return err
+		return WrapArtifactCauseContext(ctx, ArtifactInvalidLayout, relSlash, oci.Digest{}, err)
 	}
 	if lfi.Mode()&fs.ModeSymlink != 0 {
-		return fmt.Errorf("layout contains symbolic link %q", relSlash)
+		return &ArtifactError{Kind: ArtifactSymlink, Path: relSlash}
 	}
 	if !lfi.IsDir() {
-		return fmt.Errorf("layout path %q is not a directory", relSlash)
+		return &ArtifactError{Kind: ArtifactInvalidLayout, Path: relSlash, detail: "not a directory"}
 	}
 	f, err := root.Open(dirOS)
 	if err != nil {
-		return err
+		return WrapArtifactCauseContext(ctx, ArtifactInvalidLayout, relSlash, oci.Digest{}, err)
 	}
 	sfi, err := f.Stat()
 	if err != nil {
 		_ = f.Close()
-		return err
+		return WrapArtifactCauseContext(ctx, ArtifactInvalidLayout, relSlash, oci.Digest{}, err)
 	}
 	if !os.SameFile(lfi, sfi) {
 		_ = f.Close()
-		return fmt.Errorf("layout directory %q changed concurrently", relSlash)
+		return &ArtifactError{Kind: ArtifactInvalidLayout, Path: relSlash, detail: "layout directory changed concurrently"}
 	}
 	entries, err := f.ReadDir(-1)
 	_ = f.Close()
 	if err != nil {
-		return err
+		return WrapArtifactCauseContext(ctx, ArtifactInvalidLayout, relSlash, oci.Digest{}, err)
 	}
 	for _, d := range entries {
 		if err := ctx.Err(); err != nil {
@@ -307,10 +307,10 @@ func checkNoSymlinksInRoot(ctx context.Context, root *os.Root, relSlash string) 
 		}
 		clfi, err := root.Lstat(filepath.FromSlash(childSlash))
 		if err != nil {
-			return err
+			return WrapArtifactCauseContext(ctx, ArtifactInvalidLayout, childSlash, oci.Digest{}, err)
 		}
 		if clfi.Mode()&fs.ModeSymlink != 0 {
-			return fmt.Errorf("layout contains symbolic link %q", childSlash)
+			return &ArtifactError{Kind: ArtifactSymlink, Path: childSlash}
 		}
 		if clfi.IsDir() {
 			if err := checkNoSymlinksInRoot(ctx, root, childSlash); err != nil {
@@ -319,7 +319,7 @@ func checkNoSymlinksInRoot(ctx context.Context, root *os.Root, relSlash string) 
 			continue
 		}
 		if !clfi.Mode().IsRegular() {
-			return fmt.Errorf("layout contains non-regular file %q", childSlash)
+			return &ArtifactError{Kind: ArtifactInvalidLayout, Path: childSlash, detail: "non-regular file in layout"}
 		}
 	}
 	return nil
@@ -332,31 +332,34 @@ func readBoundedRegularFromRoot(ctx context.Context, root *os.Root, relSlash str
 	osPath := filepath.FromSlash(relSlash)
 	lfi, err := root.Lstat(osPath)
 	if err != nil {
-		return nil, err
+		return nil, WrapArtifactCauseContext(ctx, ArtifactInvalidLayout, relSlash, oci.Digest{}, err)
 	}
 	if lfi.Mode()&fs.ModeSymlink != 0 {
-		return nil, fmt.Errorf("%s is a symbolic link", relSlash)
+		return nil, &ArtifactError{Kind: ArtifactSymlink, Path: relSlash}
 	}
 	if !lfi.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s is not a regular file", relSlash)
+		return nil, &ArtifactError{Kind: ArtifactInvalidLayout, Path: relSlash, detail: "not a regular file"}
 	}
-	if lfi.Size() < 0 || lfi.Size() > maxBytes {
-		return nil, fmt.Errorf("%s size %d exceeds limit %d", relSlash, lfi.Size(), maxBytes)
+	if lfi.Size() < 0 {
+		return nil, &ArtifactError{Kind: ArtifactSizeMismatch, Path: relSlash, Limit: lfi.Size(), detail: "negative file size"}
+	}
+	if lfi.Size() > maxBytes {
+		return nil, &ArtifactError{Kind: ArtifactSizeLimit, Path: relSlash, Limit: maxBytes}
 	}
 	if wantExact >= 0 && lfi.Size() != wantExact {
-		return nil, fmt.Errorf("%s size %d, want %d", relSlash, lfi.Size(), wantExact)
+		return nil, &ArtifactError{Kind: ArtifactSizeMismatch, Path: relSlash, Limit: wantExact}
 	}
 	f, err := root.Open(osPath)
 	if err != nil {
-		return nil, err
+		return nil, WrapArtifactCauseContext(ctx, ArtifactInvalidLayout, relSlash, oci.Digest{}, err)
 	}
 	defer f.Close()
 	sfi, err := f.Stat()
 	if err != nil {
-		return nil, err
+		return nil, WrapArtifactCauseContext(ctx, ArtifactInvalidLayout, relSlash, oci.Digest{}, err)
 	}
 	if !sfi.Mode().IsRegular() || !os.SameFile(lfi, sfi) {
-		return nil, fmt.Errorf("%s changed during read", relSlash)
+		return nil, &ArtifactError{Kind: ArtifactInvalidLayout, Path: relSlash, detail: "file changed during read"}
 	}
 	limit := maxBytes
 	if wantExact >= 0 {
@@ -364,31 +367,37 @@ func readBoundedRegularFromRoot(ctx context.Context, root *os.Root, relSlash str
 	}
 	raw, err := io.ReadAll(io.LimitReader(f, limit+1))
 	if err != nil {
-		return nil, err
+		return nil, WrapArtifactCauseContext(ctx, ArtifactInvalidLayout, relSlash, oci.Digest{}, err)
 	}
 	if int64(len(raw)) > limit {
-		return nil, fmt.Errorf("%s grew beyond %d bytes", relSlash, limit)
+		if wantExact >= 0 {
+			return nil, &ArtifactError{Kind: ArtifactSizeMismatch, Path: relSlash, Limit: wantExact, detail: "file grew during read"}
+		}
+		return nil, &ArtifactError{Kind: ArtifactSizeLimit, Path: relSlash, Limit: limit}
 	}
 	if wantExact >= 0 && int64(len(raw)) != wantExact {
-		return nil, fmt.Errorf("%s read %d bytes, want %d", relSlash, len(raw), wantExact)
+		return nil, &ArtifactError{Kind: ArtifactSizeMismatch, Path: relSlash, Limit: wantExact}
 	}
 	return raw, nil
 }
 
 func readVerifiedBlobFromRoot(ctx context.Context, root *os.Root, want oci.Digest, wantSize, maxBytes int64) ([]byte, error) {
 	if !want.Valid() {
-		return nil, fmt.Errorf("unsupported or invalid sha256 digest %q", want)
+		return nil, &ArtifactError{Kind: ArtifactMissingDigest, Digest: want}
 	}
-	if wantSize < 0 || wantSize > maxBytes {
-		return nil, fmt.Errorf("blob %s declared size %d out of bounds [0, %d]", want, wantSize, maxBytes)
+	if wantSize < 0 {
+		return nil, &ArtifactError{Kind: ArtifactSizeMismatch, Digest: want, Limit: wantSize, detail: "negative declared size"}
+	}
+	if wantSize > maxBytes {
+		return nil, &ArtifactError{Kind: ArtifactSizeLimit, Digest: want, Limit: maxBytes}
 	}
 	relSlash := "blobs/" + want.Algorithm + "/" + want.Hex
 	raw, err := readBoundedRegularFromRoot(ctx, root, relSlash, wantSize, maxBytes)
 	if err != nil {
-		return nil, fmt.Errorf("blob %s: %w", want, err)
+		return nil, WrapArtifactCauseContext(ctx, ArtifactInvalidLayout, relSlash, want, err)
 	}
 	if got := oci.SHA256Bytes(raw); got != want {
-		return nil, fmt.Errorf("blob %s digest mismatch: got %s", want, got)
+		return nil, &ArtifactError{Kind: ArtifactDigestMismatch, Path: relSlash, Digest: want, Actual: got}
 	}
 	return raw, nil
 }
@@ -407,7 +416,7 @@ func ReadVerifiedLayoutDir(ctx context.Context, dir string, normalize bool) (*Ve
 		return nil, err
 	}
 	if strings.TrimSpace(dir) == "" {
-		return nil, errors.New("layout: empty directory path")
+		return nil, ErrEmptyPath
 	}
 	cleanDir := filepath.Clean(dir)
 	lfi, err := os.Lstat(cleanDir)
@@ -415,10 +424,10 @@ func ReadVerifiedLayoutDir(ctx context.Context, dir string, normalize bool) (*Ve
 		return nil, err
 	}
 	if lfi.Mode()&fs.ModeSymlink != 0 {
-		return nil, fmt.Errorf("layout: %s is a symbolic link", dir)
+		return nil, &ArtifactError{Kind: ArtifactSymlink, Path: dir}
 	}
 	if !lfi.IsDir() {
-		return nil, fmt.Errorf("layout: %s is not a directory", dir)
+		return nil, &ArtifactError{Kind: ArtifactInvalidLayout, Path: dir, detail: "not a directory"}
 	}
 	root, err := os.OpenRoot(cleanDir)
 	if err != nil {
@@ -434,55 +443,68 @@ func readVerifiedLayoutRoot(ctx context.Context, root *os.Root, normalize bool) 
 	}
 	markerRaw, err := readBoundedRegularFromRoot(ctx, root, "oci-layout", -1, maxLayoutMetadataBytes)
 	if err != nil {
-		return nil, fmt.Errorf("layout oci-layout: %w", err)
+		return nil, WrapArtifactCauseContext(ctx, ArtifactInvalidLayout, "oci-layout", oci.Digest{}, err)
 	}
 	var marker struct {
 		ImageLayoutVersion string `json:"imageLayoutVersion"`
 	}
 	if err := json.Unmarshal(markerRaw, &marker); err != nil {
-		return nil, fmt.Errorf("layout oci-layout: %w", err)
+		return nil, &ArtifactError{Kind: ArtifactInvalidLayout, Path: "oci-layout", detail: err.Error()}
 	}
 	if marker.ImageLayoutVersion != "1.0.0" {
-		return nil, fmt.Errorf("layout imageLayoutVersion %q, want \"1.0.0\"", marker.ImageLayoutVersion)
+		return nil, &ArtifactError{
+			Kind:   ArtifactInvalidLayout,
+			Path:   "oci-layout",
+			detail: "imageLayoutVersion " + strconv.Quote(marker.ImageLayoutVersion) + `, want "1.0.0"`,
+		}
 	}
 
 	rawIdx, err := readBoundedRegularFromRoot(ctx, root, "index.json", -1, maxLayoutMetadataBytes)
 	if err != nil {
-		return nil, fmt.Errorf("layout index.json: %w", err)
+		return nil, WrapArtifactCauseContext(ctx, ArtifactInvalidIndex, "index.json", oci.Digest{}, err)
 	}
 	im, err := v1.ParseIndexManifest(bytes.NewReader(rawIdx))
 	if err != nil {
-		return nil, fmt.Errorf("layout index.json: %w", err)
+		return nil, &ArtifactError{Kind: ArtifactInvalidIndex, Path: "index.json", detail: err.Error()}
 	}
 	if im.SchemaVersion != 2 {
-		return nil, fmt.Errorf("layout index.json schemaVersion %d, want 2", im.SchemaVersion)
+		return nil, &ArtifactError{
+			Kind:   ArtifactInvalidIndex,
+			Path:   "index.json",
+			detail: "schemaVersion " + strconv.FormatInt(im.SchemaVersion, 10) + ", want 2",
+		}
 	}
 	if im.MediaType != "" && !im.MediaType.IsIndex() {
-		return nil, fmt.Errorf("layout index.json mediaType %q is not an index", im.MediaType)
+		return nil, &ArtifactError{Kind: ArtifactUnsupportedMediaType, Path: "index.json", detail: string(im.MediaType)}
 	}
 
 	// Unwrap a single-entry top-level wrapper index when present.
 	if len(im.Manifests) == 1 && im.Manifests[0].MediaType.IsIndex() {
 		wd := im.Manifests[0]
-		innerRaw, err := readVerifiedBlobFromRoot(ctx, root, oci.FromV1Hash(wd.Digest), wd.Size, maxLayoutMetadataBytes)
+		wdDigest := oci.FromV1Hash(wd.Digest)
+		innerRaw, err := readVerifiedBlobFromRoot(ctx, root, wdDigest, wd.Size, maxLayoutMetadataBytes)
 		if err != nil {
-			return nil, fmt.Errorf("layout wrapper index: %w", err)
+			return nil, WrapArtifactCauseContext(ctx, ArtifactInvalidIndex, "", wdDigest, err)
 		}
 		innerIM, err := v1.ParseIndexManifest(bytes.NewReader(innerRaw))
 		if err != nil {
-			return nil, fmt.Errorf("layout wrapper index %s: %w", wd.Digest, err)
+			return nil, &ArtifactError{Kind: ArtifactInvalidIndex, Digest: wdDigest, detail: err.Error()}
 		}
 		if innerIM.SchemaVersion != 2 {
-			return nil, fmt.Errorf("layout inner index %s schemaVersion %d, want 2", wd.Digest, innerIM.SchemaVersion)
+			return nil, &ArtifactError{
+				Kind:   ArtifactInvalidIndex,
+				Digest: wdDigest,
+				detail: "schemaVersion " + strconv.FormatInt(innerIM.SchemaVersion, 10) + ", want 2",
+			}
 		}
 		if innerIM.MediaType != "" && !innerIM.MediaType.IsIndex() {
-			return nil, fmt.Errorf("layout inner index %s mediaType %q is not an index", wd.Digest, innerIM.MediaType)
+			return nil, &ArtifactError{Kind: ArtifactUnsupportedMediaType, Digest: wdDigest, detail: string(innerIM.MediaType)}
 		}
 		rawIdx = innerRaw
 		im = innerIM
 	}
 
-	return verifyIndexManifest(ctx, "layout index", rawIdx, im, im.MediaType, normalize, func(ctx context.Context, want oci.Digest, wantSize, maxBytes int64) ([]byte, error) {
+	return verifyIndexManifest(ctx, rawIdx, im, im.MediaType, normalize, func(ctx context.Context, want oci.Digest, wantSize, maxBytes int64) ([]byte, error) {
 		return readVerifiedBlobFromRoot(ctx, root, want, wantSize, maxBytes)
 	})
 }
@@ -500,40 +522,53 @@ func verifyChildImage(
 ) (*VerifiedImage, bool, error) {
 	kind, manMT, err := manifestKind(rawMan)
 	if err != nil {
-		return nil, false, err
+		return nil, false, withArtifactDigest(err, manDigest)
 	}
 	if kind != kindManifest {
-		return nil, false, errors.New("is not an image manifest")
+		return nil, false, &ArtifactError{Kind: ArtifactNestedIndex, Digest: manDigest}
 	}
 	if descMT != "" && !descMT.IsImage() {
-		return nil, false, fmt.Errorf("unsupported descriptor mediaType %q", descMT)
+		return nil, false, &ArtifactError{Kind: ArtifactUnsupportedMediaType, Digest: manDigest, detail: string(descMT)}
 	}
 	m, err := v1.ParseManifest(bytes.NewReader(rawMan))
 	if err != nil {
-		return nil, false, err
+		return nil, false, &ArtifactError{Kind: ArtifactInvalidManifest, Digest: manDigest, detail: err.Error()}
 	}
 	if m.MediaType != "" && descMT != "" && m.MediaType != descMT {
-		return nil, false, fmt.Errorf("mediaType %q mismatches descriptor %q", m.MediaType, descMT)
+		return nil, false, &ArtifactError{
+			Kind:   ArtifactUnsupportedMediaType,
+			Digest: manDigest,
+			detail: string(m.MediaType) + " mismatches descriptor " + string(descMT),
+		}
 	}
+	cfgDigest := oci.FromV1Hash(m.Config.Digest)
 	if m.Config.Size < 0 {
-		return nil, false, fmt.Errorf("config %s has negative size %d", m.Config.Digest, m.Config.Size)
+		return nil, false, &ArtifactError{Kind: ArtifactSizeMismatch, Digest: cfgDigest, Limit: m.Config.Size, detail: "negative config size"}
 	}
-	rawCfg, err := readBlob(ctx, oci.FromV1Hash(m.Config.Digest), m.Config.Size, maxLayoutMetadataBytes)
+	rawCfg, err := readBlob(ctx, cfgDigest, m.Config.Size, maxLayoutMetadataBytes)
 	if err != nil {
-		return nil, false, fmt.Errorf("config %s: %w", m.Config.Digest, err)
+		return nil, false, WrapArtifactCauseContext(ctx, ArtifactInvalidConfig, "", cfgDigest, err)
 	}
 	cfg, err := v1.ParseConfigFile(bytes.NewReader(rawCfg))
 	if err != nil {
-		return nil, false, fmt.Errorf("config %s: %w", m.Config.Digest, err)
+		return nil, false, &ArtifactError{Kind: ArtifactInvalidConfig, Digest: cfgDigest, detail: err.Error()}
 	}
 	if allowUnknownConfig && isUnknownAttestationPlatform(&v1.Platform{OS: cfg.OS, Architecture: cfg.Architecture}) {
 		return nil, true, nil
 	}
 	if !oci.ValidPlatformToken(cfg.OS) || !oci.ValidPlatformToken(cfg.Architecture) || (cfg.Variant != "" && !oci.ValidPlatformToken(cfg.Variant)) {
-		return nil, false, fmt.Errorf("config %s carries invalid platform %q/%q/%q", m.Config.Digest, cfg.OS, cfg.Architecture, cfg.Variant)
+		return nil, false, &ArtifactError{
+			Kind:   ArtifactInvalidConfig,
+			Digest: cfgDigest,
+			detail: "invalid config platform " + strconv.Quote(cfg.OS+"/"+cfg.Architecture+"/"+cfg.Variant),
+		}
 	}
 	if len(cfg.RootFS.DiffIDs) != len(m.Layers) {
-		return nil, false, fmt.Errorf("manifest %s has %d layers and %d rootfs diff_ids", manDigest, len(m.Layers), len(cfg.RootFS.DiffIDs))
+		return nil, false, &ArtifactError{
+			Kind:   ArtifactInvalidManifest,
+			Digest: manDigest,
+			detail: strconv.Itoa(len(m.Layers)) + " layers and " + strconv.Itoa(len(cfg.RootFS.DiffIDs)) + " rootfs diff_ids",
+		}
 	}
 
 	imgLayers := make([]v1.Layer, len(m.Layers))
@@ -543,25 +578,30 @@ func verifyChildImage(
 		if err := ctx.Err(); err != nil {
 			return nil, false, err
 		}
-		if ld.Size < 0 {
-			return nil, false, fmt.Errorf("layer %d (%s) has negative size %d", k, ld.Digest, ld.Size)
-		}
-		if !oci.FromV1Hash(cfg.RootFS.DiffIDs[k]).Valid() {
-			return nil, false, fmt.Errorf("layer %d has invalid diff_id %q", k, cfg.RootFS.DiffIDs[k])
-		}
 		layerDig := oci.FromV1Hash(ld.Digest)
+		if ld.Size < 0 {
+			return nil, false, &ArtifactError{Kind: ArtifactSizeMismatch, Digest: layerDig, Limit: ld.Size, detail: "negative layer size"}
+		}
+		wantDiff := oci.FromV1Hash(cfg.RootFS.DiffIDs[k])
+		if !wantDiff.Valid() {
+			return nil, false, &ArtifactError{Kind: ArtifactDiffIDMismatch, Digest: wantDiff, detail: "invalid layer diff_id"}
+		}
 		vl, ok := verifiedLayers[layerDig]
 		if !ok {
 			compBytes, err := readBlob(ctx, layerDig, ld.Size, maxLoadEntryBytes)
 			if err != nil {
-				return nil, false, fmt.Errorf("layer %d (%s): %w", k, ld.Digest, err)
+				return nil, false, WrapArtifactCauseContext(ctx, ArtifactInvalidLayer, "", layerDig, err)
 			}
 			gotDiffID, detectedMT, err := computeUncompressedDiffID(ctx, compBytes)
 			if err != nil {
-				return nil, false, fmt.Errorf("layer %d (%s): %w", k, ld.Digest, err)
+				return nil, false, WrapArtifactCauseContext(ctx, ArtifactInvalidLayer, "", layerDig, err)
 			}
 			if gotDiffID != cfg.RootFS.DiffIDs[k] {
-				return nil, false, fmt.Errorf("layer %d (%s) uncompressed diff_id %s, want %s", k, ld.Digest, gotDiffID, cfg.RootFS.DiffIDs[k])
+				return nil, false, &ArtifactError{
+					Kind:   ArtifactDiffIDMismatch,
+					Digest: wantDiff,
+					Actual: oci.FromV1Hash(gotDiffID),
+				}
 			}
 			mt := ld.MediaType
 			if mt == "" {
@@ -576,10 +616,14 @@ func verifyChildImage(
 			verifiedLayers[layerDig] = vl
 		} else {
 			if int64(len(vl.comp)) != ld.Size {
-				return nil, false, fmt.Errorf("layer %d (%s) size %d, want %d", k, ld.Digest, len(vl.comp), ld.Size)
+				return nil, false, &ArtifactError{Kind: ArtifactSizeMismatch, Digest: layerDig, Limit: ld.Size}
 			}
 			if vl.diffID != cfg.RootFS.DiffIDs[k] {
-				return nil, false, fmt.Errorf("layer %d (%s) diff_id %s, want %s", k, ld.Digest, vl.diffID, cfg.RootFS.DiffIDs[k])
+				return nil, false, &ArtifactError{
+					Kind:   ArtifactDiffIDMismatch,
+					Digest: wantDiff,
+					Actual: oci.FromV1Hash(vl.diffID),
+				}
 			}
 		}
 		imgLayers[k] = vl
@@ -605,7 +649,6 @@ func verifyChildImage(
 
 func verifyIndexManifest(
 	ctx context.Context,
-	scope string,
 	rawIdx []byte,
 	im *v1.IndexManifest,
 	topMT types.MediaType,
@@ -613,7 +656,7 @@ func verifyIndexManifest(
 	readBlob verifiedBlobReader,
 ) (*VerifiedIndex, error) {
 	if len(im.Manifests) == 0 {
-		return nil, fmt.Errorf("%s lists no manifests", scope)
+		return nil, &ArtifactError{Kind: ArtifactInvalidIndex, detail: "index lists no manifests"}
 	}
 
 	verifiedLayers := make(map[oci.Digest]*VerifiedLayer)
@@ -631,20 +674,20 @@ func verifyIndexManifest(
 			needsRewrite = true
 			continue
 		}
+		mdDigest := oci.FromV1Hash(md.Digest)
 		if md.MediaType.IsIndex() {
-			return nil, fmt.Errorf("%s child %s is a nested index", scope, md.Digest)
+			return nil, &ArtifactError{Kind: ArtifactNestedIndex, Digest: mdDigest}
 		}
 		if md.Size < 0 {
-			return nil, fmt.Errorf("%s child %s has negative size %d", scope, md.Digest, md.Size)
+			return nil, &ArtifactError{Kind: ArtifactSizeMismatch, Digest: mdDigest, Limit: md.Size, detail: "negative child descriptor size"}
 		}
-		mdDigest := oci.FromV1Hash(md.Digest)
 		rawMan, err := readBlob(ctx, mdDigest, md.Size, maxLayoutMetadataBytes)
 		if err != nil {
-			return nil, fmt.Errorf("%s child %s: %w", scope, md.Digest, err)
+			return nil, WrapArtifactCauseContext(ctx, ArtifactInvalidManifest, "", mdDigest, err)
 		}
 		vImg, skipUnknown, err := verifyChildImage(ctx, readBlob, mdDigest, rawMan, md.MediaType, normalize && isEmptyPlatform(md.Platform), verifiedLayers)
 		if err != nil {
-			return nil, fmt.Errorf("%s child %s: %w", scope, md.Digest, err)
+			return nil, WrapArtifactCauseContext(ctx, ArtifactInvalidManifest, "", mdDigest, err)
 		}
 		if skipUnknown {
 			needsRewrite = true
@@ -653,7 +696,7 @@ func verifyIndexManifest(
 
 		resolvedPl, rewrotePl, err := verifyOrNormalizePlatform(md.Platform, vImg.config, normalize)
 		if err != nil {
-			return nil, fmt.Errorf("%s child %s: %w", scope, md.Digest, err)
+			return nil, WrapArtifactCauseContext(ctx, ArtifactInvalidConfig, "", mdDigest, err)
 		}
 		if rewrotePl {
 			pCopy := resolvedPl
@@ -666,7 +709,7 @@ func verifyIndexManifest(
 
 		platKey := oci.FormatPlatform(resolvedPl.OS, resolvedPl.Architecture, resolvedPl.Variant)
 		if seenPlatforms[platKey] {
-			return nil, fmt.Errorf("%s carries duplicate platform %s", scope, platKey)
+			return nil, &ArtifactError{Kind: ArtifactDuplicatePlatform, Digest: mdDigest, detail: platKey}
 		}
 		seenPlatforms[platKey] = true
 
@@ -679,7 +722,7 @@ func verifyIndexManifest(
 	}
 
 	if len(keptManifests) == 0 {
-		return nil, fmt.Errorf("%s contains no platform image manifests", scope)
+		return nil, &ArtifactError{Kind: ArtifactInvalidIndex, detail: "index contains no platform image manifests"}
 	}
 
 	if topMT == "" {
@@ -731,7 +774,7 @@ func isUnknownAttestationPlatform(p *v1.Platform) bool {
 func verifyOrNormalizePlatform(descPl *v1.Platform, cfg *v1.ConfigFile, normalize bool) (v1.Platform, bool, error) {
 	if isEmptyPlatform(descPl) {
 		if !normalize {
-			return v1.Platform{}, false, errors.New("index descriptor is missing platform")
+			return v1.Platform{}, false, &ArtifactError{Kind: ArtifactInvalidConfig, detail: "index descriptor is missing platform"}
 		}
 		return v1.Platform{
 			OS:           cfg.OS,
@@ -741,24 +784,39 @@ func verifyOrNormalizePlatform(descPl *v1.Platform, cfg *v1.ConfigFile, normaliz
 		}, true, nil
 	}
 	if !oci.ValidPlatformToken(descPl.OS) || !oci.ValidPlatformToken(descPl.Architecture) || (descPl.Variant != "" && !oci.ValidPlatformToken(descPl.Variant)) {
-		return v1.Platform{}, false, fmt.Errorf("descriptor carries invalid platform %q/%q/%q", descPl.OS, descPl.Architecture, descPl.Variant)
+		return v1.Platform{}, false, &ArtifactError{
+			Kind:   ArtifactInvalidConfig,
+			detail: "descriptor carries invalid platform " + strconv.Quote(descPl.OS+"/"+descPl.Architecture+"/"+descPl.Variant),
+		}
 	}
 	if descPl.OS != cfg.OS || descPl.Architecture != cfg.Architecture {
-		return v1.Platform{}, false, fmt.Errorf("descriptor platform %s/%s mismatches config %s/%s", descPl.OS, descPl.Architecture, cfg.OS, cfg.Architecture)
+		return v1.Platform{}, false, &ArtifactError{
+			Kind:   ArtifactInvalidConfig,
+			detail: "descriptor platform " + descPl.OS + "/" + descPl.Architecture + " mismatches config " + cfg.OS + "/" + cfg.Architecture,
+		}
 	}
 	out := *descPl
 	rewrote := false
 	if out.Variant == "" && cfg.Variant != "" {
 		if !normalize {
-			return v1.Platform{}, false, fmt.Errorf("descriptor variant %q mismatches config variant %q", out.Variant, cfg.Variant)
+			return v1.Platform{}, false, &ArtifactError{
+				Kind:   ArtifactInvalidConfig,
+				detail: "descriptor variant " + strconv.Quote(out.Variant) + " mismatches config variant " + strconv.Quote(cfg.Variant),
+			}
 		}
 		out.Variant = cfg.Variant
 		rewrote = true
 	} else if out.Variant != cfg.Variant {
-		return v1.Platform{}, false, fmt.Errorf("descriptor variant %q mismatches config variant %q", out.Variant, cfg.Variant)
+		return v1.Platform{}, false, &ArtifactError{
+			Kind:   ArtifactInvalidConfig,
+			detail: "descriptor variant " + strconv.Quote(out.Variant) + " mismatches config variant " + strconv.Quote(cfg.Variant),
+		}
 	}
 	if out.OSVersion != "" && cfg.OSVersion != "" && out.OSVersion != cfg.OSVersion {
-		return v1.Platform{}, false, fmt.Errorf("descriptor os.version %q mismatches config os.version %q", out.OSVersion, cfg.OSVersion)
+		return v1.Platform{}, false, &ArtifactError{
+			Kind:   ArtifactInvalidConfig,
+			detail: "descriptor os.version " + strconv.Quote(out.OSVersion) + " mismatches config os.version " + strconv.Quote(cfg.OSVersion),
+		}
 	}
 	if out.OSVersion == "" && cfg.OSVersion != "" && normalize {
 		out.OSVersion = cfg.OSVersion
@@ -775,13 +833,13 @@ type dockerSaveManifestEntry struct {
 
 func cleanArchiveRelPath(raw string) (string, error) {
 	if raw == "" {
-		return "", errors.New("empty archive entry path")
+		return "", &ArtifactError{Kind: ArtifactInvalidArchive, detail: "empty archive entry path"}
 	}
 	if strings.ContainsAny(raw, "\\\x00") {
-		return "", fmt.Errorf("archive entry %q contains invalid character", raw)
+		return "", &ArtifactError{Kind: ArtifactInvalidArchive, Path: raw, detail: "archive entry contains invalid character"}
 	}
 	if strings.HasPrefix(raw, "/") {
-		return "", fmt.Errorf("archive entry %q must be relative", raw)
+		return "", &ArtifactError{Kind: ArtifactPathTraversal, Path: raw, detail: "archive entry must be relative"}
 	}
 	trimmed := strings.TrimSuffix(raw, "/")
 	if trimmed == "" || trimmed == "." {
@@ -793,7 +851,7 @@ func cleanArchiveRelPath(raw string) (string, error) {
 			continue
 		}
 		if seg == ".." {
-			return "", fmt.Errorf("archive entry %q contains '..' traversal", raw)
+			return "", &ArtifactError{Kind: ArtifactPathTraversal, Path: raw, detail: "archive entry contains '..' traversal"}
 		}
 		cleanSegs = append(cleanSegs, seg)
 	}
@@ -828,7 +886,7 @@ func (c *ctxLimitedReader) Read(p []byte) (int, error) {
 	}
 	maxRead := c.remaining + 1
 	if maxRead <= 0 {
-		return 0, fmt.Errorf("archive stream exceeds %d bytes", c.limit)
+		return 0, &ArtifactError{Kind: ArtifactSizeLimit, Limit: c.limit, detail: "archive stream exceeds size limit"}
 	}
 	if int64(len(p)) > maxRead {
 		p = p[:maxRead]
@@ -836,7 +894,7 @@ func (c *ctxLimitedReader) Read(p []byte) (int, error) {
 	n, err := c.r.Read(p)
 	c.remaining -= int64(n)
 	if c.remaining < 0 {
-		return 0, fmt.Errorf("archive stream exceeds %d bytes", c.limit)
+		return 0, &ArtifactError{Kind: ArtifactSizeLimit, Limit: c.limit, detail: "archive stream exceeds size limit"}
 	}
 	if ctxErr := c.ctx.Err(); ctxErr != nil && !errors.Is(err, io.EOF) {
 		return n, ctxErr
@@ -869,14 +927,14 @@ func ExtractBoundedArchiveStream(ctx context.Context, r io.Reader, dstRoot *os.R
 	if hdr, err := br.Peek(4); err == nil && oci.IsZstdMagic(hdr) {
 		zr, zerr := zstd.NewReader(br, zstd.WithDecoderConcurrency(1))
 		if zerr != nil {
-			return fmt.Errorf("archive zstd stream: %w", zerr)
+			return &ArtifactError{Kind: ArtifactInvalidArchive, detail: "archive zstd stream: " + zerr.Error()}
 		}
 		defer zr.Close()
 		stream = zr
 	} else if hdr2, err2 := br.Peek(2); err2 == nil && oci.IsGzipMagic(hdr2) {
 		gr, gerr := gzip.NewReader(br)
 		if gerr != nil {
-			return fmt.Errorf("archive gzip stream: %w", gerr)
+			return &ArtifactError{Kind: ArtifactInvalidArchive, detail: "archive gzip stream: " + gerr.Error()}
 		}
 		defer gr.Close()
 		stream = gr
@@ -897,11 +955,11 @@ func ExtractBoundedArchiveStream(ctx context.Context, r io.Reader, dstRoot *os.R
 			break
 		}
 		if err != nil {
-			return fmt.Errorf("reading archive tar: %w", err)
+			return WrapArtifactCauseContext(ctx, ArtifactInvalidArchive, "", oci.Digest{}, err)
 		}
 		entries++
 		if entries > maxLoadArchiveEntries {
-			return fmt.Errorf("archive exceeds %d entries", maxLoadArchiveEntries)
+			return &ArtifactError{Kind: ArtifactSizeLimit, Limit: int64(maxLoadArchiveEntries), detail: "archive exceeds entry limit"}
 		}
 		switch hdr.Typeflag {
 		case tar.TypeXHeader, tar.TypeXGlobalHeader:
@@ -915,7 +973,7 @@ func ExtractBoundedArchiveStream(ctx context.Context, r io.Reader, dstRoot *os.R
 			if hdr.Typeflag == tar.TypeDir {
 				continue
 			}
-			return fmt.Errorf("archive entry %q targets archive root", hdr.Name)
+			return &ArtifactError{Kind: ArtifactInvalidArchive, Path: hdr.Name, detail: "archive entry targets archive root"}
 		}
 
 		osRel := filepath.FromSlash(cleanRel)
@@ -926,13 +984,16 @@ func ExtractBoundedArchiveStream(ctx context.Context, r io.Reader, dstRoot *os.R
 			}
 		case tar.TypeReg, tar.TypeRegA:
 			if seenFiles[cleanRel] {
-				return fmt.Errorf("duplicate archive entry %q", cleanRel)
+				return &ArtifactError{Kind: ArtifactDuplicateEntry, Path: cleanRel}
 			}
-			if hdr.Size < 0 || hdr.Size > maxLoadEntryBytes {
-				return fmt.Errorf("archive entry %q size %d out of bounds [0, %d]", cleanRel, hdr.Size, maxLoadEntryBytes)
+			if hdr.Size < 0 {
+				return &ArtifactError{Kind: ArtifactSizeMismatch, Path: cleanRel, Limit: hdr.Size, detail: "negative archive entry size"}
+			}
+			if hdr.Size > maxLoadEntryBytes {
+				return &ArtifactError{Kind: ArtifactSizeLimit, Path: cleanRel, Limit: maxLoadEntryBytes}
 			}
 			if totalBytes+hdr.Size > maxTotalBytes {
-				return fmt.Errorf("archive total size exceeds %d bytes", maxTotalBytes)
+				return &ArtifactError{Kind: ArtifactSizeLimit, Path: cleanRel, Limit: maxTotalBytes, detail: "archive total size exceeds limit"}
 			}
 			if parent := path.Dir(cleanRel); parent != "." {
 				if err := dstRoot.MkdirAll(filepath.FromSlash(parent), 0o755); err != nil {
@@ -946,23 +1007,26 @@ func ExtractBoundedArchiveStream(ctx context.Context, r io.Reader, dstRoot *os.R
 			copied, cerr := io.Copy(out, io.LimitReader(tr, hdr.Size+1))
 			closeErr := out.Close()
 			if cerr != nil {
-				return cerr
+				return WrapArtifactCauseContext(ctx, ArtifactInvalidArchive, cleanRel, oci.Digest{}, cerr)
 			}
 			if closeErr != nil {
 				return closeErr
 			}
 			if copied != hdr.Size {
-				return fmt.Errorf("archive entry %q read %d bytes, want %d", cleanRel, copied, hdr.Size)
+				return &ArtifactError{Kind: ArtifactSizeMismatch, Path: cleanRel, Limit: hdr.Size}
 			}
 			totalBytes += copied
 			seenFiles[cleanRel] = true
 		case tar.TypeLink:
 			if seenFiles[cleanRel] {
-				return fmt.Errorf("duplicate archive entry %q", cleanRel)
+				return &ArtifactError{Kind: ArtifactDuplicateEntry, Path: cleanRel}
 			}
 			targetRel, err := cleanArchiveRelPath(hdr.Linkname)
-			if err != nil || targetRel == "." {
-				return fmt.Errorf("invalid hardlink target %q in archive", hdr.Linkname)
+			if err != nil {
+				return WrapArtifactCauseContext(ctx, ArtifactInvalidArchive, cleanRel, oci.Digest{}, err)
+			}
+			if targetRel == "." {
+				return &ArtifactError{Kind: ArtifactInvalidArchive, Path: cleanRel, detail: "hardlink target names archive root"}
 			}
 			if parent := path.Dir(cleanRel); parent != "." {
 				if err := dstRoot.MkdirAll(filepath.FromSlash(parent), 0o755); err != nil {
@@ -970,15 +1034,15 @@ func ExtractBoundedArchiveStream(ctx context.Context, r io.Reader, dstRoot *os.R
 				}
 			}
 			if err := dstRoot.Link(filepath.FromSlash(targetRel), osRel); err != nil {
-				return err
+				return WrapArtifactCauseContext(ctx, ArtifactInvalidArchive, cleanRel, oci.Digest{}, err)
 			}
 			seenFiles[cleanRel] = true
 		case tar.TypeSymlink:
 			if seenFiles[cleanRel] {
-				return fmt.Errorf("duplicate archive entry %q", cleanRel)
+				return &ArtifactError{Kind: ArtifactDuplicateEntry, Path: cleanRel}
 			}
 			if strings.HasPrefix(hdr.Linkname, "/") {
-				return fmt.Errorf("archive symlink %s -> %q must be relative", cleanRel, hdr.Linkname)
+				return &ArtifactError{Kind: ArtifactSymlink, Path: cleanRel, detail: "archive symlink must be relative"}
 			}
 			cleanTarget, err := ValidateContainerSymlinkTarget(cleanRel, hdr.Linkname)
 			if err != nil {
@@ -994,7 +1058,11 @@ func ExtractBoundedArchiveStream(ctx context.Context, r io.Reader, dstRoot *os.R
 			}
 			seenFiles[cleanRel] = true
 		default:
-			return fmt.Errorf("unsupported archive entry %q type %q", cleanRel, hdr.Typeflag)
+			return &ArtifactError{
+				Kind:   ArtifactInvalidArchive,
+				Path:   cleanRel,
+				detail: "unsupported archive entry type " + strconv.QuoteRune(rune(hdr.Typeflag)),
+			}
 		}
 	}
 	return nil
@@ -1006,25 +1074,28 @@ func readDockerSaveRegular(ctx context.Context, root *os.Root, relSlash string, 
 	}
 	f, err := root.Open(filepath.FromSlash(relSlash))
 	if err != nil {
-		return nil, err
+		return nil, WrapArtifactCauseContext(ctx, ArtifactInvalidArchive, relSlash, oci.Digest{}, err)
 	}
 	defer f.Close()
 	st, err := f.Stat()
 	if err != nil {
-		return nil, err
+		return nil, WrapArtifactCauseContext(ctx, ArtifactInvalidArchive, relSlash, oci.Digest{}, err)
 	}
 	if !st.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s is not a regular file", relSlash)
+		return nil, &ArtifactError{Kind: ArtifactInvalidArchive, Path: relSlash, detail: "not a regular file"}
 	}
-	if st.Size() < 0 || st.Size() > maxBytes {
-		return nil, fmt.Errorf("%s size %d exceeds %d bytes", relSlash, st.Size(), maxBytes)
+	if st.Size() < 0 {
+		return nil, &ArtifactError{Kind: ArtifactSizeMismatch, Path: relSlash, Limit: st.Size(), detail: "negative file size"}
+	}
+	if st.Size() > maxBytes {
+		return nil, &ArtifactError{Kind: ArtifactSizeLimit, Path: relSlash, Limit: maxBytes}
 	}
 	raw, err := io.ReadAll(io.LimitReader(f, st.Size()+1))
 	if err != nil {
-		return nil, err
+		return nil, WrapArtifactCauseContext(ctx, ArtifactInvalidArchive, relSlash, oci.Digest{}, err)
 	}
 	if int64(len(raw)) != st.Size() {
-		return nil, fmt.Errorf("%s size changed during read", relSlash)
+		return nil, &ArtifactError{Kind: ArtifactSizeMismatch, Path: relSlash, Limit: st.Size(), detail: "size changed during read"}
 	}
 	return raw, nil
 }
@@ -1032,14 +1103,14 @@ func readDockerSaveRegular(ctx context.Context, root *os.Root, relSlash string, 
 func readVerifiedDockerSaveRoot(ctx context.Context, root *os.Root) (*VerifiedIndex, error) {
 	manRaw, err := readDockerSaveRegular(ctx, root, "manifest.json", maxLayoutMetadataBytes)
 	if err != nil {
-		return nil, fmt.Errorf("docker archive manifest.json: %w", err)
+		return nil, WrapArtifactCauseContext(ctx, ArtifactInvalidArchive, "manifest.json", oci.Digest{}, err)
 	}
 	var entries []dockerSaveManifestEntry
 	if err := json.Unmarshal(manRaw, &entries); err != nil {
-		return nil, fmt.Errorf("docker archive manifest.json: %w", err)
+		return nil, &ArtifactError{Kind: ArtifactInvalidArchive, Path: "manifest.json", detail: err.Error()}
 	}
 	if len(entries) == 0 {
-		return nil, errors.New("docker archive manifest.json lists no images")
+		return nil, &ArtifactError{Kind: ArtifactInvalidArchive, Path: "manifest.json", detail: "docker archive manifest.json lists no images"}
 	}
 
 	type builtChild struct {
@@ -1053,33 +1124,44 @@ func readVerifiedDockerSaveRoot(ctx context.Context, root *os.Root) (*VerifiedIn
 	seenPlatforms := make(map[string]bool, len(entries))
 	children := make([]builtChild, 0, len(entries))
 
-	for idx, entry := range entries {
+	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		cfgRel, err := cleanArchiveRelPath(entry.Config)
-		if err != nil || cfgRel == "." {
-			return nil, fmt.Errorf("docker archive entry %d invalid config path %q", idx, entry.Config)
+		if err != nil {
+			return nil, WrapArtifactCauseContext(ctx, ArtifactInvalidConfig, entry.Config, oci.Digest{}, err)
+		}
+		if cfgRel == "." {
+			return nil, &ArtifactError{Kind: ArtifactInvalidConfig, Path: entry.Config, detail: "invalid config path"}
 		}
 		rawCfg, err := readDockerSaveRegular(ctx, root, cfgRel, maxLayoutMetadataBytes)
 		if err != nil {
-			return nil, fmt.Errorf("docker archive entry %d config %q: %w", idx, cfgRel, err)
+			return nil, WrapArtifactCauseContext(ctx, ArtifactInvalidConfig, cfgRel, oci.Digest{}, err)
 		}
 		cfg, err := v1.ParseConfigFile(bytes.NewReader(rawCfg))
 		if err != nil {
-			return nil, fmt.Errorf("docker archive entry %d config %q: %w", idx, cfgRel, err)
+			return nil, &ArtifactError{Kind: ArtifactInvalidConfig, Path: cfgRel, detail: err.Error()}
 		}
 		if !oci.ValidPlatformToken(cfg.OS) || !oci.ValidPlatformToken(cfg.Architecture) || (cfg.Variant != "" && !oci.ValidPlatformToken(cfg.Variant)) {
-			return nil, fmt.Errorf("docker archive entry %d config carries invalid platform %q/%q/%q", idx, cfg.OS, cfg.Architecture, cfg.Variant)
+			return nil, &ArtifactError{
+				Kind:   ArtifactInvalidConfig,
+				Path:   cfgRel,
+				detail: "invalid config platform " + strconv.Quote(cfg.OS+"/"+cfg.Architecture+"/"+cfg.Variant),
+			}
 		}
 		platKey := oci.FormatPlatform(cfg.OS, cfg.Architecture, cfg.Variant)
 		if seenPlatforms[platKey] {
-			return nil, fmt.Errorf("docker archive carries duplicate platform %s", platKey)
+			return nil, &ArtifactError{Kind: ArtifactDuplicatePlatform, Path: cfgRel, detail: platKey}
 		}
 		seenPlatforms[platKey] = true
 
 		if len(entry.Layers) != len(cfg.RootFS.DiffIDs) {
-			return nil, fmt.Errorf("docker archive entry %d has %d layers and %d rootfs diff_ids", idx, len(entry.Layers), len(cfg.RootFS.DiffIDs))
+			return nil, &ArtifactError{
+				Kind:   ArtifactInvalidManifest,
+				Path:   cfgRel,
+				detail: strconv.Itoa(len(entry.Layers)) + " layers and " + strconv.Itoa(len(cfg.RootFS.DiffIDs)) + " rootfs diff_ids",
+			}
 		}
 
 		layerDescs := make([]v1.Descriptor, len(entry.Layers))
@@ -1088,26 +1170,35 @@ func readVerifiedDockerSaveRoot(ctx context.Context, root *os.Root) (*VerifiedIn
 		byDiffID := make(map[v1.Hash]v1.Layer, len(entry.Layers))
 
 		for k, rawLayerRel := range entry.Layers {
-			if !oci.FromV1Hash(cfg.RootFS.DiffIDs[k]).Valid() {
-				return nil, fmt.Errorf("docker archive entry %d layer %d invalid diff_id %q", idx, k, cfg.RootFS.DiffIDs[k])
+			wantDiff := oci.FromV1Hash(cfg.RootFS.DiffIDs[k])
+			if !wantDiff.Valid() {
+				return nil, &ArtifactError{Kind: ArtifactDiffIDMismatch, Path: rawLayerRel, Digest: wantDiff, detail: "invalid layer diff_id"}
 			}
 			layerRel, err := cleanArchiveRelPath(rawLayerRel)
-			if err != nil || layerRel == "." {
-				return nil, fmt.Errorf("docker archive entry %d layer %d invalid path %q", idx, k, rawLayerRel)
+			if err != nil {
+				return nil, WrapArtifactCauseContext(ctx, ArtifactInvalidLayer, rawLayerRel, oci.Digest{}, err)
+			}
+			if layerRel == "." {
+				return nil, &ArtifactError{Kind: ArtifactInvalidLayer, Path: rawLayerRel, detail: "invalid layer path"}
 			}
 			compBytes, err := readDockerSaveRegular(ctx, root, layerRel, maxLoadEntryBytes)
 			if err != nil {
-				return nil, fmt.Errorf("docker archive entry %d layer %q: %w", idx, layerRel, err)
+				return nil, WrapArtifactCauseContext(ctx, ArtifactInvalidLayer, layerRel, oci.Digest{}, err)
 			}
 			compDigest := oci.ToV1Hash(oci.SHA256Bytes(compBytes))
 			vl, ok := verifiedLayers[compDigest]
 			if !ok {
 				gotDiffID, detectedMT, err := computeUncompressedDiffID(ctx, compBytes)
 				if err != nil {
-					return nil, fmt.Errorf("docker archive entry %d layer %q: %w", idx, layerRel, err)
+					return nil, WrapArtifactCauseContext(ctx, ArtifactInvalidLayer, layerRel, oci.FromV1Hash(compDigest), err)
 				}
 				if gotDiffID != cfg.RootFS.DiffIDs[k] {
-					return nil, fmt.Errorf("docker archive entry %d layer %q diff_id %s, want %s", idx, layerRel, gotDiffID, cfg.RootFS.DiffIDs[k])
+					return nil, &ArtifactError{
+						Kind:   ArtifactDiffIDMismatch,
+						Path:   layerRel,
+						Digest: wantDiff,
+						Actual: oci.FromV1Hash(gotDiffID),
+					}
 				}
 				vl = &VerifiedLayer{
 					comp:      compBytes,
@@ -1117,7 +1208,12 @@ func readVerifiedDockerSaveRoot(ctx context.Context, root *os.Root) (*VerifiedIn
 				}
 				verifiedLayers[compDigest] = vl
 			} else if vl.diffID != cfg.RootFS.DiffIDs[k] {
-				return nil, fmt.Errorf("docker archive entry %d layer %q diff_id %s, want %s", idx, layerRel, vl.diffID, cfg.RootFS.DiffIDs[k])
+				return nil, &ArtifactError{
+					Kind:   ArtifactDiffIDMismatch,
+					Path:   layerRel,
+					Digest: wantDiff,
+					Actual: oci.FromV1Hash(vl.diffID),
+				}
 			}
 
 			layerDescs[k] = v1.Descriptor{
@@ -1212,15 +1308,15 @@ func readVerifiedDockerSaveRoot(ctx context.Context, root *os.Root) (*VerifiedIn
 
 func (s *Store) writeVerifiedOCIBlob(ctx context.Context, want oci.Digest, wantSize int64, open func() (io.ReadCloser, error)) error {
 	if !want.Valid() {
-		return fmt.Errorf("invalid sha256 digest %q", want)
+		return &ArtifactError{Kind: ArtifactMissingDigest, Digest: want}
 	}
 	if wantSize < 0 {
-		return fmt.Errorf("blob %s has negative declared size %d", want, wantSize)
+		return &ArtifactError{Kind: ArtifactSizeMismatch, Digest: want, Limit: wantSize, detail: "negative declared size"}
 	}
 	dstPath := s.ociBlobPath(want)
 	if st, err := os.Stat(dstPath); err == nil {
 		if st.Size() != wantSize {
-			return fmt.Errorf("retained blob %s has size %d, want %d", want, st.Size(), wantSize)
+			return &ArtifactError{Kind: ArtifactSizeMismatch, Path: dstPath, Digest: want, Limit: wantSize, detail: "retained blob size mismatch"}
 		}
 		return nil
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -1229,7 +1325,7 @@ func (s *Store) writeVerifiedOCIBlob(ctx context.Context, want oci.Digest, wantS
 
 	rc, err := open()
 	if err != nil {
-		return err
+		return WrapArtifactCauseContext(ctx, ArtifactInvalidLayer, "", want, err)
 	}
 	defer rc.Close()
 
@@ -1254,7 +1350,7 @@ func (s *Store) writeVerifiedOCIBlob(ctx context.Context, want oci.Digest, wantS
 			written += int64(n)
 			if written > wantSize {
 				w.Abort()
-				return fmt.Errorf("blob %s stream exceeded declared %d bytes", want, wantSize)
+				return &ArtifactError{Kind: ArtifactSizeMismatch, Digest: want, Limit: wantSize, detail: "blob stream exceeded declared size"}
 			}
 			_, _ = h.Write(buf[:n])
 			if _, werr := w.Write(buf[:n]); werr != nil {
@@ -1267,17 +1363,17 @@ func (s *Store) writeVerifiedOCIBlob(ctx context.Context, want oci.Digest, wantS
 		}
 		if rerr != nil {
 			w.Abort()
-			return rerr
+			return WrapArtifactCauseContext(ctx, ArtifactInvalidLayer, "", want, rerr)
 		}
 	}
 	if written != wantSize {
 		w.Abort()
-		return fmt.Errorf("blob %s stream length %d, want %d", want, written, wantSize)
+		return &ArtifactError{Kind: ArtifactSizeMismatch, Digest: want, Limit: wantSize}
 	}
 	got := oci.Digest{Algorithm: "sha256", Hex: hex.EncodeToString(h.Sum(nil))}
 	if got != want {
 		w.Abort()
-		return fmt.Errorf("blob %s digest mismatch: got %s", want, got)
+		return &ArtifactError{Kind: ArtifactDigestMismatch, Digest: want, Actual: got}
 	}
 	if err := w.CommitNew(dstPath, 0o644); err != nil && !errors.Is(err, fs.ErrExist) {
 		return err
@@ -1289,6 +1385,9 @@ func (s *Store) writeVerifiedOCIBlob(ctx context.Context, want oci.Digest, wantS
 // localimages namespace under the ingest lease, verifying all child
 // manifest, config, and layer digests before publishing the root row.
 func (s *Store) LoadIndex(ctx context.Context, ii v1.ImageIndex) (oci.Digest, error) {
+	if s == nil || s.bk == nil {
+		return oci.Digest{}, ErrNilStore
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1296,25 +1395,25 @@ func (s *Store) LoadIndex(ctx context.Context, ii v1.ImageIndex) (oci.Digest, er
 		return oci.Digest{}, err
 	}
 	if ii == nil {
-		return oci.Digest{}, errors.New("load: nil image index")
+		return oci.Digest{}, ErrNilIndex
 	}
 
 	rawIdx, err := ii.RawManifest()
 	if err != nil {
-		return oci.Digest{}, err
+		return oci.Digest{}, WrapArtifactCauseContext(ctx, ArtifactInvalidIndex, "", oci.Digest{}, err)
 	}
 	topDigest := oci.SHA256Bytes(rawIdx)
 	if claimed, err := ii.Digest(); err != nil {
-		return oci.Digest{}, err
-	} else if oci.FromV1Hash(claimed) != topDigest {
-		return oci.Digest{}, fmt.Errorf("load: index digest %s mismatches raw bytes %s", claimed, topDigest)
+		return oci.Digest{}, WrapArtifactCauseContext(ctx, ArtifactInvalidIndex, "", topDigest, err)
+	} else if claimedDig := oci.FromV1Hash(claimed); claimedDig != topDigest {
+		return oci.Digest{}, &ArtifactError{Kind: ArtifactDigestMismatch, Digest: claimedDig, Actual: topDigest}
 	}
 	im, err := v1.ParseIndexManifest(bytes.NewReader(rawIdx))
 	if err != nil {
-		return oci.Digest{}, fmt.Errorf("load: index %s: %w", topDigest, err)
+		return oci.Digest{}, &ArtifactError{Kind: ArtifactInvalidIndex, Digest: topDigest, detail: err.Error()}
 	}
 	if len(im.Manifests) == 0 {
-		return oci.Digest{}, errors.New("load: index lists no manifests")
+		return oci.Digest{}, &ArtifactError{Kind: ArtifactInvalidIndex, Digest: topDigest, detail: "index lists no manifests"}
 	}
 	topMT, err := ii.MediaType()
 	if err != nil || topMT == "" {
@@ -1339,92 +1438,114 @@ func (s *Store) LoadIndex(ctx context.Context, ii v1.ImageIndex) (oci.Digest, er
 		if err := ctx.Err(); err != nil {
 			return oci.Digest{}, err
 		}
+		mdDigest := oci.FromV1Hash(md.Digest)
 		if md.MediaType.IsIndex() {
-			return oci.Digest{}, fmt.Errorf("load: child %s is a nested index", md.Digest)
+			return oci.Digest{}, &ArtifactError{Kind: ArtifactNestedIndex, Digest: mdDigest}
 		}
-		if !oci.FromV1Hash(md.Digest).Valid() {
-			return oci.Digest{}, fmt.Errorf("load: child descriptor has invalid digest %q", md.Digest)
+		if !mdDigest.Valid() {
+			return oci.Digest{}, &ArtifactError{Kind: ArtifactMissingDigest, Digest: mdDigest}
 		}
 		if md.Size < 0 {
-			return oci.Digest{}, fmt.Errorf("load: child %s has negative size %d", md.Digest, md.Size)
+			return oci.Digest{}, &ArtifactError{Kind: ArtifactSizeMismatch, Digest: mdDigest, Limit: md.Size, detail: "negative child descriptor size"}
 		}
 		img, err := ii.Image(md.Digest)
 		if err != nil {
-			return oci.Digest{}, fmt.Errorf("load: child %s: %w", md.Digest, err)
+			return oci.Digest{}, WrapArtifactCauseContext(ctx, ArtifactInvalidManifest, "", mdDigest, err)
 		}
 		rawMan, err := img.RawManifest()
 		if err != nil {
-			return oci.Digest{}, fmt.Errorf("load: child %s: %w", md.Digest, err)
+			return oci.Digest{}, WrapArtifactCauseContext(ctx, ArtifactInvalidManifest, "", mdDigest, err)
 		}
-		if got := oci.SHA256Bytes(rawMan); got != oci.FromV1Hash(md.Digest) || int64(len(rawMan)) != md.Size {
-			return oci.Digest{}, fmt.Errorf("load: child %s hash/size %s/%d, want %s/%d", md.Digest, got, len(rawMan), md.Digest, md.Size)
+		if got := oci.SHA256Bytes(rawMan); got != mdDigest {
+			return oci.Digest{}, &ArtifactError{Kind: ArtifactDigestMismatch, Digest: mdDigest, Actual: got}
+		}
+		if int64(len(rawMan)) != md.Size {
+			return oci.Digest{}, &ArtifactError{Kind: ArtifactSizeMismatch, Digest: mdDigest, Limit: md.Size}
 		}
 		kind, _, err := manifestKind(rawMan)
 		if err != nil {
-			return oci.Digest{}, fmt.Errorf("load: child %s: %w", md.Digest, err)
+			return oci.Digest{}, withArtifactDigest(err, mdDigest)
 		}
 		if kind != kindManifest {
-			return oci.Digest{}, fmt.Errorf("load: child %s is not an image manifest", md.Digest)
+			return oci.Digest{}, &ArtifactError{Kind: ArtifactNestedIndex, Digest: mdDigest}
 		}
 		m, err := v1.ParseManifest(bytes.NewReader(rawMan))
 		if err != nil {
-			return oci.Digest{}, fmt.Errorf("load: child %s: %w", md.Digest, err)
+			return oci.Digest{}, &ArtifactError{Kind: ArtifactInvalidManifest, Digest: mdDigest, detail: err.Error()}
 		}
-		if !oci.FromV1Hash(m.Config.Digest).Valid() {
-			return oci.Digest{}, fmt.Errorf("load: child %s config has invalid digest %q", md.Digest, m.Config.Digest)
+		cfgDigest := oci.FromV1Hash(m.Config.Digest)
+		if !cfgDigest.Valid() {
+			return oci.Digest{}, &ArtifactError{Kind: ArtifactMissingDigest, Digest: cfgDigest, detail: "invalid config digest"}
 		}
 		if m.Config.Size < 0 {
-			return oci.Digest{}, fmt.Errorf("load: child %s config %s has negative size %d", md.Digest, m.Config.Digest, m.Config.Size)
+			return oci.Digest{}, &ArtifactError{Kind: ArtifactSizeMismatch, Digest: cfgDigest, Limit: m.Config.Size, detail: "negative config size"}
 		}
 		rawCfg, err := img.RawConfigFile()
 		if err != nil {
-			return oci.Digest{}, fmt.Errorf("load: child %s config: %w", md.Digest, err)
+			return oci.Digest{}, WrapArtifactCauseContext(ctx, ArtifactInvalidConfig, "", cfgDigest, err)
 		}
-		if got := oci.SHA256Bytes(rawCfg); got != oci.FromV1Hash(m.Config.Digest) || int64(len(rawCfg)) != m.Config.Size {
-			return oci.Digest{}, fmt.Errorf("load: child %s config hash/size %s/%d, want %s/%d", md.Digest, got, len(rawCfg), m.Config.Digest, m.Config.Size)
+		if got := oci.SHA256Bytes(rawCfg); got != cfgDigest {
+			return oci.Digest{}, &ArtifactError{Kind: ArtifactDigestMismatch, Digest: cfgDigest, Actual: got}
+		}
+		if int64(len(rawCfg)) != m.Config.Size {
+			return oci.Digest{}, &ArtifactError{Kind: ArtifactSizeMismatch, Digest: cfgDigest, Limit: m.Config.Size}
 		}
 		cfg, err := v1.ParseConfigFile(bytes.NewReader(rawCfg))
 		if err != nil {
-			return oci.Digest{}, fmt.Errorf("load: child %s config: %w", md.Digest, err)
+			return oci.Digest{}, &ArtifactError{Kind: ArtifactInvalidConfig, Digest: cfgDigest, detail: err.Error()}
 		}
 		resolvedPl, _, err := verifyOrNormalizePlatform(md.Platform, cfg, false)
 		if err != nil {
-			return oci.Digest{}, fmt.Errorf("load: child %s: %w", md.Digest, err)
+			return oci.Digest{}, WrapArtifactCauseContext(ctx, ArtifactInvalidConfig, "", mdDigest, err)
 		}
 		platKey := oci.FormatPlatform(resolvedPl.OS, resolvedPl.Architecture, resolvedPl.Variant)
 		if seenPlatforms[platKey] {
-			return oci.Digest{}, fmt.Errorf("load: index carries duplicate platform %s", platKey)
+			return oci.Digest{}, &ArtifactError{Kind: ArtifactDuplicatePlatform, Digest: mdDigest, detail: platKey}
 		}
 		seenPlatforms[platKey] = true
 		if len(cfg.RootFS.DiffIDs) != len(m.Layers) {
-			return oci.Digest{}, fmt.Errorf("load: child %s has %d layers and %d diff_ids", md.Digest, len(m.Layers), len(cfg.RootFS.DiffIDs))
+			return oci.Digest{}, &ArtifactError{
+				Kind:   ArtifactInvalidManifest,
+				Digest: mdDigest,
+				detail: strconv.Itoa(len(m.Layers)) + " layers and " + strconv.Itoa(len(cfg.RootFS.DiffIDs)) + " rootfs diff_ids",
+			}
 		}
 		layers, err := img.Layers()
 		if err != nil {
-			return oci.Digest{}, fmt.Errorf("load: child %s layers: %w", md.Digest, err)
+			return oci.Digest{}, WrapArtifactCauseContext(ctx, ArtifactInvalidLayer, "", mdDigest, err)
 		}
 		if len(layers) != len(m.Layers) {
-			return oci.Digest{}, fmt.Errorf("load: child %s returned %d layers for %d descriptors", md.Digest, len(layers), len(m.Layers))
+			return oci.Digest{}, &ArtifactError{
+				Kind:   ArtifactInvalidManifest,
+				Digest: mdDigest,
+				detail: "returned " + strconv.Itoa(len(layers)) + " layers for " + strconv.Itoa(len(m.Layers)) + " descriptors",
+			}
 		}
 		for k, ld := range m.Layers {
+			layerDig := oci.FromV1Hash(ld.Digest)
 			if ld.MediaType.IsIndex() {
-				return oci.Digest{}, fmt.Errorf("load: child %s layer %d carries index mediaType %q", md.Digest, k, ld.MediaType)
+				return oci.Digest{}, &ArtifactError{Kind: ArtifactNestedIndex, Digest: layerDig}
 			}
-			if !oci.FromV1Hash(ld.Digest).Valid() {
-				return oci.Digest{}, fmt.Errorf("load: child %s layer %d has invalid digest %q", md.Digest, k, ld.Digest)
+			if !layerDig.Valid() {
+				return oci.Digest{}, &ArtifactError{Kind: ArtifactMissingDigest, Digest: layerDig}
 			}
 			if ld.Size < 0 {
-				return oci.Digest{}, fmt.Errorf("load: child %s layer %d (%s) has negative size %d", md.Digest, k, ld.Digest, ld.Size)
+				return oci.Digest{}, &ArtifactError{Kind: ArtifactSizeMismatch, Digest: layerDig, Limit: ld.Size, detail: "negative layer size"}
 			}
-			if !oci.FromV1Hash(cfg.RootFS.DiffIDs[k]).Valid() {
-				return oci.Digest{}, fmt.Errorf("load: child %s layer %d has invalid diff_id %q", md.Digest, k, cfg.RootFS.DiffIDs[k])
+			wantDiff := oci.FromV1Hash(cfg.RootFS.DiffIDs[k])
+			if !wantDiff.Valid() {
+				return oci.Digest{}, &ArtifactError{Kind: ArtifactDiffIDMismatch, Digest: wantDiff, detail: "invalid layer diff_id"}
 			}
 			gotDiffID, err := layers[k].DiffID()
 			if err != nil {
-				return oci.Digest{}, fmt.Errorf("load: child %s layer %d diffID: %w", md.Digest, k, err)
+				return oci.Digest{}, WrapArtifactCauseContext(ctx, ArtifactInvalidLayer, "", layerDig, err)
 			}
 			if gotDiffID != cfg.RootFS.DiffIDs[k] {
-				return oci.Digest{}, fmt.Errorf("load: child %s layer %d diffID %s, want %s", md.Digest, k, gotDiffID, cfg.RootFS.DiffIDs[k])
+				return oci.Digest{}, &ArtifactError{
+					Kind:   ArtifactDiffIDMismatch,
+					Digest: wantDiff,
+					Actual: oci.FromV1Hash(gotDiffID),
+				}
 			}
 		}
 		children = append(children, verifiedChild{
@@ -1451,10 +1572,11 @@ func (s *Store) LoadIndex(ctx context.Context, ii v1.ImageIndex) (oci.Digest, er
 		}
 		for k, ld := range c.man.Layers {
 			lyr := c.layers[k]
-			if err := s.writeVerifiedOCIBlob(ctx, oci.FromV1Hash(ld.Digest), ld.Size, func() (io.ReadCloser, error) {
+			layerDig := oci.FromV1Hash(ld.Digest)
+			if err := s.writeVerifiedOCIBlob(ctx, layerDig, ld.Size, func() (io.ReadCloser, error) {
 				return lyr.Compressed()
 			}); err != nil {
-				return oci.Digest{}, fmt.Errorf("load: child %s layer %s: %w", c.desc.Digest, ld.Digest, err)
+				return oci.Digest{}, WrapArtifactCauseContext(ctx, ArtifactInvalidLayer, "", layerDig, err)
 			}
 		}
 		if err := s.writeVerifiedOCIBlob(ctx, oci.FromV1Hash(c.man.Config.Digest), c.man.Config.Size, func() (io.ReadCloser, error) {
@@ -1492,6 +1614,9 @@ func (s *Store) LoadIndex(ctx context.Context, ii v1.ImageIndex) (oci.Digest, er
 // localimages and returns the local top-level digest and available
 // platforms.
 func (s *Store) Load(ctx context.Context, srcPath string) (oci.Digest, []oci.Platform, error) {
+	if s == nil || s.bk == nil {
+		return oci.Digest{}, nil, ErrNilStore
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1499,7 +1624,7 @@ func (s *Store) Load(ctx context.Context, srcPath string) (oci.Digest, []oci.Pla
 		return oci.Digest{}, nil, err
 	}
 	if strings.TrimSpace(srcPath) == "" {
-		return oci.Digest{}, nil, errors.New("load: empty path")
+		return oci.Digest{}, nil, ErrEmptyPath
 	}
 	cleanPath := filepath.Clean(srcPath)
 	lfi, err := os.Lstat(cleanPath)
@@ -1507,7 +1632,7 @@ func (s *Store) Load(ctx context.Context, srcPath string) (oci.Digest, []oci.Pla
 		return oci.Digest{}, nil, err
 	}
 	if lfi.Mode()&fs.ModeSymlink != 0 {
-		return oci.Digest{}, nil, fmt.Errorf("load: %s is a symbolic link", srcPath)
+		return oci.Digest{}, nil, &ArtifactError{Kind: ArtifactSymlink, Path: srcPath}
 	}
 
 	var vIdx *VerifiedIndex
@@ -1522,7 +1647,7 @@ func (s *Store) Load(ctx context.Context, srcPath string) (oci.Digest, []oci.Pla
 			return oci.Digest{}, nil, err
 		}
 	} else {
-		return oci.Digest{}, nil, fmt.Errorf("load: %s is neither a directory nor a regular file", srcPath)
+		return oci.Digest{}, nil, &ArtifactError{Kind: ArtifactInvalidLayout, Path: srcPath, detail: "neither a directory nor a regular file"}
 	}
 
 	topDigest, err := s.LoadIndex(ctx, vIdx)
@@ -1553,7 +1678,7 @@ func (s *Store) readVerifiedArchive(ctx context.Context, cleanPath, displayPath 
 	defer tmpRoot.Close()
 
 	if err := extractBoundedArchive(ctx, cleanPath, tmpRoot); err != nil {
-		return nil, fmt.Errorf("load %s: %w", displayPath, err)
+		return nil, WrapArtifactCauseContext(ctx, ArtifactInvalidArchive, displayPath, oci.Digest{}, err)
 	}
 	var vIdx *VerifiedIndex
 	if _, statErr := tmpRoot.Lstat("oci-layout"); statErr == nil {
@@ -1564,7 +1689,7 @@ func (s *Store) readVerifiedArchive(ctx context.Context, cleanPath, displayPath 
 		err = statErr
 	}
 	if err != nil {
-		return nil, fmt.Errorf("load %s: %w", displayPath, err)
+		return nil, WrapArtifactCauseContext(ctx, ArtifactInvalidArchive, displayPath, oci.Digest{}, err)
 	}
 	return vIdx, nil
 }
@@ -1575,6 +1700,9 @@ func (s *Store) readVerifiedArchive(ctx context.Context, cleanPath, displayPath 
 // a single manifest in a single-entry OCI Image Index carrying its
 // configuration platform.
 func (s *Store) ReadIndex(ctx context.Context, digest oci.Digest) (*VerifiedIndex, error) {
+	if s == nil || s.bk == nil {
+		return nil, ErrNilStore
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1588,29 +1716,39 @@ func (s *Store) ReadIndex(ctx context.Context, digest oci.Digest) (*VerifiedInde
 	opClaim, err := s.BeginOp(ctx, opKindIndex, []oci.Digest{digest}, nil)
 	if err != nil {
 		if errors.Is(err, ErrCondemned) {
-			return nil, fmt.Errorf("index %s: %w", digest, ErrGone)
+			return nil, &GoneError{Kind: GoneCollected, Digest: digest}
 		}
 		return nil, err
 	}
 	defer func() { _ = s.EndOp(context.WithoutCancel(ctx), opClaim) }()
 
 	readStoreBlob := func(ctx context.Context, want oci.Digest, wantSize, maxBytes int64) ([]byte, error) {
-		return s.readRetainedVerifiedBlob(ctx, want, wantSize, maxBytes)
+		raw, rerr := s.readRetainedVerifiedBlob(ctx, want, wantSize, maxBytes)
+		if rerr != nil {
+			var ge *GoneError
+			if errors.As(rerr, &ge) {
+				cp := *ge
+				cp.Digest = digest
+				return nil, &cp
+			}
+			return nil, rerr
+		}
+		return raw, nil
 	}
 
 	topRaw, err := readStoreBlob(ctx, digest, -1, maxLayoutMetadataBytes)
 	if err != nil {
-		return nil, fmt.Errorf("index %s: %w", digest, err)
+		return nil, err
 	}
 	topKind, topMT, err := manifestKind(topRaw)
 	if err != nil {
-		return nil, fmt.Errorf("index %s: %w", digest, err)
+		return nil, withArtifactDigest(err, digest)
 	}
 
 	if topKind == kindManifest {
 		vImg, _, err := verifyChildImage(ctx, readStoreBlob, digest, topRaw, topMT, false, make(map[oci.Digest]*VerifiedLayer))
 		if err != nil {
-			return nil, fmt.Errorf("index %s: %w", digest, err)
+			return nil, WrapArtifactCauseContext(ctx, ArtifactInvalidManifest, "", digest, err)
 		}
 		childMT := vImg.mediaType
 		if childMT == "" {
@@ -1653,9 +1791,9 @@ func (s *Store) ReadIndex(ctx context.Context, digest oci.Digest) (*VerifiedInde
 
 	im, err := v1.ParseIndexManifest(bytes.NewReader(topRaw))
 	if err != nil {
-		return nil, fmt.Errorf("index %s: %w", digest, err)
+		return nil, &ArtifactError{Kind: ArtifactInvalidIndex, Digest: digest, detail: err.Error()}
 	}
-	return verifyIndexManifest(ctx, "index "+digest.String(), topRaw, im, topMT, true, readStoreBlob)
+	return verifyIndexManifest(ctx, topRaw, im, topMT, true, readStoreBlob)
 }
 
 func (s *Store) readRetainedVerifiedBlob(ctx context.Context, want oci.Digest, wantSize, maxBytes int64) ([]byte, error) {
@@ -1663,14 +1801,17 @@ func (s *Store) readRetainedVerifiedBlob(ctx context.Context, want oci.Digest, w
 		return nil, err
 	}
 	if !want.Valid() {
-		return nil, oci.NewReferenceError(oci.RefInvalidDigest, want.String(), "")
+		return nil, &ArtifactError{Kind: ArtifactMissingDigest, Digest: want}
 	}
 	if wantSize > maxBytes {
-		return nil, fmt.Errorf("blob %s declared size %d exceeds limit %d", want, wantSize, maxBytes)
+		return nil, &ArtifactError{Kind: ArtifactSizeLimit, Digest: want, Limit: maxBytes}
 	}
 	f, err := os.Open(s.ociBlobPath(want))
 	if err != nil {
-		return nil, blobErr(err)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, &GoneError{Kind: GoneCollected, Digest: want, Blob: want}
+		}
+		return nil, err
 	}
 	defer f.Close()
 	st, err := f.Stat()
@@ -1678,13 +1819,16 @@ func (s *Store) readRetainedVerifiedBlob(ctx context.Context, want oci.Digest, w
 		return nil, err
 	}
 	if !st.Mode().IsRegular() {
-		return nil, fmt.Errorf("blob %s is not a regular file", want)
+		return nil, &ArtifactError{Kind: ArtifactInvalidLayout, Digest: want, detail: "retained blob is not a regular file"}
 	}
-	if st.Size() < 0 || st.Size() > maxBytes {
-		return nil, fmt.Errorf("blob %s size %d exceeds limit %d", want, st.Size(), maxBytes)
+	if st.Size() < 0 {
+		return nil, &ArtifactError{Kind: ArtifactSizeMismatch, Digest: want, Limit: st.Size(), detail: "negative blob size"}
+	}
+	if st.Size() > maxBytes {
+		return nil, &ArtifactError{Kind: ArtifactSizeLimit, Digest: want, Limit: maxBytes}
 	}
 	if wantSize >= 0 && st.Size() != wantSize {
-		return nil, fmt.Errorf("blob %s size %d, want %d", want, st.Size(), wantSize)
+		return nil, &ArtifactError{Kind: ArtifactSizeMismatch, Digest: want, Limit: wantSize}
 	}
 	limit := maxBytes
 	if wantSize >= 0 {
@@ -1695,13 +1839,16 @@ func (s *Store) readRetainedVerifiedBlob(ctx context.Context, want oci.Digest, w
 		return nil, err
 	}
 	if int64(len(raw)) > limit {
-		return nil, fmt.Errorf("blob %s grew beyond %d bytes", want, limit)
+		if wantSize >= 0 {
+			return nil, &ArtifactError{Kind: ArtifactSizeMismatch, Digest: want, Limit: wantSize, detail: "blob grew during read"}
+		}
+		return nil, &ArtifactError{Kind: ArtifactSizeLimit, Digest: want, Limit: limit}
 	}
 	if wantSize >= 0 && int64(len(raw)) != wantSize {
-		return nil, fmt.Errorf("blob %s size %d, want %d", want, len(raw), wantSize)
+		return nil, &ArtifactError{Kind: ArtifactSizeMismatch, Digest: want, Limit: wantSize}
 	}
 	if got := oci.SHA256Bytes(raw); got != want {
-		return nil, fmt.Errorf("blob %s digest mismatch: got %s", want, got)
+		return nil, &ArtifactError{Kind: ArtifactDigestMismatch, Digest: want, Actual: got}
 	}
 	return raw, nil
 }

@@ -276,7 +276,7 @@ func TestRenameDirLiftsAndRestoresRestrictiveMode(t *testing.T) {
 			// Simulate BSD/macOS rename(2) refusing a directory whose owner
 			// lacks rwx permission and succeeding once lifted.
 			calls := 0
-			err := renameDirWith(src, dst, true, func(oldpath, newpath string) error {
+			_, err := renameDirWith(src, dst, true, func(oldpath, newpath string) error {
 				calls++
 				fi, serr := os.Lstat(oldpath)
 				if serr != nil {
@@ -317,7 +317,7 @@ func TestRenameDirLiftsAndRestoresRestrictiveMode(t *testing.T) {
 		}
 		calls := 0
 		var seenRetryMode fs.FileMode
-		err := renameDirWith(src, dst, true, func(oldpath, newpath string) error {
+		_, err := renameDirWith(src, dst, true, func(oldpath, newpath string) error {
 			calls++
 			if calls == 1 {
 				return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: syscall.EACCES}
@@ -344,7 +344,7 @@ func TestRenameDirLiftsAndRestoresRestrictiveMode(t *testing.T) {
 		}
 	})
 
-	t.Run("publish returns errRestoreMode when fchmod fails after failed retry", func(t *testing.T) {
+	t.Run("publish reports restoreFailed when fchmod fails after failed retry", func(t *testing.T) {
 		parent := scratchDir(t)
 		src := filepath.Join(parent, "src")
 		dst := filepath.Join(parent, "dst")
@@ -356,22 +356,22 @@ func TestRenameDirLiftsAndRestoresRestrictiveMode(t *testing.T) {
 			t.Fatal(err)
 		}
 		calls := 0
-		injected := errors.New("injected fchmod failure on retry error")
-		err := renameDirHooks(src, dst, true, func(oldpath, newpath string) error {
+		const errInjectedFchmodRetry Error = "injected fchmod failure on retry error"
+		restoreFailed, err := renameDirHooks(src, dst, true, func(oldpath, newpath string) error {
 			calls++
 			if calls == 1 {
 				return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: syscall.EACCES}
 			}
 			return fs.ErrExist
 		}, func(*os.File, fs.FileMode) error {
-			return injected
+			return errInjectedFchmodRetry
 		})
-		if !errors.Is(err, errRestoreMode) || !errors.Is(err, injected) {
-			t.Fatalf("err = %v, want errRestoreMode wrapping injected error", err)
+		if !restoreFailed || !errors.Is(err, errInjectedFchmodRetry) {
+			t.Fatalf("restoreFailed=%v err=%v, want true + injected error", restoreFailed, err)
 		}
 	})
 
-	t.Run("publish rolls back dst and returns errRestoreMode when fchmod fails", func(t *testing.T) {
+	t.Run("publish rolls back dst and reports restoreFailed when fchmod fails", func(t *testing.T) {
 		parent := scratchDir(t)
 		src := filepath.Join(parent, "src")
 		dst := filepath.Join(parent, "dst")
@@ -386,18 +386,18 @@ func TestRenameDirLiftsAndRestoresRestrictiveMode(t *testing.T) {
 			t.Fatal(err)
 		}
 		calls := 0
-		injected := errors.New("injected fchmod failure")
-		err := renameDirHooks(src, dst, true, func(oldpath, newpath string) error {
+		const errInjectedFchmod Error = "injected fchmod failure"
+		restoreFailed, err := renameDirHooks(src, dst, true, func(oldpath, newpath string) error {
 			calls++
 			if calls == 1 {
 				return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: syscall.EACCES}
 			}
 			return os.Rename(oldpath, newpath)
 		}, func(*os.File, fs.FileMode) error {
-			return injected
+			return errInjectedFchmod
 		})
-		if !errors.Is(err, errRestoreMode) || !errors.Is(err, injected) {
-			t.Fatalf("err = %v, want errRestoreMode wrapping injected error", err)
+		if !restoreFailed || !errors.Is(err, errInjectedFchmod) {
+			t.Fatalf("restoreFailed=%v err=%v, want true + injected error", restoreFailed, err)
 		}
 		if _, serr := os.Lstat(dst); !errors.Is(serr, fs.ErrNotExist) {
 			t.Fatalf("dst survived rollback after fchmod failure: %v", serr)
@@ -407,7 +407,7 @@ func TestRenameDirLiftsAndRestoresRestrictiveMode(t *testing.T) {
 		}
 	})
 
-	t.Run("ExportVerified and Export do not swallow errRestoreMode", func(t *testing.T) {
+	t.Run("ExportVerified and Export do not swallow restoreFailed", func(t *testing.T) {
 		for _, tc := range []struct {
 			name          string
 			verified      bool
@@ -427,8 +427,8 @@ func TestRenameDirLiftsAndRestoresRestrictiveMode(t *testing.T) {
 				ref := testHost + "/export/restore-err-" + tc.name + ":v1"
 				push(t, reg, ref, makeImage(t, l))
 				s, dir := newTestStore(t, PullIfNotPresent, reg)
-				injected := errors.New("injected fchmod failure")
-				s.publishDirFn = func(src, dst string) error {
+				const errInjectedFchmod Error = "injected fchmod failure"
+				s.publishDirFn = func(src, dst string) (bool, error) {
 					calls := 0
 					return renameDirHooks(src, dst, true, func(oldpath, newpath string) error {
 						calls++
@@ -440,7 +440,7 @@ func TestRenameDirLiftsAndRestoresRestrictiveMode(t *testing.T) {
 						}
 						return os.Rename(oldpath, newpath)
 					}, func(*os.File, fs.FileMode) error {
-						return injected
+						return errInjectedFchmod
 					})
 				}
 				img, err := s.Image(t.Context(), ref, nil)
@@ -453,8 +453,8 @@ func TestRenameDirLiftsAndRestoresRestrictiveMode(t *testing.T) {
 				} else {
 					out, err = s.Export(t.Context(), img)
 				}
-				if !errors.Is(err, errRestoreMode) || !errors.Is(err, injected) {
-					t.Fatalf("%s err = %v (out=%q), want errRestoreMode wrapping injected", tc.name, err, out)
+				if !errors.Is(err, errInjectedFchmod) {
+					t.Fatalf("%s err = %v (out=%q), want injected fchmod error", tc.name, err, out)
 				}
 				final := filepath.Join(dir, "exports", img.Hash().Algorithm, img.Hash().Hex)
 				fi, serr := os.Lstat(final)
@@ -485,7 +485,7 @@ func TestRenameDirLiftsAndRestoresRestrictiveMode(t *testing.T) {
 		}
 		calls := 0
 		var seenRetryMode fs.FileMode
-		err := renameDirWith(src, dst, false, func(oldpath, newpath string) error {
+		_, err := renameDirWith(src, dst, false, func(oldpath, newpath string) error {
 			calls++
 			fi, serr := os.Lstat(oldpath)
 			if serr != nil {
@@ -529,7 +529,7 @@ func TestRenameDirLiftsAndRestoresRestrictiveMode(t *testing.T) {
 		}
 		calls := 0
 		var seenRetryMode fs.FileMode
-		err := renameDirWith(src, dst, false, func(oldpath, newpath string) error {
+		_, err := renameDirWith(src, dst, false, func(oldpath, newpath string) error {
 			calls++
 			if calls == 1 {
 				return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: syscall.EACCES}
@@ -572,7 +572,7 @@ func TestRenameDirLiftsAndRestoresRestrictiveMode(t *testing.T) {
 			t.Fatal(err)
 		}
 		calls := 0
-		err := renameDirWith(link, dst, true, func(oldpath, newpath string) error {
+		_, err := renameDirWith(link, dst, true, func(oldpath, newpath string) error {
 			calls++
 			return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: syscall.EACCES}
 		})
@@ -611,7 +611,7 @@ func TestRenameDirLiftsAndRestoresRestrictiveMode(t *testing.T) {
 				t.Fatal(err)
 			}
 			calls := 0
-			err := renameDirWith(src, dst, tc.restoreDst, func(oldpath, newpath string) error {
+			_, err := renameDirWith(src, dst, tc.restoreDst, func(oldpath, newpath string) error {
 				calls++
 				return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: syscall.EACCES}
 			})

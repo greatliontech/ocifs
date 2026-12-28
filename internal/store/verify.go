@@ -3,7 +3,7 @@ package store
 import (
 	"context"
 	"errors"
-	"fmt"
+	"strings"
 
 	"github.com/greatliontech/ocifs/internal/oci"
 )
@@ -57,10 +57,28 @@ type VerificationError struct {
 }
 
 func (e *VerificationError) Error() string {
-	return fmt.Sprintf("image %s (resolved to %s) failed verification: %v", e.Reference, e.Digest, e.Err)
+	if e == nil {
+		return "ocifs: image failed verification"
+	}
+	var b strings.Builder
+	b.WriteString("image ")
+	b.WriteString(e.Reference)
+	b.WriteString(" (resolved to ")
+	b.WriteString(e.Digest.String())
+	b.WriteString(") failed verification")
+	if e.Err != nil {
+		b.WriteString(": ")
+		b.WriteString(e.Err.Error())
+	}
+	return b.String()
 }
 
-func (e *VerificationError) Unwrap() error { return e.Err }
+func (e *VerificationError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
 
 // verify runs the seam for one request after top-level resolution
 // and before any materialization for the request
@@ -76,7 +94,7 @@ func (s *Store) verify(ctx context.Context, req request, top oci.Digest, lg *lea
 	}
 	raw, err := s.ensureManifest(ctx, nil, top)
 	if errors.Is(err, errIncomplete) {
-		f := s.newFetcher(req)
+		f := s.newFetcher(req, top)
 		// A heal writes the content tiers: lease before mutex
 		// (REQ-store-single-writer, the reverse order deadlocks
 		// against the commit path).

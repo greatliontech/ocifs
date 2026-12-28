@@ -135,8 +135,9 @@ func TestBaseBinding(t *testing.T) {
 	}
 	other := img.Hash()
 	other.Hex = strings.Repeat("0", 64)
-	if _, err := s.NewUpper(context.Background(), "work", other); err == nil || !strings.Contains(err.Error(), "bound to base") {
-		t.Fatalf("mismatched base accepted: %v", err)
+	var ube *UpperBaseError
+	if _, err := s.NewUpper(context.Background(), "work", other); !errors.As(err, &ube) || ube.Name != "work" || ube.Recorded != img.Hash() || ube.Base != other {
+		t.Fatalf("mismatched base accepted or wrong error: %v (%+v)", err, ube)
 	}
 	if recorded, err := s.bk.UpperBinding(context.Background(), "work"); err != nil || recorded != img.Hash() {
 		t.Fatalf("binding row: %s, %v", recorded, err)
@@ -156,17 +157,18 @@ func TestBaseBinding(t *testing.T) {
 		t.Fatalf("bound commit failed: %v", err)
 	}
 	fake := &Image{h: other, conf: img.ConfigFile()}
-	if _, err := s.CommitNamedUpper(context.Background(), fake, "work"); err == nil || !strings.Contains(err.Error(), "bound to base") {
-		t.Fatalf("commit over foreign base accepted: %v", err)
+	var commitUBE *UpperBaseError
+	if _, err := s.CommitNamedUpper(context.Background(), fake, "work"); !errors.As(err, &commitUBE) || commitUBE.Name != "work" || commitUBE.Recorded != img.Hash() || commitUBE.Base != other {
+		t.Fatalf("commit over foreign base accepted or wrong error: %v (%+v)", err, commitUBE)
 	}
-	if _, err := s.CommitNamedUpper(context.Background(), img, "unbound"); err == nil {
-		t.Fatal("commit of unbound upper succeeded")
+	if _, err := s.CommitNamedUpper(context.Background(), img, "unbound"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("commit of unbound upper = %v, want os.ErrNotExist", err)
 	}
-	if _, err := s.NewUpper(context.Background(), "bad/name", img.Hash()); err == nil {
-		t.Fatal("upper name with separator accepted")
+	if _, err := s.NewUpper(context.Background(), "bad/name", img.Hash()); !errors.Is(err, ErrInvalidUpperName) {
+		t.Fatalf("upper name with separator = %v, want ErrInvalidUpperName", err)
 	}
-	if _, err := s.CommitNamedUpper(context.Background(), img, "bad/name"); err == nil || !strings.Contains(err.Error(), "not a single path element") {
-		t.Fatalf("CommitNamedUpper invalid name = %v, want single-path-element error", err)
+	if _, err := s.CommitNamedUpper(context.Background(), img, "bad/name"); !errors.Is(err, ErrInvalidUpperName) {
+		t.Fatalf("CommitNamedUpper invalid name = %v, want ErrInvalidUpperName", err)
 	}
 
 	// RemoveUpper checks ctx.Err() before destroying disk state, preserves
@@ -183,11 +185,12 @@ func TestBaseBinding(t *testing.T) {
 		t.Fatalf("RemoveUpper(canceled) deleted binding row: %v", err)
 	}
 
+	const errInjectedUpperRm Error = "injected upper rm failure"
 	origRm := removeUpperTree
-	removeUpperTree = func(string) error { return errors.New("injected upper rm failure") }
+	removeUpperTree = func(string) error { return errInjectedUpperRm }
 	err := s.RemoveUpper(context.Background(), "work")
 	removeUpperTree = origRm
-	if err == nil || !strings.Contains(err.Error(), "injected upper rm failure") {
+	if !errors.Is(err, errInjectedUpperRm) {
 		t.Fatalf("RemoveUpper with failing tree removal = %v, want injected error", err)
 	}
 	if _, err := s.bk.UpperBinding(context.Background(), "work"); err != nil {
@@ -286,8 +289,9 @@ func TestLocalNamespaceNeverDials(t *testing.T) {
 		t.Fatal(err)
 	}
 	cut := newStoreAt(t, dir, PullAlways, linuxAMD64, cutTransport(t))
-	if _, err := cut.Image(context.Background(), oci.LocalRef(digest), nil); err == nil {
-		t.Fatal("damaged local image materialized")
+	var geLayer *GoneError
+	if _, err := cut.Image(context.Background(), oci.LocalRef(digest), nil); !errors.Is(err, ErrDamagedLocalImage) || !errors.As(err, &geLayer) || geLayer.Kind != GoneDamagedLocal || geLayer.Digest != digest || geLayer.Blob != committedLayer {
+		t.Fatalf("damaged local image = %v (%+v), want GoneDamagedLocal", err, geLayer)
 	}
 
 	// Damage the top-level artifact itself: the seam's heal path,
@@ -299,11 +303,12 @@ func TestLocalNamespaceNeverDials(t *testing.T) {
 	}
 	cut = newStoreAt(t, dir, PullAlways, linuxAMD64, cutTransport(t))
 	cut.verifier = func(context.Context, ResolvedIdentity) error { return nil }
-	if _, err := cut.Resolve(context.Background(), oci.LocalRef(digest)); err == nil || !strings.Contains(err.Error(), "store-resident, never fetched") {
-		t.Fatalf("damaged local top-level artifact resolved: %v", err)
+	var geTop *GoneError
+	if _, err := cut.Resolve(context.Background(), oci.LocalRef(digest)); !errors.Is(err, ErrDamagedLocalImage) || !errors.As(err, &geTop) || geTop.Kind != GoneDamagedLocal || geTop.Digest != digest {
+		t.Fatalf("damaged local top-level artifact resolved: %v (%+v)", err, geTop)
 	}
-	if _, err := cut.Image(context.Background(), oci.LocalRef(digest), nil); err == nil || !strings.Contains(err.Error(), "store-resident, never fetched") {
-		t.Fatalf("damaged local top-level artifact acquired under a verifier: %v", err)
+	if _, err := cut.Image(context.Background(), oci.LocalRef(digest), nil); !errors.Is(err, ErrDamagedLocalImage) || !errors.As(err, &geTop) || geTop.Kind != GoneDamagedLocal || geTop.Digest != digest {
+		t.Fatalf("damaged local top-level artifact acquired under a verifier: %v (%+v)", err, geTop)
 	}
 }
 

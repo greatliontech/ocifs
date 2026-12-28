@@ -207,7 +207,7 @@ func TestArchiveOCILayout(t *testing.T) {
 	if err := json.Unmarshal(entries[manifestEntry], &m); err != nil || m.Config.Digest.Hex != configHex {
 		t.Errorf("the manifest entry: %v, config %s", err, m.Config.Digest)
 	}
-	if _, err := s.Archive(context.Background(), img, io.Discard, ArchiveForm(7)); err == nil || !strings.Contains(err.Error(), "no archive form 7") {
+	if _, err := s.Archive(context.Background(), img, io.Discard, ArchiveForm(7)); !errors.Is(err, ErrInvalidArchiveForm) {
 		t.Errorf("a form the store does not know: %v", err)
 	}
 }
@@ -243,8 +243,9 @@ func TestArchiveCollectedBlobFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	var b bytes.Buffer
-	if _, err := s.Archive(context.Background(), img, &b, OCILayout); !errors.Is(err, ErrGone) || !strings.Contains(err.Error(), layers[1].Hex) || b.Len() != 0 {
-		t.Errorf("a collected layer: %v, %d bytes written", err, b.Len())
+	var ge *GoneError
+	if _, err := s.Archive(context.Background(), img, &b, OCILayout); !errors.Is(err, ErrGone) || !errors.As(err, &ge) || ge.Kind != GoneCollected || ge.Digest != img.Hash() || ge.Blob != layers[1] || b.Len() != 0 {
+		t.Errorf("a collected layer: %v (%+v), %d bytes written", err, ge, b.Len())
 	}
 }
 
@@ -351,8 +352,8 @@ func TestArchiveDeduplicatesRepeatedLayersAndPreservesOSVersion(t *testing.T) {
 	// Invalid ArchiveForm fails before BeginOp even under a canceled context.
 	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := s.Archive(canceled, img, io.Discard, ArchiveForm(99)); err == nil || !strings.Contains(err.Error(), "no archive form 99") {
-		t.Fatalf("invalid form under canceled ctx = %v, want no archive form 99", err)
+	if _, err := s.Archive(canceled, img, io.Discard, ArchiveForm(99)); !errors.Is(err, ErrInvalidArchiveForm) {
+		t.Fatalf("invalid form under canceled ctx = %v, want ErrInvalidArchiveForm", err)
 	}
 
 	// DockerArchive: manifest.json lists both layers, tar emits blob once.

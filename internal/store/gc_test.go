@@ -815,7 +815,7 @@ func TestUndecidedReadsNeverDestroy(t *testing.T) {
 	}
 
 	orig := dbView
-	dbView = func(ctx context.Context, db *pando.DB, fn func(*pando.Tx) error) error {
+	dbView = func(ctx context.Context, bk *bookkeeping, fn func(*pando.Tx) error) error {
 		return errors.New("injected read failure")
 	}
 	defer func() { dbView = orig }()

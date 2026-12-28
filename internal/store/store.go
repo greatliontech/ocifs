@@ -33,7 +33,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
@@ -56,32 +55,6 @@ import (
 	"github.com/greatliontech/ocifs/internal/layer"
 	"github.com/greatliontech/ocifs/internal/oci"
 )
-
-// ErrPreLayoutStore reports a work directory written by an ocifs
-// version predating the tiered store layout. Its blobs/ tier mixed
-// layer indexes into the content keyspace, so it cannot be adopted.
-// The store is a cache: delete the directory (safe with no live
-// mounts) and re-pull.
-const ErrPreLayoutStore Error = "work directory holds a pre-layout ocifs store; delete it and re-pull"
-
-// ErrPreDatabaseStore reports a work directory written by an ocifs
-// version whose bookkeeping lived in file tiers (refs/, layers/)
-// rather than the bookkeeping database (REQ-store-adopt refuses,
-// never migrates: every record in those tiers is regenerable).
-const ErrPreDatabaseStore Error = "work directory holds a pre-database ocifs store; delete it and re-pull"
-
-// ErrPrePandoStore reports a work directory whose bookkeeping/ tier
-// holds a pre-pando database (REQ-store-adopt refuses without
-// modifying or deleting unrecognized state: delete the directory when
-// no mounts are live and re-pull).
-const ErrPrePandoStore Error = "work directory holds a pre-pando bookkeeping database; delete it and re-pull"
-
-// ErrIncompatibleBookkeepingStore reports a work directory whose
-// bookkeeping/ tier holds a pando database written with an unsupported
-// format version (REQ-store-adopt refuses without modifying or deleting
-// unrecognized state: delete the directory when no mounts are live and
-// re-pull).
-const ErrIncompatibleBookkeepingStore Error = "work directory holds an incompatible bookkeeping database format version; delete it and re-pull"
 
 // errIncomplete classifies the read-only assembly pass finding local
 // state missing or unreadable. The caller retries with a mutating
@@ -125,7 +98,7 @@ type Store struct {
 	// introducing package-global mutable state across processes or runs.
 	claimProbeStripes [16]sync.RWMutex
 	// publishDirFn overrides renameDir for export publication in tests.
-	publishDirFn func(src, dst string) error
+	publishDirFn func(src, dst string) (bool, error)
 }
 
 type ingestLockEntry struct {
@@ -251,7 +224,7 @@ func NewStore(cfg Config) (*Store, error) {
 
 	if _, err := os.Stat(idxPath); err == nil {
 		if _, err := os.Stat(markerPath); errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("%s: %w", path, ErrPreLayoutStore)
+			return nil, &StoreError{Kind: StorePreLayout, Path: path}
 		} else if err != nil {
 			return nil, err
 		}
@@ -264,7 +237,7 @@ func NewStore(cfg Config) (*Store, error) {
 	// layout does not adopt it (REQ-store-adopt).
 	for _, oldTier := range []string{"refs", "layers"} {
 		if _, err := os.Stat(filepath.Join(path, oldTier)); err == nil {
-			return nil, fmt.Errorf("%s: %w", path, ErrPreDatabaseStore)
+			return nil, &StoreError{Kind: StorePreDatabase, Path: path}
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return nil, err
 		}
@@ -282,7 +255,13 @@ func NewStore(cfg Config) (*Store, error) {
 		return nil, err
 	}
 	if err := newStoreProbe(locksDirOf(path)); err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
+		var se *StoreError
+		if errors.As(err, &se) {
+			cp := *se
+			cp.Path = path
+			return nil, &cp
+		}
+		return nil, &StoreError{Kind: StoreLockProbeIO, Path: path, Err: err}
 	}
 	for _, dir := range []string{"blobs", "oci", "mounts", "exports", "uppers"} {
 		if err := os.MkdirAll(filepath.Join(path, dir), 0o755); err != nil {
@@ -372,6 +351,9 @@ func (s *Store) NewMountStateClaimed(id string) (stateDir, mountDir string, err 
 }
 
 func (s *Store) prepareMountState(id string, alreadyClaimed bool) (stateDir, mountDir string, err error) {
+	if s == nil {
+		return "", "", ErrNilStore
+	}
 	if id == "" {
 		uid, err := uuid.NewRandom()
 		if err != nil {
@@ -393,7 +375,7 @@ func (s *Store) prepareMountState(id string, alreadyClaimed bool) (stateDir, mou
 		// potentially wedged mountDir), whereas detaching first would
 		// lazy-unmount a live serving mount of the same id.
 		if !alreadyClaimed && s.mountClaimHeld(id) {
-			return "", "", fmt.Errorf("mount id %q is in use by a live mount", id)
+			return "", "", &InUseError{Kind: InUseMountID, Resource: id}
 		}
 		// Now proven dead: detach any leftover kernel mount from a
 		// killed predecessor before ReadDir so a dead FUSE endpoint
@@ -404,7 +386,7 @@ func (s *Store) prepareMountState(id string, alreadyClaimed bool) (stateDir, mou
 			return "", "", err
 		}
 		if len(entries) != 0 {
-			return "", "", fmt.Errorf("mount id %q: leftover mountpoint is not empty", id)
+			return "", "", &InUseError{Kind: InUseMountpointNotEmpty, Resource: id}
 		}
 	}
 	if err := os.Mkdir(mountDir, 0o755); err != nil && !errors.Is(err, os.ErrExist) {
@@ -434,6 +416,9 @@ func validMountID(id string) bool {
 // unified-view entry names by digest. The blob may not exist if the
 // store was damaged. Consumers surface read errors.
 func (s *Store) BlobPath(h oci.Digest) string {
+	if s == nil || s.cas == nil {
+		return ""
+	}
 	return s.cas.Path(h)
 }
 
@@ -486,13 +471,25 @@ func (s *Store) newRequest(imageRef string, platform *oci.Platform) (request, er
 // reserved local namespace, where a missing piece is store damage
 // failing as under Never whatever the surrounding DNS makes of the
 // name (REQ-store-local-images).
-func (s *Store) newFetcher(req request) *fetcher {
-	return &fetcher{store: s, repo: req.ref.Context(), policy: req.policy, allowed: req.policy != PullNever && !oci.IsLocalRegistry(req.ref.Context().RegistryStr())}
+func (s *Store) newFetcher(req request, top oci.Digest) *fetcher {
+	return &fetcher{
+		store:   s,
+		repo:    req.ref.Context(),
+		top:     top,
+		policy:  req.policy,
+		allowed: req.policy != PullNever && !oci.IsLocalRegistry(req.ref.Context().RegistryStr()),
+	}
 }
 
 // Image materializes imageRef for the requested platform (nil: the
 // store's default) and returns the platform-selected image.
 func (s *Store) Image(ctx context.Context, imageRef string, platform *oci.Platform) (*Image, error) {
+	if s == nil || s.bk == nil {
+		return nil, ErrNilStore
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	req, err := s.newRequest(imageRef, platform)
 	if err != nil {
 		return nil, err
@@ -537,6 +534,9 @@ func (s *Store) Image(ctx context.Context, imageRef string, platform *oci.Platfo
 // is irrelevant to resolution — the seam judges the top-level
 // artifact, before any platform selection — so none is requested.
 func (s *Store) Resolve(ctx context.Context, imageRef string) (oci.Digest, error) {
+	if s == nil || s.bk == nil {
+		return oci.Digest{}, ErrNilStore
+	}
 	return s.ResolveUnder(ctx, imageRef, s.pullPolicy)
 }
 
@@ -546,11 +546,17 @@ func (s *Store) Resolve(ctx context.Context, imageRef string) (oci.Digest, error
 // is its consumer's word that it dials for nothing, so a call asks
 // nothing past it. A value that is none of the three is refused.
 func (s *Store) ResolveUnder(ctx context.Context, imageRef string, policy PullPolicy) (oci.Digest, error) {
+	if s == nil || s.bk == nil {
+		return oci.Digest{}, ErrNilStore
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := checkPolicy(policy); err != nil {
 		return oci.Digest{}, err
 	}
 	if s.pullPolicy == PullNever && policy != PullNever {
-		return oci.Digest{}, fmt.Errorf("pull policy %s asked of a store held at Never", policy)
+		return oci.Digest{}, &PolicyError{Kind: PolicyHeldAtNever, Policy: policy, Reference: imageRef}
 	}
 	req, err := s.newRequest(imageRef, nil)
 	if err != nil {
@@ -585,7 +591,7 @@ func (s *Store) imageAttempt(ctx context.Context, req request, lg *leaseGuard) (
 
 	img, err := s.assemble(ctx, req, top, nil)
 	if errors.Is(err, errIncomplete) {
-		f := s.newFetcher(req)
+		f := s.newFetcher(req, top)
 		// Acquire BEFORE the mutex (lease → mutex, the commit
 		// path's order — the reverse deadlocks): this path is about
 		// to materialize, so the eager acquisition is the first
@@ -638,7 +644,7 @@ func (s *Store) resolveTop(ctx context.Context, req request, lg *leaseGuard) (oc
 	switch req.policy {
 	case PullNever:
 		if !found {
-			return oci.Digest{}, false, false, fmt.Errorf("image %s not found in cache and pull policy is 'Never'", req.ref)
+			return oci.Digest{}, false, false, &PolicyError{Kind: PolicyUncached, Policy: req.policy, Reference: req.ref.String()}
 		}
 		return cached, false, false, nil
 	case PullIfNotPresent:
@@ -649,7 +655,7 @@ func (s *Store) resolveTop(ctx context.Context, req request, lg *leaseGuard) (oc
 		if found {
 			desc, err := remote.Head(req.ref, s.remoteOpts(ctx)...)
 			if err != nil {
-				return oci.Digest{}, false, false, WrapRegistryError(err)
+				return oci.Digest{}, false, false, WrapRegistryErrorContext(ctx, err)
 			}
 			// Top-level to top-level: a HEAD on a multi-platform
 			// reference returns the index digest, and the ref cache
@@ -662,7 +668,7 @@ func (s *Store) resolveTop(ctx context.Context, req request, lg *leaseGuard) (oc
 
 	desc, err := remote.Get(req.ref, s.remoteOpts(ctx)...)
 	if err != nil {
-		return oci.Digest{}, false, false, WrapRegistryError(err)
+		return oci.Digest{}, false, false, WrapRegistryErrorContext(ctx, err)
 	}
 	// Retention is this request's first content-tier write: the
 	// lease span starts here (REQ-store-single-writer).
@@ -689,6 +695,9 @@ func (s *Store) remoteOpts(ctx context.Context) []remote.Option {
 // Transport returns the custom registry RoundTripper configured on the
 // store, or nil when using the registry client's default transport.
 func (s *Store) Transport() http.RoundTripper {
+	if s == nil {
+		return nil
+	}
 	return s.transport
 }
 
@@ -701,6 +710,7 @@ func (s *Store) Transport() http.RoundTripper {
 type fetcher struct {
 	store   *Store
 	repo    name.Repository
+	top     oci.Digest
 	policy  PullPolicy // the request's, named where it forbids
 	allowed bool
 }
@@ -713,13 +723,13 @@ func checkPolicy(p PullPolicy) error {
 	case PullIfNotPresent, PullAlways, PullNever:
 		return nil
 	}
-	return fmt.Errorf("pull policy %s is not one of IfNotPresent, Always, Never", p)
+	return &PolicyError{Kind: PolicyInvalid, Policy: p}
 }
 
 func (f *fetcher) manifest(ctx context.Context, h oci.Digest) ([]byte, error) {
 	desc, err := remote.Get(f.repo.Digest(h.String()), f.store.remoteOpts(ctx)...)
 	if err != nil {
-		return nil, WrapRegistryError(err)
+		return nil, WrapRegistryErrorContext(ctx, err)
 	}
 	return desc.Manifest, nil
 }
@@ -727,13 +737,13 @@ func (f *fetcher) manifest(ctx context.Context, h oci.Digest) ([]byte, error) {
 func (f *fetcher) blob(ctx context.Context, h oci.Digest) (io.ReadCloser, error) {
 	l, err := remote.Layer(f.repo.Digest(h.String()), f.store.remoteOpts(ctx)...)
 	if err != nil {
-		return nil, WrapRegistryError(err)
+		return nil, WrapRegistryErrorContext(ctx, err)
 	}
 	rc, err := l.Compressed()
 	if err != nil {
-		return nil, WrapRegistryError(err)
+		return nil, WrapRegistryErrorContext(ctx, err)
 	}
-	return WrapRegistryReadCloser(rc), nil
+	return WrapRegistryReadCloserContext(ctx, rc), nil
 }
 
 // assemble materializes the top-level artifact for req's platform
@@ -750,7 +760,7 @@ func (s *Store) assemble(ctx context.Context, req request, top oci.Digest, f *fe
 	}
 	topKind, topMediaType, err := manifestKind(topRaw)
 	if err != nil {
-		return nil, fmt.Errorf("artifact %s: %w", top, err)
+		return nil, withArtifactDigest(err, top)
 	}
 
 	child := top
@@ -758,16 +768,16 @@ func (s *Store) assemble(ctx context.Context, req request, top oci.Digest, f *fe
 	if topKind == kindIndex {
 		idx, err := v1.ParseIndexManifest(bytes.NewReader(topRaw))
 		if err != nil {
-			return nil, fmt.Errorf("index %s: %w", top, err)
+			return nil, &ArtifactError{Kind: ArtifactInvalidIndex, Digest: top, detail: err.Error()}
 		}
-		desc, err := selectChild(idx, req.platform)
+		desc, err := selectChild(top, idx, req.platform)
 		if err != nil {
-			return nil, fmt.Errorf("index %s: %w", top, err)
+			return nil, err
 		}
 		// Same hazard as the config/layer check below: a digest-less
 		// descriptor would resolve to the blob tier's directory.
 		if desc.Digest.Algorithm == "" || desc.Digest.Hex == "" {
-			return nil, fmt.Errorf("index %s: selected child descriptor has no digest", top)
+			return nil, &ArtifactError{Kind: ArtifactMissingDigest, Digest: top, detail: "selected child descriptor has no digest"}
 		}
 		child = oci.FromV1Hash(desc.Digest)
 		childRaw, err = s.ensureManifest(ctx, f, child)
@@ -776,25 +786,25 @@ func (s *Store) assemble(ctx context.Context, req request, top oci.Digest, f *fe
 		}
 		childKind, _, err := manifestKind(childRaw)
 		if err != nil {
-			return nil, fmt.Errorf("manifest %s: %w", child, err)
+			return nil, withArtifactDigest(err, child)
 		}
 		if childKind == kindIndex {
-			return nil, fmt.Errorf("platform-selected child %s of index %s is itself an index; nested indexes are not supported", child, top)
+			return nil, &ArtifactError{Kind: ArtifactNestedIndex, Digest: child}
 		}
 	}
 
 	m, err := v1.ParseManifest(bytes.NewReader(childRaw))
 	if err != nil {
-		return nil, fmt.Errorf("manifest %s: %w", child, err)
+		return nil, &ArtifactError{Kind: ArtifactInvalidManifest, Digest: child, detail: err.Error()}
 	}
 	// A descriptor without a digest would resolve to the blob tier's
 	// directory itself. Reject the malformed manifest outright.
 	if m.Config.Digest.Algorithm == "" || m.Config.Digest.Hex == "" {
-		return nil, fmt.Errorf("manifest %s: config descriptor has no digest", child)
+		return nil, &ArtifactError{Kind: ArtifactMissingDigest, Digest: child, detail: "config descriptor has no digest"}
 	}
 	for _, ld := range m.Layers {
 		if ld.Digest.Algorithm == "" || ld.Digest.Hex == "" {
-			return nil, fmt.Errorf("manifest %s: layer descriptor has no digest", child)
+			return nil, &ArtifactError{Kind: ArtifactMissingDigest, Digest: child, detail: "layer descriptor has no digest"}
 		}
 	}
 
@@ -805,7 +815,7 @@ func (s *Store) assemble(ctx context.Context, req request, top oci.Digest, f *fe
 	}
 	conf, err := v1.ParseConfigFile(bytes.NewReader(cfgRaw))
 	if err != nil {
-		return nil, fmt.Errorf("config %s: %w", cfgDigest, err)
+		return nil, &ArtifactError{Kind: ArtifactInvalidConfig, Digest: cfgDigest, detail: err.Error()}
 	}
 
 	// Only an explicit platform constrains a direct manifest
@@ -813,9 +823,22 @@ func (s *Store) assemble(ctx context.Context, req request, top oci.Digest, f *fe
 	// selected by its index descriptor.
 	if topKind == kindManifest && req.explicit {
 		if !configMatchesPlatform(req.platform, conf) {
-			return nil, fmt.Errorf("manifest %s is for platform %s, not the requested %s",
-				child, (oci.Platform{OS: conf.OS, Architecture: conf.Architecture, Variant: conf.Variant, OSVersion: conf.OSVersion}).String(),
-				req.platform.String())
+			have := (oci.Platform{
+				OS:           conf.OS,
+				Architecture: conf.Architecture,
+				Variant:      conf.Variant,
+				OSVersion:    conf.OSVersion,
+			}).String()
+			var avail []string
+			if have != "" {
+				avail = []string{have}
+			}
+			return nil, &oci.PlatformError{
+				Kind:      oci.PlatformMismatch,
+				Digest:    child,
+				Requested: req.platform.String(),
+				Available: avail,
+			}
 		}
 	}
 
@@ -881,7 +904,7 @@ func (s *Store) assemble(ctx context.Context, req request, top oci.Digest, f *fe
 				// retained compressed layer (REQ-store-self-heal).
 				l, err = s.unpackLayer(ctx, ld)
 				if err != nil {
-					return nil, fmt.Errorf("unpack layer %s: %w", ld, err)
+					return nil, err
 				}
 			}
 			layers[i] = l
@@ -921,9 +944,9 @@ func (s *Store) ensureManifest(ctx context.Context, f *fetcher, h oci.Digest) ([
 	}
 	if !f.allowed {
 		if oci.IsLocalRegistry(f.repo.RegistryStr()) {
-			return nil, fmt.Errorf("artifact %s is not retained in oci/ and %s images are store-resident, never fetched: the local commit is damaged", h, oci.LocalRegistry)
+			return nil, &GoneError{Kind: GoneDamagedLocal, Digest: f.top, Blob: h}
 		}
-		return nil, fmt.Errorf("artifact %s is not retained in oci/ and pull policy %s forbids fetching it", h, f.policy)
+		return nil, &PolicyError{Kind: PolicyMissingArtifact, Policy: f.policy, Digest: h}
 	}
 	raw, err = f.manifest(ctx, h)
 	if err != nil {
@@ -976,9 +999,9 @@ func (s *Store) fetchMissingBlob(ctx context.Context, f *fetcher, h oci.Digest) 
 	}
 	if !f.allowed {
 		if oci.IsLocalRegistry(f.repo.RegistryStr()) {
-			return fmt.Errorf("blob %s is missing from oci/ and %s images are store-resident, never fetched: the local commit is damaged", h, oci.LocalRegistry)
+			return &GoneError{Kind: GoneDamagedLocal, Digest: f.top, Blob: h}
 		}
-		return fmt.Errorf("blob %s is missing from oci/ and pull policy %s forbids fetching it", h, f.policy)
+		return &PolicyError{Kind: PolicyMissingBlob, Policy: f.policy, Digest: h}
 	}
 	return s.writeOCIBlob(h, func() (io.ReadCloser, error) { return f.blob(ctx, h) })
 }
@@ -989,6 +1012,16 @@ const (
 	kindManifest artifactKind = iota
 	kindIndex
 )
+
+func withArtifactDigest(err error, h oci.Digest) error {
+	var ae *ArtifactError
+	if errors.As(err, &ae) && ae.Digest.IsZero() {
+		cp := *ae
+		cp.Digest = h
+		return &cp
+	}
+	return err
+}
 
 // manifestKind classifies raw manifest bytes as an image index or an
 // image manifest, tolerating an absent mediaType field (legal in OCI)
@@ -1002,7 +1035,7 @@ func manifestKind(raw []byte) (artifactKind, types.MediaType, error) {
 		FSLayers  json.RawMessage `json:"fsLayers"`
 	}
 	if err := json.Unmarshal(raw, &probe); err != nil {
-		return 0, "", err
+		return 0, "", &ArtifactError{Kind: ArtifactInvalidManifest, detail: err.Error()}
 	}
 	switch {
 	case probe.MediaType.IsIndex():
@@ -1010,15 +1043,15 @@ func manifestKind(raw []byte) (artifactKind, types.MediaType, error) {
 	case probe.MediaType.IsImage():
 		return kindManifest, probe.MediaType, nil
 	case probe.MediaType != "":
-		return 0, "", fmt.Errorf("unsupported media type %q", probe.MediaType)
+		return 0, "", &ArtifactError{Kind: ArtifactUnsupportedMediaType, detail: string(probe.MediaType)}
 	case probe.FSLayers != nil:
-		return 0, "", errors.New("docker schema 1 manifests are not supported")
+		return 0, "", &ArtifactError{Kind: ArtifactUnsupportedMediaType, detail: "docker schema 1 manifests are not supported"}
 	case probe.Manifests != nil:
 		return kindIndex, types.OCIImageIndex, nil
 	case probe.Config != nil:
 		return kindManifest, types.OCIManifestSchema1, nil
 	default:
-		return 0, "", errors.New("unrecognized manifest: neither an index nor an image manifest")
+		return 0, "", &ArtifactError{Kind: ArtifactInvalidManifest, detail: "neither an index nor an image manifest"}
 	}
 }
 
@@ -1031,7 +1064,7 @@ func IsImageManifestBytes(raw []byte) error {
 		return err
 	}
 	if kind != kindManifest {
-		return errors.New("artifact is an image index, not an image manifest")
+		return &ArtifactError{Kind: ArtifactNestedIndex, detail: "artifact is an image index, not an image manifest"}
 	}
 	return nil
 }
@@ -1070,7 +1103,7 @@ func (s *Store) descriptorListed(h oci.Digest) (bool, error) {
 	}
 	var idx v1.IndexManifest
 	if err := json.Unmarshal(data, &idx); err != nil {
-		return false, fmt.Errorf("oci/index.json: %w", err)
+		return false, &ArtifactError{Kind: ArtifactInvalidIndex, Path: "oci/index.json", detail: err.Error()}
 	}
 	for _, d := range idx.Manifests {
 		if oci.FromV1Hash(d.Digest) == h {
@@ -1091,7 +1124,7 @@ func (s *Store) appendDescriptor(desc v1.Descriptor) error {
 	}
 	var idx v1.IndexManifest
 	if err := json.Unmarshal(data, &idx); err != nil {
-		return fmt.Errorf("oci/index.json: %w", err)
+		return &ArtifactError{Kind: ArtifactInvalidIndex, Path: "oci/index.json", detail: err.Error()}
 	}
 	for _, d := range idx.Manifests {
 		if d.Digest == desc.Digest {
@@ -1132,15 +1165,21 @@ func (s *Store) unpackLayer(ctx context.Context, ld oci.Digest) (layer.Layer, er
 		return os.Open(blobPath)
 	})
 	if err != nil {
-		return nil, err
+		if isOSCause(err) {
+			return nil, err
+		}
+		return nil, &ArtifactError{Kind: ArtifactInvalidLayer, Digest: ld, detail: err.Error()}
 	}
 	rc, err := vl.Uncompressed()
 	if err != nil {
-		return nil, err
+		if isOSCause(err) {
+			return nil, err
+		}
+		return nil, &ArtifactError{Kind: ArtifactInvalidLayer, Digest: ld, detail: err.Error()}
 	}
 	defer rc.Close()
 
-	l, err := s.extractTar(ctx, rc)
+	l, err := s.extractTar(ctx, ld, rc)
 	if err != nil {
 		return nil, err
 	}
@@ -1154,7 +1193,7 @@ func (s *Store) unpackLayer(ctx context.Context, ld oci.Digest) (layer.Layer, er
 // regular-file bytes into the content CAS. Each entry's temporary
 // lives only for that entry (cas.Put closes and removes it before
 // returning), so archives of any size hold one temporary at a time.
-func (s *Store) extractTar(ctx context.Context, r io.Reader) (layer.Layer, error) {
+func (s *Store) extractTar(ctx context.Context, ld oci.Digest, r io.Reader) (layer.Layer, error) {
 	tr := tar.NewReader(r)
 	var l layer.Layer
 
@@ -1170,7 +1209,13 @@ func (s *Store) extractTar(ctx context.Context, r io.Reader) (layer.Layer, error
 			break
 		}
 		if err != nil {
-			return nil, err
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			if isOSCause(err) {
+				return nil, err
+			}
+			return nil, &ArtifactError{Kind: ArtifactInvalidLayer, Digest: ld, detail: err.Error()}
 		}
 
 		e := layer.Entry{Header: *hdr}
@@ -1178,7 +1223,13 @@ func (s *Store) extractTar(ctx context.Context, r io.Reader) (layer.Layer, error
 		if hdr.Typeflag == tar.TypeReg {
 			key, _, err := s.cas.Put(tr)
 			if err != nil {
-				return nil, err
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return nil, ctxErr
+				}
+				if isOSCause(err) {
+					return nil, err
+				}
+				return nil, &ArtifactError{Kind: ArtifactInvalidLayer, Digest: ld, detail: err.Error()}
 			}
 			e.Digest = key
 		}

@@ -181,15 +181,11 @@ func ParseReference(raw string) (Reference, error) {
 // reference, normalizing mixed-case Docker Hub authorities and refusing
 // the reserved ocifs.local namespace.
 func ParseRemoteReference(raw string) (Reference, error) {
-	ref, err := name.ParseReference(normalizeDockerHubAuthority(raw), name.StrictValidation)
+	ref, err := ParseRemoteGGCRReference(raw)
 	if err != nil {
-		return Reference{}, classifyReferenceError(raw, RefInvalidSyntax)
+		return Reference{}, err
 	}
-	r := referenceFromGGCR(ref)
-	if IsLocalRegistry(r.registry) {
-		return Reference{}, NewReferenceError(RefLocalReserved, raw, "")
-	}
-	return r, nil
+	return referenceFromGGCR(ref), nil
 }
 
 // ParseStoreReference parses a store image reference with Docker Hub and
@@ -209,12 +205,9 @@ func ParseStoreReference(raw string) (Reference, error) {
 // reference, normalizing mixed-case Docker Hub authorities and refusing
 // digest references and the reserved ocifs.local namespace.
 func ParseTag(raw string) (Reference, error) {
-	t, err := name.NewTag(normalizeDockerHubAuthority(raw), name.StrictValidation)
+	t, err := ParseGGCRTag(raw)
 	if err != nil {
-		return Reference{}, NewReferenceError(RefInvalidTag, raw, "")
-	}
-	if IsLocalRegistry(t.Context().RegistryStr()) {
-		return Reference{}, NewReferenceError(RefLocalReserved, raw, "")
+		return Reference{}, err
 	}
 	return Reference{
 		registry:   t.Context().RegistryStr(),
@@ -247,26 +240,20 @@ func ParseDigestReference(raw string) (Reference, error) {
 // ParseRemoteDigestReference parses a strict explicit digest reference
 // and refuses the reserved ocifs.local namespace.
 func ParseRemoteDigestReference(raw string) (Reference, error) {
-	r, err := parseRawDigestReference(raw)
+	nd, err := ParseRemoteGGCRDigest(raw)
 	if err != nil {
 		return Reference{}, err
 	}
-	if IsLocalRegistry(r.registry) {
-		return Reference{}, NewReferenceError(RefLocalReserved, raw, "")
-	}
-	return r, nil
+	return referenceFromGGCR(nd), nil
 }
 
 // ParseRepository parses a strict explicit `<registry>/<repository>`
 // reference without a tag or digest, normalizing mixed-case Docker Hub
 // authorities and refusing the reserved ocifs.local namespace.
 func ParseRepository(raw string) (Reference, error) {
-	repo, err := name.NewRepository(normalizeDockerHubAuthority(raw), name.StrictValidation)
+	repo, err := ParseGGCRRepository(raw)
 	if err != nil {
-		return Reference{}, NewReferenceError(RefInvalidRepository, raw, "")
-	}
-	if IsLocalRegistry(repo.RegistryStr()) {
-		return Reference{}, NewReferenceError(RefLocalReserved, raw, "")
+		return Reference{}, err
 	}
 	return Reference{
 		registry:   repo.RegistryStr(),

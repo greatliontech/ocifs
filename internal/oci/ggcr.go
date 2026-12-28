@@ -173,6 +173,76 @@ func ToGGCRReference(r Reference) (name.Reference, error) {
 	return ref, nil
 }
 
+// ParseRemoteGGCRReference parses a strict explicit OCI tag or digest
+// reference into a go-containerregistry name.Reference, normalizing
+// mixed-case Docker Hub authorities and refusing the reserved
+// ocifs.local namespace.
+func ParseRemoteGGCRReference(raw string) (name.Reference, error) {
+	ref, err := name.ParseReference(normalizeDockerHubAuthority(raw), name.StrictValidation)
+	if err != nil {
+		return nil, classifyReferenceError(raw, RefInvalidSyntax)
+	}
+	if IsLocalRegistry(ref.Context().RegistryStr()) {
+		return nil, NewReferenceError(RefLocalReserved, raw, "")
+	}
+	return ref, nil
+}
+
+// ParseGGCRRepository parses a strict explicit `<registry>/<repository>`
+// reference without a tag or digest into a go-containerregistry
+// name.Repository, normalizing mixed-case Docker Hub authorities and
+// refusing the reserved ocifs.local namespace.
+func ParseGGCRRepository(raw string) (name.Repository, error) {
+	repo, err := name.NewRepository(normalizeDockerHubAuthority(raw), name.StrictValidation)
+	if err != nil {
+		return name.Repository{}, NewReferenceError(RefInvalidRepository, raw, "")
+	}
+	if IsLocalRegistry(repo.RegistryStr()) {
+		return name.Repository{}, NewReferenceError(RefLocalReserved, raw, "")
+	}
+	return repo, nil
+}
+
+// ParseGGCRTag parses a strict explicit `<registry>/<repository>:<tag>`
+// reference into a go-containerregistry name.Tag, normalizing mixed-case
+// Docker Hub authorities and refusing digest references and the reserved
+// ocifs.local namespace.
+func ParseGGCRTag(raw string) (name.Tag, error) {
+	t, err := name.NewTag(normalizeDockerHubAuthority(raw), name.StrictValidation)
+	if err != nil {
+		return name.Tag{}, NewReferenceError(RefInvalidTag, raw, "")
+	}
+	if IsLocalRegistry(t.Context().RegistryStr()) {
+		return name.Tag{}, NewReferenceError(RefLocalReserved, raw, "")
+	}
+	return t, nil
+}
+
+// ParseRemoteGGCRDigest parses a strict explicit
+// `<registry>/<repository>@<digest>` reference into a
+// go-containerregistry name.Digest, normalizing mixed-case Docker Hub
+// authorities and refusing the reserved ocifs.local namespace.
+func ParseRemoteGGCRDigest(raw string) (name.Digest, error) {
+	nd, err := name.NewDigest(normalizeDockerHubAuthority(raw), name.StrictValidation)
+	if err != nil {
+		return name.Digest{}, classifyReferenceError(raw, RefInvalidSyntax)
+	}
+	if IsLocalRegistry(nd.Context().RegistryStr()) {
+		return name.Digest{}, NewReferenceError(RefLocalReserved, raw, "")
+	}
+	return nd, nil
+}
+
+// CarrierSubjectDigest constructs a go-containerregistry name.Digest
+// inside repo for a validated canonical SHA-256 subject Digest, refusing
+// zero or malformed digests with *ReferenceError{Kind: RefInvalidDigest}.
+func CarrierSubjectDigest(repo name.Repository, d Digest) (name.Digest, error) {
+	if !d.Valid() {
+		return name.Digest{}, NewReferenceError(RefInvalidDigest, d.String(), "")
+	}
+	return repo.Digest(d.String()), nil
+}
+
 // ParseCarrierGGCRRepository parses a signature-carrier image reference
 // or repository string into a go-containerregistry name.Repository,
 // normalizing mixed-case Docker Hub authorities and refusing the

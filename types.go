@@ -5,6 +5,7 @@ import (
 	"github.com/greatliontech/ocifs/internal/layer"
 	"github.com/greatliontech/ocifs/internal/oci"
 	"github.com/greatliontech/ocifs/internal/projection"
+	"github.com/greatliontech/ocifs/internal/store"
 	"github.com/greatliontech/ocifs/internal/upper"
 )
 
@@ -28,18 +29,54 @@ type (
 // REQ-store-local-images).
 const LocalRegistry = oci.LocalRegistry
 
-// Package-level sentinel errors classifying OCI domain, layer
-// unification, upper dialect, and projection refusals.
+// Package-level immutable sentinel errors classifying OCI domain, store,
+// registry, authentication, carrier, layout, archive, build, layer
+// unification, export, upper dialect, and projection refusals.
 const (
-	ErrInvalidDigest    Error = oci.ErrInvalidDigest
-	ErrInvalidPlatform  Error = oci.ErrInvalidPlatform
-	ErrPlatformMismatch Error = oci.ErrPlatformMismatch
-	ErrInvalidReference Error = oci.ErrInvalidReference
-	ErrLocalNamespace   Error = oci.ErrLocalNamespace
-	ErrAuth             Error = oci.ErrAuth
-	ErrPathEscape       Error = layer.ErrPathEscape
-	ErrCorruptUpper     Error = upper.ErrCorruptUpper
-	ErrInvalidExtraDir  Error = projection.ErrInvalidExtraDir
+	ErrNilStore                     Error = store.ErrNilStore
+	ErrNilRegistry                  Error = "ocifs: nil Registry"
+	ErrNilIndex                     Error = store.ErrNilIndex
+	ErrNilImage                     Error = store.ErrNilImage
+	ErrNilWriter                    Error = store.ErrNilWriter
+	ErrEmptyWorkDir                 Error = "ocifs: empty work directory"
+	ErrEmptyPath                    Error = store.ErrEmptyPath
+	ErrMissingUpper                 Error = "ocifs: commit requires CommitWithUpperDir or CommitWithNamedUpper"
+	ErrMultipleUppers               Error = "ocifs: at most one upper may be specified"
+	ErrInvalidMountID               Error = store.ErrInvalidMountID
+	ErrMountNotFound                Error = store.ErrMountNotFound
+	ErrInvalidUpperName             Error = store.ErrInvalidUpperName
+	ErrCorruptBookkeeping           Error = store.ErrCorruptBookkeeping
+	ErrCommitUnsupported            Error = "commit is not available on this platform: the POSIX upper dialect reader is linux/darwin; the windows arm lands with the ProjFS dialect"
+	ErrPreLayoutStore               Error = store.ErrPreLayoutStore
+	ErrPreDatabaseStore             Error = store.ErrPreDatabaseStore
+	ErrPrePandoStore                Error = store.ErrPrePandoStore
+	ErrIncompatibleBookkeepingStore Error = store.ErrIncompatibleBookkeepingStore
+	ErrLockingUnsound               Error = store.ErrLockingUnsound
+	ErrInvalidPullPolicy            Error = store.ErrInvalidPullPolicy
+	ErrPolicyNever                  Error = store.ErrPolicyNever
+	ErrInvalidArchiveForm           Error = store.ErrInvalidArchiveForm
+	ErrInvalidCompression           Error = "ocifs: unsupported compression"
+	ErrInUse                        Error = store.ErrInUse
+	ErrGone                         Error = store.ErrGone
+	ErrDamagedLocalImage            Error = store.ErrDamagedLocalImage
+	ErrCondemned                    Error = store.ErrCondemned
+	ErrRegistry                     Error = store.ErrRegistry
+	ErrNotFound                     Error = store.ErrNotFound
+	ErrUnexpectedHTTPStatus         Error = store.ErrUnexpectedHTTPStatus
+	ErrIntegrity                    Error = store.ErrIntegrity
+	ErrArtifactFormat               Error = store.ErrArtifactFormat
+	ErrBuildSpec                    Error = "ocifs: invalid build specification"
+	ErrTagTaken                     Error = "ocifs: tag already names another artifact"
+	ErrRejectedCarrier              Error = "ocifs: malformed or oversized signature carrier"
+	ErrInvalidDigest                Error = oci.ErrInvalidDigest
+	ErrInvalidPlatform              Error = oci.ErrInvalidPlatform
+	ErrPlatformMismatch             Error = oci.ErrPlatformMismatch
+	ErrInvalidReference             Error = oci.ErrInvalidReference
+	ErrLocalNamespace               Error = oci.ErrLocalNamespace
+	ErrAuth                         Error = oci.ErrAuth
+	ErrPathEscape                   Error = layer.ErrPathEscape
+	ErrCorruptUpper                 Error = upper.ErrCorruptUpper
+	ErrInvalidExtraDir              Error = projection.ErrInvalidExtraDir
 )
 
 // Structured domain error types and their closed classification kinds.
@@ -48,6 +85,20 @@ type (
 	ReferenceErrorKind  = oci.ReferenceErrorKind
 	PlatformError       = oci.PlatformError
 	PlatformErrorKind   = oci.PlatformErrorKind
+	StoreError          = store.StoreError
+	StoreErrorKind      = store.StoreErrorKind
+	InUseError          = store.InUseError
+	InUseKind           = store.InUseKind
+	PolicyError         = store.PolicyError
+	PolicyErrorKind     = store.PolicyErrorKind
+	GoneError           = store.GoneError
+	GoneKind            = store.GoneKind
+	ArtifactError       = store.ArtifactError
+	ArtifactErrorKind   = store.ArtifactErrorKind
+	RegistryError       = store.RegistryError
+	VerificationError   = store.VerificationError
+	IntegrityError      = store.IntegrityError
+	UpperBaseError      = store.UpperBaseError
 	LayerError          = layer.LayerError
 	LayerErrorKind      = layer.LayerErrorKind
 	ExportError         = export.ExportError
@@ -73,6 +124,58 @@ const (
 	PlatformNotFound  = oci.PlatformNotFound
 	PlatformAmbiguous = oci.PlatformAmbiguous
 	PlatformMismatch  = oci.PlatformMismatch
+)
+
+const (
+	StorePreLayout               = store.StorePreLayout
+	StorePreDatabase             = store.StorePreDatabase
+	StorePrePando                = store.StorePrePando
+	StoreIncompatibleBookkeeping = store.StoreIncompatibleBookkeeping
+	StoreLockingUnsound          = store.StoreLockingUnsound
+	StoreLockProbeIO             = store.StoreLockProbeIO
+	StoreCorruptBookkeeping      = store.StoreCorruptBookkeeping
+	StoreBookkeepingIO           = store.StoreBookkeepingIO
+)
+
+const (
+	InUseMountID            = store.InUseMountID
+	InUseMountpointNotEmpty = store.InUseMountpointNotEmpty
+	InUseUpper              = store.InUseUpper
+	InUseImage              = store.InUseImage
+	InUseImageForeignMount  = store.InUseImageForeignMount
+)
+
+const (
+	PolicyInvalid         = store.PolicyInvalid
+	PolicyHeldAtNever     = store.PolicyHeldAtNever
+	PolicyUncached        = store.PolicyUncached
+	PolicyMissingArtifact = store.PolicyMissingArtifact
+	PolicyMissingBlob     = store.PolicyMissingBlob
+)
+
+const (
+	GoneCollected    = store.GoneCollected
+	GoneDamagedLocal = store.GoneDamagedLocal
+)
+
+const (
+	ArtifactInvalidLayout        = store.ArtifactInvalidLayout
+	ArtifactInvalidArchive       = store.ArtifactInvalidArchive
+	ArtifactInvalidIndex         = store.ArtifactInvalidIndex
+	ArtifactInvalidManifest      = store.ArtifactInvalidManifest
+	ArtifactInvalidConfig        = store.ArtifactInvalidConfig
+	ArtifactInvalidLayer         = store.ArtifactInvalidLayer
+	ArtifactUnsupportedMediaType = store.ArtifactUnsupportedMediaType
+	ArtifactNestedIndex          = store.ArtifactNestedIndex
+	ArtifactMissingDigest        = store.ArtifactMissingDigest
+	ArtifactDigestMismatch       = store.ArtifactDigestMismatch
+	ArtifactDiffIDMismatch       = store.ArtifactDiffIDMismatch
+	ArtifactSizeMismatch         = store.ArtifactSizeMismatch
+	ArtifactSizeLimit            = store.ArtifactSizeLimit
+	ArtifactSymlink              = store.ArtifactSymlink
+	ArtifactPathTraversal        = store.ArtifactPathTraversal
+	ArtifactDuplicateEntry       = store.ArtifactDuplicateEntry
+	ArtifactDuplicatePlatform    = store.ArtifactDuplicatePlatform
 )
 
 const (

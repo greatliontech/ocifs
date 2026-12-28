@@ -127,7 +127,7 @@ func rootCmdRunE(cmd *cobra.Command, args []string) error {
 	// Mount the OCI image
 	im, err := mount.Mount(ofs, rootFlags.ImageRef, mount.WithTargetPath(rootFlags.MountPoint))
 	if err != nil {
-		return fmt.Errorf("failed to mount OciFS: %w", err)
+		return err
 	}
 
 	done := make(chan struct{})

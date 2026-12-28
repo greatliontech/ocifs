@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -640,10 +641,8 @@ func TestPullNeverUncachedFailsWithoutNetwork(t *testing.T) {
 	// connection failure, not the policy error asserted here.
 	s, _ := newTestStore(t, PullNever, nil)
 	_, err := s.Image(context.Background(), "127.0.0.1:1/test/absent:v1", nil)
-	if err == nil {
-		t.Fatal("expected error")
-	}
-	if !bytes.Contains([]byte(err.Error()), []byte("pull policy is 'Never'")) {
+	var pe *PolicyError
+	if !errors.Is(err, ErrPolicyNever) || !errors.As(err, &pe) || pe.Kind != PolicyUncached || pe.Policy != PullNever {
 		t.Fatalf("unexpected error (network attempted?): %v", err)
 	}
 }
@@ -862,10 +861,10 @@ func TestNewStoreRefusesUnnamedPullPolicy(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		cfg  Config
-		want string
+		want PullPolicy
 	}{
-		{"unset", Config{}, "pull policy Unset is not one of IfNotPresent, Always, Never"},
-		{"out of range", Config{PullPolicy: PullNever + 1}, "pull policy Unknown is not one of IfNotPresent, Always, Never"},
+		{"unset", Config{}, pullPolicyUnset},
+		{"out of range", Config{PullPolicy: PullNever + 1}, PullNever + 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := tc.cfg
@@ -875,8 +874,9 @@ func TestNewStoreRefusesUnnamedPullPolicy(t *testing.T) {
 				s.Close()
 				t.Fatal("store constructed")
 			}
-			if err.Error() != tc.want {
-				t.Fatalf("error %q, want %q", err, tc.want)
+			var pe *PolicyError
+			if !errors.Is(err, ErrInvalidPullPolicy) || errors.Is(err, ErrPolicyNever) || !errors.As(err, &pe) || pe.Kind != PolicyInvalid || pe.Policy != tc.want {
+				t.Fatalf("error %v, want PolicyError{Kind: PolicyInvalid, Policy: %v}", err, tc.want)
 			}
 		})
 	}
@@ -1247,47 +1247,47 @@ func TestPrePandoStoreRejected(t *testing.T) {
 		for _, tc := range []struct {
 			name    string
 			data    []byte
-			wantVer string
+			wantVer uint32
 		}{
 			{
 				name:    "v1-both-slots",
 				data:    makeTwoSlotDB(makeSlot(1), makeSlot(1)),
-				wantVer: "format version 1, want 3",
+				wantVer: uint32(1),
 			},
 			{
 				name:    "v1-slot1-only-torn-slot0",
 				data:    makeTwoSlotDB(make([]byte, 96), makeSlot(1)),
-				wantVer: "format version 1, want 3",
+				wantVer: uint32(1),
 			},
 			{
 				name:    "v1-slot1-with-version-zero-slot0",
 				data:    makeTwoSlotDB(makeSlot(0), makeSlot(1)),
-				wantVer: "format version 1, want 3",
+				wantVer: uint32(1),
 			},
 			{
 				name:    "v1-slot0-truncated-before-slot1",
 				data:    makeSlot(1),
-				wantVer: "format version 1, want 3",
+				wantVer: uint32(1),
 			},
 			{
 				name:    "v2-both-slots",
 				data:    makeTwoSlotDB(makeSlot(2), makeSlot(2)),
-				wantVer: "format version 2, want 3",
+				wantVer: uint32(2),
 			},
 			{
 				name:    "v2-slot1-only-torn-slot0",
 				data:    makeTwoSlotDB(make([]byte, 96), makeSlot(2)),
-				wantVer: "format version 2, want 3",
+				wantVer: uint32(2),
 			},
 			{
 				name:    "v2-slot0-only-untouched-slot1",
 				data:    makeTwoSlotDB(makeSlot(2), make([]byte, 96)),
-				wantVer: "format version 2, want 3",
+				wantVer: uint32(2),
 			},
 			{
 				name:    "future-v4-both-slots",
 				data:    makeTwoSlotDB(makeSlot(4), makeSlot(4)),
-				wantVer: "format version 4, want 3",
+				wantVer: uint32(4),
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -1301,11 +1301,12 @@ func TestPrePandoStoreRejected(t *testing.T) {
 					t.Fatal(err)
 				}
 				_, err := NewStore(Config{Path: dir, Auth: nil, PullPolicy: PullNever})
-				if !errors.Is(err, ErrIncompatibleBookkeepingStore) {
+				var se *StoreError
+				if !errors.Is(err, ErrIncompatibleBookkeepingStore) || !errors.As(err, &se) {
 					t.Fatalf("NewStore over %s: %v, want ErrIncompatibleBookkeepingStore", tc.name, err)
 				}
-				if !strings.Contains(err.Error(), tc.wantVer) {
-					t.Fatalf("NewStore over %s error = %q, want substring %q", tc.name, err.Error(), tc.wantVer)
+				if se.Kind != StoreIncompatibleBookkeeping || se.Path != dir || se.GotVersion != tc.wantVer || se.WantVersion != pandoFormatVersion {
+					t.Fatalf("NewStore over %s StoreError = %+v, want GotVersion=%d WantVersion=%d Path=%q", tc.name, se, tc.wantVer, pandoFormatVersion, dir)
 				}
 				got, rErr := os.ReadFile(dbFile)
 				if rErr != nil || !bytes.Equal(got, tc.data) {
@@ -1333,8 +1334,9 @@ func TestPrePandoStoreRejected(t *testing.T) {
 						t.Fatal(err)
 					}
 					_, err := NewStore(Config{Path: dir, Auth: nil, PullPolicy: PullNever})
-					if !errors.Is(err, pando.ErrCorrupt) {
-						t.Fatalf("NewStore over %s = %v, want pando.ErrCorrupt", tc.name, err)
+					var se *StoreError
+					if !errors.Is(err, ErrCorruptBookkeeping) || errors.Is(err, pando.ErrCorrupt) || !errors.As(err, &se) || se.Kind != StoreCorruptBookkeeping || se.Path != dir {
+						t.Fatalf("NewStore over %s = %v, want StoreCorruptBookkeeping without pando.ErrCorrupt", tc.name, err)
 					}
 				})
 			}
@@ -2398,7 +2400,7 @@ func TestIngestLockRefcountAndAssembleErrorPropagation(t *testing.T) {
 	if err := s3.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s3.assemble(context.Background(), request{}, img.Hash(), nil); !errors.Is(err, pando.ErrClosed) {
-		t.Fatalf("assemble(closed store, f=nil) = %v, want pando.ErrClosed", err)
+	if _, err := s3.assemble(context.Background(), request{}, img.Hash(), nil); !errors.Is(err, fs.ErrClosed) || errors.Is(err, pando.ErrClosed) {
+		t.Fatalf("assemble(closed store, f=nil) = %v, want fs.ErrClosed without pando.ErrClosed", err)
 	}
 }

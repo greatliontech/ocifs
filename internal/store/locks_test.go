@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -96,7 +97,7 @@ func TestProbeRefusesGrantedSecondHolder(t *testing.T) {
 // try that can neither hold nor observe contention surfaces its
 // error — never a soundness verdict in either direction.
 func TestProbeUndecidedSurfaces(t *testing.T) {
-	errWeird := errors.New("filesystem hiccup")
+	const errWeird Error = "filesystem hiccup"
 	try := func(string) (*oslock.Lock, error) { return nil, errWeird }
 	dir := scratchDir(t)
 	err := probeLockingSoundnessWith(dir, try)
@@ -106,20 +107,21 @@ func TestProbeUndecidedSurfaces(t *testing.T) {
 	if errors.Is(err, ErrLockingUnsound) {
 		t.Fatal("undecided probe judged unsound")
 	}
-	if !strings.Contains(err.Error(), "locking-soundness probe") {
-		t.Fatalf("undecided probe not labeled: %v", err)
+	var se *StoreError
+	if !errors.As(err, &se) || se.Kind != StoreLockProbeIO {
+		t.Fatalf("undecided probe StoreError = %+v (%v), want StoreLockProbeIO", se, err)
 	}
 	// The undecided arm disposes its probe lock like every other
 	// arm — an undecided refusal must not accumulate held files
 	// across retries.
 	assertLocksTierEmpty(t, dir)
 
-	// The first arm's failure carries its own label naming the
-	// acquisition step: an unopenable locks directory exhausts the
-	// bounded open budget and surfaces there.
+	// The first arm's failure carries its own StoreLockProbeIO error:
+	// an unopenable locks directory exhausts the bounded open budget and surfaces there.
 	err = probeLockingSoundnessWith(filepath.Join(scratchDir(t), "absent"), try)
-	if err == nil || !strings.Contains(err.Error(), "acquiring the probe lock") {
-		t.Fatalf("first-arm failure mislabeled: %v", err)
+	var firstSE *StoreError
+	if !errors.As(err, &firstSE) || firstSE.Kind != StoreLockProbeIO || firstSE.Unwrap() == nil {
+		t.Fatalf("first-arm failure = %v (%+v), want StoreLockProbeIO wrapping acquisition cause", err, firstSE)
 	}
 }
 
@@ -338,8 +340,9 @@ func TestDeregisterHoldsClaimUntilRowGone(t *testing.T) {
 		// failure (a condemned consult, an I/O error) would pass a
 		// vacuous version of this test while the ordering arm it
 		// names goes unverified.
-		if !strings.Contains(err.Error(), "in use by a live mount") {
-			t.Errorf("in-window registration refused for the wrong reason: %v", err)
+		var iue *InUseError
+		if !errors.Is(err, ErrInUse) || !errors.As(err, &iue) || iue.Kind != InUseMountID || iue.Resource != "clean" {
+			t.Errorf("in-window registration refused for the wrong reason: %v (%+v)", err, iue)
 		}
 	}
 	t.Cleanup(func() { deregisterRowDeletedHook = nil })
@@ -389,8 +392,8 @@ func TestClaimUpperRejectsInvalidIDs(t *testing.T) {
 			l.Close()
 			t.Fatalf("ClaimUpper(%q) succeeded, want single-path-element rejection", bad)
 		}
-		if !strings.Contains(err.Error(), "not a single path element") {
-			t.Fatalf("ClaimUpper(%q) = %v, want single-path-element error", bad, err)
+		if !errors.Is(err, ErrInvalidUpperName) {
+			t.Fatalf("ClaimUpper(%q) = %v, want ErrInvalidUpperName", bad, err)
 		}
 	}
 	assertLocksTierEmpty(t, filepath.Join(dir, "locks"))
@@ -433,8 +436,8 @@ func TestClaimMountAndNewMountStateLivenessOrder(t *testing.T) {
 
 	// Invalid IDs are rejected without creating lock files.
 	for _, bad := range []string{".", "..", "a/b", `a\b`, "a/../ingest"} {
-		if _, _, err := s.ClaimMount(bad); err == nil || !strings.Contains(err.Error(), "not a single path element") {
-			t.Fatalf("ClaimMount(%q) = %v, want single-path-element error", bad, err)
+		if _, _, err := s.ClaimMount(bad); !errors.Is(err, ErrInvalidMountID) {
+			t.Fatalf("ClaimMount(%q) = %v, want ErrInvalidMountID", bad, err)
 		}
 	}
 	assertLocksTierEmpty(t, filepath.Join(dir, "locks"))
@@ -450,15 +453,94 @@ func TestClaimMountAndNewMountStateLivenessOrder(t *testing.T) {
 		lock.Retire()
 		t.Fatal(err)
 	}
-	if _, _, err := s.ClaimMount("m-held"); err == nil || !strings.Contains(err.Error(), "in use by a live mount") {
+	var heldErr *InUseError
+	if _, _, err := s.ClaimMount("m-held"); !errors.Is(err, ErrInUse) || !errors.As(err, &heldErr) || heldErr.Kind != InUseMountID || heldErr.Resource != "m-held" {
 		lock.Retire()
-		t.Fatalf("second ClaimMount(m-held) = %v, want in-use error", err)
+		t.Fatalf("second ClaimMount(m-held) = %v (%+v), want InUseMountID", err, heldErr)
 	}
-	if _, _, err := s.NewMountState("m-held"); err == nil || !strings.Contains(err.Error(), "in use by a live mount") {
+	if _, _, err := s.NewMountState("m-held"); !errors.Is(err, ErrInUse) || !errors.As(err, &heldErr) || heldErr.Kind != InUseMountID || heldErr.Resource != "m-held" {
 		lock.Retire()
-		t.Fatalf("unclaimed NewMountState(m-held) while held = %v, want in-use error", err)
+		t.Fatalf("unclaimed NewMountState(m-held) while held = %v (%+v), want InUseMountID", err, heldErr)
 	}
 	_ = os.RemoveAll(stateDir)
 	s.AbortMountClaim(context.Background(), id, lock)
 	assertLocksTierEmpty(t, filepath.Join(dir, "locks"))
+}
+
+func TestContendedLocksPreserveContextErrUnderCancelAndTimeoutCause(t *testing.T) {
+	const errCustomLockCancel Error = "custom lock cancel cause"
+
+	reg := newTestRegistry()
+	refStr := testHost + "/locks/cancelcause:v1"
+	push(t, reg, refStr, makeImage(t, newRawLayer(t, tarBytes(t, tfile("f.txt", "ok")))))
+	s, _ := newTestStore(t, PullIfNotPresent, reg)
+	img, err := s.Image(context.Background(), refStr, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	heldIngest, err := oslock.TryAcquire(s.ingestLockPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = heldIngest.Retire() }()
+
+	heldExport, err := oslock.TryAcquire(s.exportLockPath(img.Hash()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = heldExport.Retire() }()
+
+	causes := []error{
+		errCustomLockCancel,
+		nonComparableSliceStoreErr{msg: "noncomp-lock", items: []string{"a", "b"}},
+		ErrNotFound,
+		oci.ErrAuth,
+		fs.ErrPermission,
+	}
+
+	for _, cause := range causes {
+		runCancelCase := func(op func(context.Context) error) {
+			t.Helper()
+			ctx, cancel := context.WithCancelCause(context.Background())
+			errCh := make(chan error, 1)
+			go func() {
+				errCh <- op(ctx)
+			}()
+			time.Sleep(15 * time.Millisecond)
+			cancel(cause)
+			got := <-errCh
+			var se *StoreError
+			if !errors.Is(got, context.Canceled) || errors.As(got, &se) {
+				t.Fatalf("cancel(%T) = %T (%v), StoreError=%+v; want context.Canceled without StoreError", cause, got, got, se)
+			}
+		}
+		runCancelCase(func(ctx context.Context) error {
+			_, err := s.Collect(ctx, CollectOpts{Grace: -1})
+			return err
+		})
+		runCancelCase(func(ctx context.Context) error {
+			_, err := s.ExportVerified(ctx, img)
+			return err
+		})
+
+		runTimeoutCase := func(op func(context.Context) error) {
+			t.Helper()
+			ctx, cancel := context.WithTimeoutCause(context.Background(), 15*time.Millisecond, cause)
+			defer cancel()
+			got := op(ctx)
+			var se *StoreError
+			if !errors.Is(got, context.DeadlineExceeded) || errors.As(got, &se) {
+				t.Fatalf("timeout(%T) = %T (%v), StoreError=%+v; want context.DeadlineExceeded without StoreError", cause, got, got, se)
+			}
+		}
+		runTimeoutCase(func(ctx context.Context) error {
+			_, err := s.Collect(ctx, CollectOpts{Grace: -1})
+			return err
+		})
+		runTimeoutCase(func(ctx context.Context) error {
+			_, err := s.ExportVerified(ctx, img)
+			return err
+		})
+	}
 }

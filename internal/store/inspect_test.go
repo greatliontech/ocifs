@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -1279,52 +1280,67 @@ func TestInspectBookkeepingFaultAndForeignVersionMatrix(t *testing.T) {
 			}
 		}
 
+		assertDroppedTreeErr := func(op string, err error) {
+			t.Helper()
+			var se *StoreError
+			if !errors.Is(err, ErrCorruptBookkeeping) || errors.Is(err, pando.ErrCorrupt) || errors.Is(err, pando.ErrTreeNotFound) || !errors.As(err, &se) || se.Kind != StoreCorruptBookkeeping {
+				t.Fatalf("%s missing tree = %v, want StoreCorruptBookkeeping without pando sentinels", op, err)
+			}
+			for cur := err; cur != nil; cur = errors.Unwrap(cur) {
+				if _, multi := cur.(interface{ Unwrap() []error }); multi {
+					t.Fatalf("%s leaked multi-error Unwrap() []error node %T", op, cur)
+				}
+			}
+		}
+
 		stRefs, _ := newTestStore(t, PullNever, nil)
 		dropTree(stRefs, ksRefs)
-		if _, err := stRefs.Refs(ctx); !errors.Is(err, pando.ErrTreeNotFound) {
-			t.Fatalf("Refs missing tree = %v, want pando.ErrTreeNotFound", err)
-		}
+		_, err := stRefs.Refs(ctx)
+		assertDroppedTreeErr("Refs", err)
 
 		stLocals, _ := newTestStore(t, PullNever, nil)
 		dropTree(stLocals, ksLocalImages)
-		if _, err := stLocals.LocalImages(ctx); !errors.Is(err, pando.ErrTreeNotFound) {
-			t.Fatalf("LocalImages missing tree = %v, want pando.ErrTreeNotFound", err)
-		}
+		_, err = stLocals.LocalImages(ctx)
+		assertDroppedTreeErr("LocalImages", err)
 
 		stUppers, _ := newTestStore(t, PullNever, nil)
 		dropTree(stUppers, ksUppers)
-		if _, err := stUppers.Uppers(ctx); !errors.Is(err, pando.ErrTreeNotFound) {
-			t.Fatalf("Uppers missing tree = %v, want pando.ErrTreeNotFound", err)
-		}
+		_, err = stUppers.Uppers(ctx)
+		assertDroppedTreeErr("Uppers", err)
 
 		stMounts, _ := newTestStore(t, PullNever, nil)
 		dropTree(stMounts, ksMounts)
-		if _, err := stMounts.Mounts(ctx); !errors.Is(err, pando.ErrTreeNotFound) {
-			t.Fatalf("Mounts missing tree = %v, want pando.ErrTreeNotFound", err)
-		}
-		if _, err := stMounts.MountStatus(ctx, "m1"); !errors.Is(err, pando.ErrTreeNotFound) {
-			t.Fatalf("MountStatus missing tree = %v, want pando.ErrTreeNotFound", err)
+		_, err = stMounts.Mounts(ctx)
+		assertDroppedTreeErr("Mounts", err)
+		_, err = stMounts.MountStatus(ctx, "m1")
+		assertDroppedTreeErr("MountStatus", err)
+
+		assertClosedErr := func(op string, err error) {
+			t.Helper()
+			if !errors.Is(err, fs.ErrClosed) || errors.Is(err, pando.ErrClosed) {
+				t.Fatalf("%s closed = %v, want fs.ErrClosed without pando.ErrClosed", op, err)
+			}
+			for cur := err; cur != nil; cur = errors.Unwrap(cur) {
+				if _, multi := cur.(interface{ Unwrap() []error }); multi {
+					t.Fatalf("%s leaked multi-error Unwrap() []error node %T", op, cur)
+				}
+			}
 		}
 
 		stClosed, _ := newTestStore(t, PullNever, nil)
 		if err := stClosed.Close(); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := stClosed.Refs(ctx); !errors.Is(err, pando.ErrClosed) {
-			t.Fatalf("Refs closed = %v, want pando.ErrClosed", err)
-		}
-		if _, err := stClosed.LocalImages(ctx); !errors.Is(err, pando.ErrClosed) {
-			t.Fatalf("LocalImages closed = %v, want pando.ErrClosed", err)
-		}
-		if _, err := stClosed.Uppers(ctx); !errors.Is(err, pando.ErrClosed) {
-			t.Fatalf("Uppers closed = %v, want pando.ErrClosed", err)
-		}
-		if _, err := stClosed.Mounts(ctx); !errors.Is(err, pando.ErrClosed) {
-			t.Fatalf("Mounts closed = %v, want pando.ErrClosed", err)
-		}
-		if _, err := stClosed.MountStatus(ctx, "m1"); !errors.Is(err, pando.ErrClosed) {
-			t.Fatalf("MountStatus closed = %v, want pando.ErrClosed", err)
-		}
+		_, err = stClosed.Refs(ctx)
+		assertClosedErr("Refs", err)
+		_, err = stClosed.LocalImages(ctx)
+		assertClosedErr("LocalImages", err)
+		_, err = stClosed.Uppers(ctx)
+		assertClosedErr("Uppers", err)
+		_, err = stClosed.Mounts(ctx)
+		assertClosedErr("Mounts", err)
+		_, err = stClosed.MountStatus(ctx, "m1")
+		assertClosedErr("MountStatus", err)
 	})
 }
 

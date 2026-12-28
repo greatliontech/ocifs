@@ -64,8 +64,8 @@ func FuzzDockerConfigAndAuthKey(f *testing.F) {
 		// determinism across repeated invocations.
 		cfgNoHelpers := &dockerConfigFile{Auths: cfg.Auths}
 		kc := &ocifsKeychain{}
-		r1, err1 := kc.resolveFromConfig(context.Background(), cfgNoHelpers, targetStr)
-		r2, err2 := kc.resolveFromConfig(context.Background(), cfgNoHelpers, targetStr)
+		r1, err1 := kc.resolveFromConfig(context.Background(), cfgNoHelpers, "fuzz", targetStr)
+		r2, err2 := kc.resolveFromConfig(context.Background(), cfgNoHelpers, "fuzz", targetStr)
 		if (err1 == nil) != (err2 == nil) {
 			t.Fatalf("resolveFromConfig error non-determinism: %v vs %v", err1, err2)
 		}

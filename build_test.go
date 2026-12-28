@@ -689,12 +689,13 @@ func TestBuildIndexFullConfigOverridesSymlinksAndBaseInheritance(t *testing.T) {
 		}
 
 		// ForbidSymlinks=true rejects even safe in-rootfs symlinks.
+		var forbidBE *BuildError
 		if _, err := BuildIndex(context.Background(), BuildSpec{
 			Platforms: map[Platform]PlatformSpec{
 				{OS: "linux", Architecture: "amd64"}: {Layers: []LayerSource{{Dir: appLayerDir, ForbidSymlinks: true}}},
 			},
-		}); err == nil || !strings.Contains(err.Error(), "ForbidSymlinks") {
-			t.Fatalf("ForbidSymlinks=true = %v, want ForbidSymlinks error", err)
+		}); errors.Is(err, ErrBuildSpec) || !errors.As(err, &forbidBE) || forbidBE.Kind != BuildSymlink || forbidBE.LayerIndex != 0 {
+			t.Fatalf("ForbidSymlinks=true = %v (%+v), want operational BuildSymlink", err, forbidBE)
 		}
 
 		// Root-escaping symlinks (both relative and absolute /../) are rejected!
@@ -715,12 +716,14 @@ func TestBuildIndexFullConfigOverridesSymlinksAndBaseInheritance(t *testing.T) {
 			if err := os.Symlink(badTarget, linkLoc); err != nil {
 				t.Fatal(err)
 			}
+			var escBE *BuildError
+			var escAE *ArtifactError
 			if _, err := BuildIndex(context.Background(), BuildSpec{
 				Platforms: map[Platform]PlatformSpec{
 					{OS: "linux", Architecture: "amd64"}: {Layers: []LayerSource{{Dir: badSymDir}}},
 				},
-			}); err == nil || !strings.Contains(err.Error(), "escapes container root") {
-				t.Fatalf("case %s (%q) = %v, want escapes container root error", name, badTarget, err)
+			}); errors.Is(err, ErrBuildSpec) || !errors.As(err, &escBE) || escBE.Kind != BuildSymlink || !errors.As(err, &escAE) || escAE.Kind != ArtifactPathTraversal {
+				t.Fatalf("case %s (%q) = %v (%+v), want operational BuildSymlink wrapping ArtifactPathTraversal", name, badTarget, err, escBE)
 			}
 		}
 	}
@@ -750,12 +753,13 @@ func TestBuildIndexFullConfigOverridesSymlinksAndBaseInheritance(t *testing.T) {
 	caseDir := filepath.Join(scratch, "case-collision")
 	writeTree(t, caseDir, map[string]string{"app/ReadMe": "A", "app/readme": "B"}, 0o644, time.Unix(0, 0))
 	if entries, err := os.ReadDir(filepath.Join(caseDir, "app")); err == nil && len(entries) == 2 {
+		var caseBE *BuildError
 		if _, err := BuildIndex(context.Background(), BuildSpec{
 			Platforms: map[Platform]PlatformSpec{
 				{OS: "linux", Architecture: "amd64"}: {Layers: []LayerSource{{Dir: caseDir}}},
 			},
-		}); err == nil || !strings.Contains(err.Error(), "case-colliding") {
-			t.Fatalf("default case collision = %v, want case-colliding rejection", err)
+		}); errors.Is(err, ErrBuildSpec) || !errors.As(err, &caseBE) || caseBE.Kind != BuildCaseCollision || caseBE.LayerIndex != 0 {
+			t.Fatalf("default case collision = %v (%+v), want operational BuildCaseCollision", err, caseBE)
 		}
 		if _, err := BuildIndex(context.Background(), BuildSpec{
 			Platforms: map[Platform]PlatformSpec{
@@ -1395,6 +1399,10 @@ type tamperedManifestImage struct {
 	v1.Image
 	mutateManifest func(*v1.Manifest)
 	rawOverride    []byte
+	rawManErr      error
+	rawCfgErr      error
+	layersOverride []v1.Layer
+	layersErr      error
 }
 
 func (t tamperedManifestImage) Manifest() (*v1.Manifest, error) {
@@ -1410,6 +1418,9 @@ func (t tamperedManifestImage) Manifest() (*v1.Manifest, error) {
 }
 
 func (t tamperedManifestImage) RawManifest() ([]byte, error) {
+	if t.rawManErr != nil {
+		return nil, t.rawManErr
+	}
 	if t.rawOverride != nil {
 		return t.rawOverride, nil
 	}
@@ -1418,6 +1429,23 @@ func (t tamperedManifestImage) RawManifest() ([]byte, error) {
 		return nil, err
 	}
 	return json.Marshal(m)
+}
+
+func (t tamperedManifestImage) RawConfigFile() ([]byte, error) {
+	if t.rawCfgErr != nil {
+		return nil, t.rawCfgErr
+	}
+	return t.Image.RawConfigFile()
+}
+
+func (t tamperedManifestImage) Layers() ([]v1.Layer, error) {
+	if t.layersErr != nil {
+		return nil, t.layersErr
+	}
+	if t.layersOverride != nil {
+		return t.layersOverride, nil
+	}
+	return t.Image.Layers()
 }
 
 func (t tamperedManifestImage) Digest() (v1.Hash, error) {
@@ -1437,8 +1465,11 @@ func (t tamperedManifestImage) Size() (int64, error) {
 }
 
 type staticIndex struct {
-	im     *v1.IndexManifest
-	images map[v1.Hash]v1.Image
+	im       *v1.IndexManifest
+	images   map[v1.Hash]v1.Image
+	rawBytes []byte
+	rawErr   error
+	imageErr error
 }
 
 func (s staticIndex) MediaType() (types.MediaType, error) {
@@ -1448,7 +1479,15 @@ func (s staticIndex) MediaType() (types.MediaType, error) {
 	return types.OCIImageIndex, nil
 }
 func (s staticIndex) IndexManifest() (*v1.IndexManifest, error) { return s.im, nil }
-func (s staticIndex) RawManifest() ([]byte, error)              { return json.Marshal(s.im) }
+func (s staticIndex) RawManifest() ([]byte, error) {
+	if s.rawErr != nil {
+		return nil, s.rawErr
+	}
+	if s.rawBytes != nil {
+		return s.rawBytes, nil
+	}
+	return json.Marshal(s.im)
+}
 func (s staticIndex) Size() (int64, error) {
 	raw, err := s.RawManifest()
 	if err != nil {
@@ -1464,6 +1503,9 @@ func (s staticIndex) Digest() (v1.Hash, error) {
 	return sha256HashOf(raw), nil
 }
 func (s staticIndex) Image(h v1.Hash) (v1.Image, error) {
+	if s.imageErr != nil {
+		return nil, s.imageErr
+	}
 	if img, ok := s.images[h]; ok {
 		return img, nil
 	}
@@ -2023,6 +2065,232 @@ func TestBuildIndexDeterministicPlatformKeyValidation(t *testing.T) {
 		var pe *PlatformError
 		if !errors.Is(err, ErrInvalidPlatform) || !errors.As(err, &pe) || pe.Kind != PlatformInvalid || pe.Requested != "linux/arm64/v8:1" {
 			t.Fatalf("iter %d: BuildIndex = %v (%+v), want PlatformInvalid(Requested=linux/arm64/v8:1)", iter, err, pe)
+		}
+	}
+}
+
+func TestBuildIndexRemainingSchemaAndLayerEmitters(t *testing.T) {
+	ctx := context.Background()
+	scratch := scratchtest.In(t, filepath.Join(".scratch", "ocifs-build-remaining-emitters"))
+	plat := Platform{OS: "linux", Architecture: "amd64"}
+
+	tree := filepath.Join(scratch, "tree")
+	if err := os.MkdirAll(filepath.Join(tree, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tree, "a"), []byte("payload"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tree, "bin", "app"), []byte("ok"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	validBase, err := BuildIndex(ctx, BuildSpec{
+		Platforms: map[Platform]PlatformSpec{
+			plat: {Layers: []LayerSource{{Dir: tree}}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	baseImg := testPlatformImage(t, v1.Platform{OS: "linux", Architecture: "amd64"}, "bin/base", "ok")
+	baseCF, err := baseImg.ConfigFile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseCF = baseCF.DeepCopy()
+	baseCF.Config.Entrypoint = []string{"/bin/\x00bad"}
+	badEntryImg, err := mutate.ConfigFile(baseImg, baseCF)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badEntryChildDig, err := badEntryImg.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	badEntryChildSize, err := badEntryImg.Size()
+	if err != nil {
+		t.Fatal(err)
+	}
+	badEntryII := staticIndex{
+		im: &v1.IndexManifest{
+			SchemaVersion: 2,
+			MediaType:     types.OCIImageIndex,
+			Manifests: []v1.Descriptor{{
+				MediaType: types.OCIManifestSchema1,
+				Size:      badEntryChildSize,
+				Digest:    badEntryChildDig,
+				Platform:  &v1.Platform{OS: "linux", Architecture: "amd64"},
+			}},
+		},
+		images: map[v1.Hash]v1.Image{badEntryChildDig: badEntryImg},
+	}
+	badEntryTop, _ := badEntryII.Digest()
+	badEntryBaseIdx := &Index{idx: badEntryII, digest: oci.FromV1Hash(badEntryTop)}
+
+	posUID := 1000
+	negGID := -1
+	permMode := fs.FileMode(0o755)
+
+	schemaCases := []struct {
+		name     string
+		spec     BuildSpec
+		wantKind BuildErrorKind
+		wantSpec bool
+	}{
+		{
+			name: "mutually_exclusive_base_ref_and_base_index",
+			spec: BuildSpec{
+				Platforms: map[Platform]PlatformSpec{
+					plat: {
+						Base: BaseSource{
+							Ref:   "ghcr.io/org/base@" + validBase.Digest().String(),
+							Index: validBase,
+						},
+					},
+				},
+			},
+			wantKind: BuildInvalidBaseSpec,
+			wantSpec: true,
+		},
+		{
+			name: "invalid_inherited_base_entrypoint",
+			spec: BuildSpec{
+				Platforms: map[Platform]PlatformSpec{
+					plat: {
+						Base:   BaseSource{Index: badEntryBaseIdx},
+						Layers: []LayerSource{{Dir: tree}},
+					},
+				},
+			},
+			wantKind: BuildBaseArtifactInvalid,
+			wantSpec: false,
+		},
+		{
+			name: "require_entrypoint_in_layers_with_relative_entrypoint",
+			spec: BuildSpec{
+				Config: ImageConfig{
+					Entrypoint:                []string{"bin/app"},
+					RequireEntrypointInLayers: true,
+				},
+				Platforms: map[Platform]PlatformSpec{
+					plat: {Layers: []LayerSource{{Dir: tree}}},
+				},
+			},
+			wantKind: BuildInvalidConfig,
+			wantSpec: true,
+		},
+		{
+			name: "negative_default_uid",
+			spec: BuildSpec{
+				Platforms: map[Platform]PlatformSpec{
+					plat: {Layers: []LayerSource{{Dir: tree, UID: -1}}},
+				},
+			},
+			wantKind: BuildInvalidLayerSpec,
+			wantSpec: true,
+		},
+		{
+			name: "negative_default_gid",
+			spec: BuildSpec{
+				Platforms: map[Platform]PlatformSpec{
+					plat: {Layers: []LayerSource{{Dir: tree, GID: -1}}},
+				},
+			},
+			wantKind: BuildInvalidLayerSpec,
+			wantSpec: true,
+		},
+		{
+			name: "duplicate_override_path",
+			spec: BuildSpec{
+				Platforms: map[Platform]PlatformSpec{
+					plat: {
+						Layers: []LayerSource{{
+							Dir: tree,
+							Overrides: map[string]EntryOverride{
+								"/a": {UID: &posUID},
+								"a":  {UID: &posUID},
+							},
+						}},
+					},
+				},
+			},
+			wantKind: BuildInvalidLayerSpec,
+			wantSpec: true,
+		},
+		{
+			name: "negative_override_gid",
+			spec: BuildSpec{
+				Platforms: map[Platform]PlatformSpec{
+					plat: {
+						Layers: []LayerSource{{
+							Dir: tree,
+							Overrides: map[string]EntryOverride{
+								"/a": {GID: &negGID},
+							},
+						}},
+					},
+				},
+			},
+			wantKind: BuildInvalidLayerSpec,
+			wantSpec: true,
+		},
+	}
+
+	for _, tc := range schemaCases {
+		_, bErr := BuildIndex(ctx, tc.spec)
+		var be *BuildError
+		if !errors.As(bErr, &be) || be.Kind != tc.wantKind {
+			t.Fatalf("%s: BuildIndex = %v (%+v), want Kind=%v", tc.name, bErr, be, tc.wantKind)
+		}
+		if got := errors.Is(bErr, ErrBuildSpec); got != tc.wantSpec {
+			t.Fatalf("%s: Is(ErrBuildSpec) = %v, want %v (%v)", tc.name, got, tc.wantSpec, bErr)
+		}
+	}
+
+	if runtime.GOOS != "windows" {
+		symTree := filepath.Join(scratch, "sym-tree")
+		if err := os.MkdirAll(symTree, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(symTree, "target"), []byte("ok"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("target", filepath.Join(symTree, "link")); err != nil {
+			t.Fatal(err)
+		}
+		_, symErr := BuildIndex(ctx, BuildSpec{
+			Platforms: map[Platform]PlatformSpec{
+				plat: {
+					Layers: []LayerSource{{
+						Dir: symTree,
+						Overrides: map[string]EntryOverride{
+							"/link": {Mode: &permMode},
+						},
+					}},
+				},
+			},
+		})
+		var symBE *BuildError
+		if !errors.As(symErr, &symBE) || symBE.Kind != BuildSymlink || symBE.Path != "/link" || errors.Is(symErr, ErrBuildSpec) {
+			t.Fatalf("mode override on symlink = %v (%+v), want BuildSymlink(/link)", symErr, symBE)
+		}
+	}
+
+	fifoTree := filepath.Join(scratch, "fifo-tree")
+	if err := os.MkdirAll(fifoTree, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if makeTestFIFO(t, filepath.Join(fifoTree, "named.pipe")) {
+		_, fifoErr := BuildIndex(ctx, BuildSpec{
+			Platforms: map[Platform]PlatformSpec{
+				plat: {Layers: []LayerSource{{Dir: fifoTree}}},
+			},
+		})
+		var fifoBE *BuildError
+		if !errors.As(fifoErr, &fifoBE) || fifoBE.Kind != BuildLayerWalk || fifoBE.Path != "named.pipe" || errors.Is(fifoErr, ErrBuildSpec) {
+			t.Fatalf("FIFO in layer dir = %v (%+v), want BuildLayerWalk(named.pipe)", fifoErr, fifoBE)
 		}
 	}
 }

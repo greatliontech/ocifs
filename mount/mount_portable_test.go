@@ -56,11 +56,11 @@ func TestReportTypesNameable(t *testing.T) {
 }
 
 func TestMountAndReportValidationGuards(t *testing.T) {
-	if _, err := Mount(nil, "registry.invalid/x:v1"); err == nil || !strings.Contains(err.Error(), "nil OCIFS store") {
-		t.Fatalf("Mount(nil, ...) = %v, want nil OCIFS store error", err)
+	if _, err := Mount(nil, "registry.invalid/x:v1"); !errors.Is(err, ErrNilStore) {
+		t.Fatalf("Mount(nil, ...) = %v, want ErrNilStore", err)
 	}
-	if _, _, err := ReportOf(nil, "id"); err == nil || !strings.Contains(err.Error(), "nil OCIFS store") {
-		t.Fatalf("ReportOf(nil, ...) = %v, want nil OCIFS store error", err)
+	if _, _, err := ReportOf(nil, "id"); !errors.Is(err, ErrNilStore) {
+		t.Fatalf("ReportOf(nil, ...) = %v, want ErrNilStore", err)
 	}
 
 	scratch := scratchtest.In(t, filepath.Join(".scratch", "mount-portable"))
@@ -70,11 +70,11 @@ func TestMountAndReportValidationGuards(t *testing.T) {
 	}
 	t.Cleanup(func() { ofs.Close() })
 
-	if _, err := Mount(ofs, "registry.invalid/x:v1", nil, WithUpperDir("a"), WithNamedUpper("b")); err == nil || !strings.Contains(err.Error(), "takes at most one upper") {
-		t.Fatalf("Mount with both WithUpperDir and WithNamedUpper = %v, want upper-conflict error", err)
+	if _, err := Mount(ofs, "registry.invalid/x:v1", nil, WithUpperDir("a"), WithNamedUpper("b")); !errors.Is(err, ErrMultipleUppers) {
+		t.Fatalf("Mount with both WithUpperDir and WithNamedUpper = %v, want ErrMultipleUppers", err)
 	}
-	if _, err := Mount(ofs, "registry.invalid/x:v1", nil, WithContext(nil)); err == nil || strings.Contains(err.Error(), "takes at most one upper") {
-		t.Fatalf("Mount of absent image under PullNever = %v, want acquisition failure", err)
+	if _, err := Mount(ofs, "registry.invalid/x:v1", nil, WithContext(nil)); !errors.Is(err, ocifs.ErrPolicyNever) || errors.Is(err, ErrMultipleUppers) {
+		t.Fatalf("Mount of absent image under PullNever = %v, want ocifs.ErrPolicyNever", err)
 	}
 
 	// Verify ClaimUpper rejects path traversal before creating any lock files.
@@ -124,8 +124,8 @@ func TestMountAndReportValidationGuards(t *testing.T) {
 
 	escaped := filepath.Join(scratch, "escaped-upper-lock")
 	for _, bad := range []string{"a/../forged", "a/../ingest", "a/../../escaped-upper-lock", "..", `a\b`} {
-		if _, err := Mount(liveOfs, refStr, WithNamedUpper(bad)); err == nil || !strings.Contains(err.Error(), "not a single path element") {
-			t.Fatalf("Mount WithNamedUpper(%q) = %v, want single-path-element error", bad, err)
+		if _, err := Mount(liveOfs, refStr, WithNamedUpper(bad)); !errors.Is(err, ErrInvalidUpperName) {
+			t.Fatalf("Mount WithNamedUpper(%q) = %v, want ErrInvalidUpperName", bad, err)
 		}
 	}
 	ents, err := os.ReadDir(filepath.Join(liveWork, "locks"))
@@ -151,11 +151,13 @@ type fakeMountServer struct {
 	once           sync.Once
 }
 
+const errFakeDeviceBusy Error = "device busy"
+
 func (f *fakeMountServer) Wait() { <-f.done }
 func (f *fakeMountServer) Unmount() error {
 	f.unmountCalls.Add(1)
 	if f.failOnce.CompareAndSwap(true, false) {
-		return errors.New("device busy")
+		return errFakeDeviceBusy
 	}
 	f.once.Do(func() { close(f.done) })
 	if f.unmountStarted != nil {
@@ -277,8 +279,8 @@ func TestImageMountWaitAndUnmountSynchronization(t *testing.T) {
 	srv3 := &fakeMountServer{done: make(chan struct{})}
 	srv3.failOnce.Store(true)
 	im3 := &ImageMount{st: st, id: id3, server: srv3, claim: claim3}
-	if err := im3.Unmount(); err == nil || !strings.Contains(err.Error(), "device busy") {
-		t.Fatalf("busy Unmount = %v, want device busy error", err)
+	if err := im3.Unmount(); !errors.Is(err, errFakeDeviceBusy) {
+		t.Fatalf("busy Unmount = %v, want errFakeDeviceBusy", err)
 	}
 	if _, err := st.MountRecord(t.Context(), id3); err != nil {
 		t.Fatalf("MountRecord lost after busy Unmount failure: %v", err)

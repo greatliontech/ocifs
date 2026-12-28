@@ -73,6 +73,12 @@ type CollectOpts struct {
 
 // Collect runs one full collection pass.
 func (s *Store) Collect(ctx context.Context, opts CollectOpts) (*GCResult, error) {
+	if s == nil || s.bk == nil {
+		return nil, ErrNilStore
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	res := &GCResult{}
 
 	// The sweep is itself an operation, and it runs under the
@@ -211,7 +217,7 @@ func (s *Store) Collect(ctx context.Context, opts CollectOpts) (*GCResult, error
 	}
 	if len(succeededKeys)+len(failedKeys)+len(layerIdxItems) > 0 {
 		cleanCtx := context.WithoutCancel(ctx)
-		if uerr := s.bk.db.Update(cleanCtx, func(tx *pando.Tx) error {
+		if uerr := s.bk.update(cleanCtx, func(tx *pando.Tx) error {
 			gcks, err := tx.Tree(ksGC)
 			if err != nil {
 				return err
@@ -411,7 +417,7 @@ func (s *Store) rootSet(ctx context.Context) ([]oci.Digest, []string, error) {
 		mountRows []markedMount
 		opRows    []markedOp
 	)
-	err := viewContext(ctx, s.bk.db, func(rtx *pando.Tx) error {
+	err := s.bk.view(ctx, func(rtx *pando.Tx) error {
 		var err error
 		roots, mountRows, opRows, err = snapshotRootRows(rtx)
 		return err
@@ -449,11 +455,8 @@ func digestFromKey(k []byte) (oci.Digest, bool) {
 // what cannot be enumerated cannot mark, and self-heal territory
 // stays collectable only when unrooted.
 func (s *Store) reachableFrom(ctx context.Context, roots []oci.Digest) (map[string]bool, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
 	var out map[string]bool
-	err := s.bk.db.View(func(rtx *pando.Tx) error {
+	err := s.bk.view(ctx, func(rtx *pando.Tx) error {
 		out = s.reachableFromTx(rtx, roots)
 		return nil
 	})
@@ -584,7 +587,7 @@ func (s *Store) unreachableItems(ctx context.Context, reachable map[string]bool)
 		items = append(items, gcItem{tier: "path", path: p})
 	}
 	// layeridx rows.
-	err = viewContext(ctx, s.bk.db, func(rtx *pando.Tx) error {
+	err = s.bk.view(ctx, func(rtx *pando.Tx) error {
 		ks, err := rtx.Tree(ksLayerIdx)
 		if err != nil {
 			return err
@@ -749,7 +752,7 @@ func (s *Store) tempOwnedByLiveOp(ctx context.Context, p string) bool {
 		foreign bool
 	}
 	var rows []opTemps
-	verr := dbView(ctx, s.bk.db, func(rtx *pando.Tx) error {
+	verr := dbView(ctx, s.bk, func(rtx *pando.Tx) error {
 		ks, err := rtx.Tree(ksOps)
 		if err != nil {
 			return err
@@ -858,7 +861,7 @@ func (s *Store) applyGrace(ctx context.Context, candidates []gcItem, grace time.
 	}
 	now := time.Now().Unix()
 	var due []gcItem
-	err := s.bk.db.Update(ctx, func(tx *pando.Tx) error {
+	err := s.bk.update(ctx, func(tx *pando.Tx) error {
 		ks, err := tx.Tree(ksGC)
 		if err != nil {
 			return err
@@ -932,7 +935,7 @@ func (s *Store) condemn(ctx context.Context, sweepOp string, due []gcItem) ([]gc
 	var out []gcItem
 	var deferredPaths []string
 	var foreign []string
-	err := s.bk.db.Update(ctx, func(tx *pando.Tx) error {
+	err := s.bk.update(ctx, func(tx *pando.Tx) error {
 		out = nil
 		deferredPaths = nil
 		foreign = nil
@@ -1193,14 +1196,14 @@ var removeOpTemp = forceRemoveTree
 // dbView is the read-transaction entry every liveness-adjacent
 // verdict read goes through — a variable only so the
 // undecided-read arms (a failed read must never become a
-// destruction verdict) are testable on a healthy database. When db is
+// destruction verdict) are testable on a healthy database. When bk is
 // nil, fn runs directly over an outer write transaction already in
 // hand. Never reassigned outside tests.
-var dbView = func(ctx context.Context, db *pando.DB, fn func(*pando.Tx) error) error {
-	if db == nil {
+var dbView = func(ctx context.Context, bk *bookkeeping, fn func(*pando.Tx) error) error {
+	if bk == nil {
 		return fn(nil)
 	}
-	return viewContext(ctx, db, fn)
+	return bk.view(ctx, fn)
 }
 
 // ReclaimDeadMounts reclaims dead mounts' rows, state directories,
@@ -1215,8 +1218,14 @@ var dbView = func(ctx context.Context, db *pando.DB, fn func(*pando.Tx) error) e
 // remount of the id meets the held lock and refuses as in-use.
 // Returns the reclaimed ids.
 func (s *Store) ReclaimDeadMounts(ctx context.Context) ([]string, error) {
+	if s == nil || s.bk == nil {
+		return nil, ErrNilStore
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var candidates []string
-	err := viewContext(ctx, s.bk.db, func(rtx *pando.Tx) error {
+	err := s.bk.view(ctx, func(rtx *pando.Tx) error {
 		ks, err := rtx.Tree(ksMounts)
 		if err != nil {
 			return err
@@ -1269,7 +1278,7 @@ func (s *Store) reclaimDeadOps(ctx context.Context, res *GCResult) error {
 		foreign bool
 	}
 	var rows []opRow
-	err := viewContext(ctx, s.bk.db, func(rtx *pando.Tx) error {
+	err := s.bk.view(ctx, func(rtx *pando.Tx) error {
 		ks, err := rtx.Tree(ksOps)
 		if err != nil {
 			return err
@@ -1315,7 +1324,7 @@ func (s *Store) reclaimDeadOps(ctx context.Context, res *GCResult) error {
 			l.Close()
 			continue
 		}
-		err := s.bk.db.Update(ctx, func(tx *pando.Tx) error {
+		err := s.bk.update(ctx, func(tx *pando.Tx) error {
 			ks, err := tx.Tree(ksOps)
 			if err != nil {
 				return err
@@ -1336,6 +1345,12 @@ func (s *Store) reclaimDeadOps(ctx context.Context, res *GCResult) error {
 // dead mount and ops rows, stranded lock files, unowned in-store op
 // temporaries — no reachability mark, no grace.
 func (s *Store) DebrisSweep(ctx context.Context) (*GCResult, error) {
+	if s == nil || s.bk == nil {
+		return nil, ErrNilStore
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	res := &GCResult{}
 	reclaimed, err := s.ReclaimDeadMounts(ctx)
 	if err != nil {
@@ -1364,8 +1379,11 @@ func (s *Store) DebrisSweep(ctx context.Context) (*GCResult, error) {
 // transition's own outcome must not depend on collection, and the
 // garbage stays for the next pass.
 func (s *Store) AutoCollect(ctx context.Context) {
-	if !s.autoGC {
+	if s == nil || !s.autoGC {
 		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	_, _ = s.Collect(context.WithoutCancel(ctx), CollectOpts{Grace: s.gcGrace})
 }
@@ -1418,7 +1436,7 @@ func (s *Store) gcRowHygiene(ctx context.Context, candidates []gcItem) error {
 	for _, c := range candidates {
 		cand[c.key()] = true
 	}
-	return s.bk.db.Update(ctx, func(tx *pando.Tx) error {
+	return s.bk.update(ctx, func(tx *pando.Tx) error {
 		ks, err := tx.Tree(ksGC)
 		if err != nil {
 			return err

@@ -8,7 +8,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"io/fs"
 	"maps"
@@ -168,7 +167,7 @@ func (i *Index) Platforms() []PlatformImage {
 // REQ-api-build, REQ-api-layout).
 func (i *Index) ConfigFile(digest Digest) (*ConfigFile, error) {
 	if i == nil || i.idx == nil {
-		return nil, errors.New("ocifs: nil Index")
+		return nil, ErrNilIndex
 	}
 	if !digest.Valid() {
 		return nil, oci.NewReferenceError(RefInvalidDigest, digest.String(), "")
@@ -181,15 +180,15 @@ func (i *Index) ConfigFile(digest Digest) (*ConfigFile, error) {
 		}
 	}
 	if !found {
-		return nil, fmt.Errorf("ocifs: manifest %s not found in index %s", digest, i.digest)
+		return nil, store.NewArtifactError(ArtifactInvalidManifest, "", digest, Digest{}, 0, nil, "manifest not found in index")
 	}
 	img, err := i.idx.Image(oci.ToV1Hash(digest))
 	if err != nil {
-		return nil, err
+		return nil, store.WrapArtifactCause(ArtifactInvalidManifest, "", digest, err)
 	}
 	vcfg, err := img.ConfigFile()
 	if err != nil {
-		return nil, err
+		return nil, store.WrapArtifactCause(ArtifactInvalidConfig, "", digest, err)
 	}
 	return oci.FromV1ConfigFile(vcfg), nil
 }
@@ -256,16 +255,16 @@ func BuildIndex(ctx context.Context, spec BuildSpec, opts ...BuildOption) (*Inde
 	}
 
 	if err := validateCompression(spec.Compression); err != nil {
-		return nil, fmt.Errorf("build: %w", err)
+		return nil, err
 	}
-	if err := validateStringMap("index annotation", spec.Annotations); err != nil {
-		return nil, fmt.Errorf("build: %w", err)
+	if detail, ok := validateStringMap("index annotation", spec.Annotations); !ok {
+		return nil, &BuildError{Kind: BuildInvalidConfig, LayerIndex: -1, detail: detail}
 	}
-	if err := validateImageConfig(&spec.Config); err != nil {
-		return nil, fmt.Errorf("build: config: %w", err)
+	if err := validateImageConfig(&spec.Config, Platform{}); err != nil {
+		return nil, err
 	}
 	if len(spec.Platforms) == 0 {
-		return nil, errors.New("build: at least one platform is required")
+		return nil, &BuildError{Kind: BuildEmptyPlatforms, LayerIndex: -1}
 	}
 
 	rawKeys := make([]Platform, 0, len(spec.Platforms))
@@ -278,7 +277,7 @@ func BuildIndex(ctx context.Context, spec BuildSpec, opts ...BuildOption) (*Inde
 	for _, p := range rawKeys {
 		pl, err := validateBuildPlatformKey(p)
 		if err != nil {
-			return nil, fmt.Errorf("build: platform %q: %w", p.String(), err)
+			return nil, err
 		}
 		parsedPlatforms[p] = pl
 	}
@@ -299,32 +298,36 @@ func BuildIndex(ctx context.Context, spec BuildSpec, opts ...BuildOption) (*Inde
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		keyStr := rawKey.String()
 		ps := spec.Platforms[rawKey]
 		pl := parsedPlatforms[rawKey]
-		if err := validateImageConfig(ps.Config); err != nil {
-			return nil, fmt.Errorf("build: platform %s config: %w", keyStr, err)
+		if err := validateImageConfig(ps.Config, rawKey); err != nil {
+			return nil, err
 		}
 		if ps.Base.Ref != "" && ps.Base.Index != nil {
-			return nil, fmt.Errorf("build: platform %s: Base.Ref and Base.Index are mutually exclusive", keyStr)
+			return nil, &BuildError{
+				Kind:       BuildInvalidBaseSpec,
+				Platform:   rawKey,
+				LayerIndex: -1,
+				detail:     "Base.Ref and Base.Index are mutually exclusive",
+			}
 		}
 
-		baseImg, baseCfg, descPl, hasBase, err := resolveBaseImage(&pl, ps.Base, remoteOpts)
+		baseImg, baseCfg, descPl, hasBase, err := resolveBaseImage(ctx, rawKey, &pl, ps.Base, remoteOpts)
 		if err != nil {
-			return nil, fmt.Errorf("build: platform %s: %w", keyStr, err)
+			return nil, err
 		}
 
-		effCfg, err := resolveEffectiveConfig(baseCfg, hasBase, spec.Config, ps.Config)
+		effCfg, err := resolveEffectiveConfig(rawKey, baseCfg, hasBase, spec.Config, ps.Config)
 		if err != nil {
-			return nil, fmt.Errorf("build: platform %s: %w", keyStr, err)
+			return nil, err
 		}
 
 		builtLayers := make([]v1.Layer, 0, len(ps.Layers))
 		foundEntrypointInAdded := false
 		for li, layerSrc := range ps.Layers {
-			res, err := packageCanonicalLayer(ctx, layerSrc, effCfg.autoExecEntrypoint, spec.Compression, layerCache)
+			res, err := packageCanonicalLayer(ctx, rawKey, li, layerSrc, effCfg.autoExecEntrypoint, spec.Compression, layerCache)
 			if err != nil {
-				return nil, fmt.Errorf("build: platform %s layer %d: %w", keyStr, li, err)
+				return nil, err
 			}
 			if res.foundAutoEntrypoint {
 				foundEntrypointInAdded = true
@@ -332,20 +335,31 @@ func BuildIndex(ctx context.Context, spec BuildSpec, opts ...BuildOption) (*Inde
 			builtLayers = append(builtLayers, res.layer)
 		}
 		if effCfg.requireEntrypointInLayers && !foundEntrypointInAdded {
-			return nil, fmt.Errorf("build: platform %s: entrypoint /%s names no regular file in added layers", keyStr, effCfg.autoExecEntrypoint)
+			return nil, &BuildError{
+				Kind:       BuildMissingRequiredPath,
+				Platform:   rawKey,
+				LayerIndex: -1,
+				Path:       "/" + effCfg.autoExecEntrypoint,
+				detail:     "entrypoint names no regular file in added layers",
+			}
 		}
 
-		img, err := finalizePlatformImage(baseImg, hasBase, descPl, &pl, builtLayers, effCfg)
-		if err != nil {
-			return nil, fmt.Errorf("build: platform %s: %w", keyStr, err)
-		}
-		d, err := img.Digest()
+		img, err := finalizePlatformImage(ctx, rawKey, baseImg, hasBase, descPl, &pl, builtLayers, effCfg)
 		if err != nil {
 			return nil, err
 		}
+		d, err := img.Digest()
+		if err != nil {
+			return nil, wrapBuildOperationalErr(ctx, BuildBaseArtifactInvalid, rawKey, -1, "", err)
+		}
 		canonKey := oci.FormatPlatform(pl.OS, pl.Architecture, pl.Variant)
 		if seenResolved[canonKey] {
-			return nil, fmt.Errorf("build: duplicate resolved platform %s", canonKey)
+			return nil, &BuildError{
+				Kind:       BuildBasePlatformMismatch,
+				Platform:   rawKey,
+				LayerIndex: -1,
+				detail:     "duplicate resolved platform " + canonKey,
+			}
 		}
 		seenResolved[canonKey] = true
 		assembled = append(assembled, assembledPlatform{
@@ -382,7 +396,7 @@ func BuildIndex(ctx context.Context, spec BuildSpec, opts ...BuildOption) (*Inde
 	}
 	topDigest, err := idx.Digest()
 	if err != nil {
-		return nil, err
+		return nil, wrapBuildOperationalErr(ctx, BuildBaseArtifactInvalid, Platform{}, -1, "", err)
 	}
 	return &Index{
 		idx:       idx,
@@ -391,12 +405,53 @@ func BuildIndex(ctx context.Context, spec BuildSpec, opts ...BuildOption) (*Inde
 	}, nil
 }
 
+func wrapBuildOperationalErr(ctx context.Context, kind BuildErrorKind, plat Platform, layerIdx int, p string, err error) error {
+	if err == nil {
+		return nil
+	}
+	if ctxErr := store.ContextErr(ctx, err); ctxErr != nil {
+		return ctxErr
+	}
+	if authErr, ok := store.ExtractAuthError(err); ok {
+		return authErr
+	}
+	var be *BuildError
+	if errors.As(err, &be) {
+		return be
+	}
+	var re *RegistryError
+	if errors.As(err, &re) {
+		return &BuildError{Kind: BuildBaseFetch, Platform: plat, LayerIndex: layerIdx, Path: p, Err: store.WrapRegistryErrorContext(ctx, err)}
+	}
+	var pe *PlatformError
+	if errors.As(err, &pe) {
+		return &BuildError{Kind: BuildBasePlatformMismatch, Platform: plat, LayerIndex: layerIdx, Path: p, Err: pe}
+	}
+	var ae *ArtifactError
+	if errors.As(err, &ae) {
+		return &BuildError{Kind: kind, Platform: plat, LayerIndex: layerIdx, Path: p, Err: ae}
+	}
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) {
+		return &BuildError{Kind: kind, Platform: plat, LayerIndex: layerIdx, Path: p, Err: pathErr}
+	}
+	var linkErr *os.LinkError
+	if errors.As(err, &linkErr) {
+		return &BuildError{Kind: kind, Platform: plat, LayerIndex: layerIdx, Path: p, Err: linkErr}
+	}
+	return &BuildError{Kind: kind, Platform: plat, LayerIndex: layerIdx, Path: p, detail: err.Error()}
+}
+
 func validateCompression(c Compression) error {
 	switch c {
 	case CompressionGzip, CompressionZstd, CompressionNone:
 		return nil
 	default:
-		return fmt.Errorf("unsupported compression %d", c)
+		return &BuildError{
+			Kind:       BuildInvalidCompression,
+			LayerIndex: -1,
+			detail:     "compression " + strconv.FormatUint(uint64(c), 10),
+		}
 	}
 }
 
@@ -415,145 +470,159 @@ func comparePlatform(a, b Platform) int {
 
 func validateBuildPlatformKey(p Platform) (v1.Platform, error) {
 	if p.OSVersion != "" || !oci.ValidPlatformToken(p.OS) || !oci.ValidPlatformToken(p.Architecture) || (p.Variant != "" && !oci.ValidPlatformToken(p.Variant)) {
-		return v1.Platform{}, &PlatformError{Kind: PlatformInvalid, Requested: p.String()}
+		return v1.Platform{}, &BuildError{
+			Kind:       BuildInvalidPlatform,
+			Platform:   p,
+			LayerIndex: -1,
+			Err:        &PlatformError{Kind: PlatformInvalid, Requested: p.String()},
+		}
 	}
 	return v1.Platform{OS: p.OS, Architecture: p.Architecture, Variant: p.Variant}, nil
 }
 
-func cleanContainerAbsPath(raw string) (string, error) {
+func cleanContainerAbsPath(raw string) (string, string, bool) {
 	if raw == "" || !strings.HasPrefix(raw, "/") {
-		return "", errors.New("must be an absolute slash path")
+		return "", "must be an absolute slash path", false
 	}
 	if strings.HasSuffix(raw, "/") {
-		return "", errors.New("must name a file, not a directory")
+		return "", "must name a file, not a directory", false
 	}
 	if strings.ContainsAny(raw, "\\\x00") {
-		return "", errors.New("contains invalid path character")
+		return "", "contains invalid path character", false
 	}
 	trimmed := strings.TrimPrefix(raw, "/")
 	if trimmed == "" {
-		return "", errors.New("must name a path inside the root")
+		return "", "must name a path inside the root", false
 	}
 	for seg := range strings.SplitSeq(trimmed, "/") {
 		if seg == "" || seg == "." || seg == ".." {
-			return "", errors.New("must be clean without empty, '.', or '..' segments")
+			return "", "must be clean without empty, '.', or '..' segments", false
 		}
 	}
-	return path.Clean(trimmed), nil
+	return path.Clean(trimmed), "", true
 }
 
-func cleanOverridePath(raw string) (string, error) {
+func cleanOverridePath(raw string) (string, string, bool) {
 	if raw == "" || raw == "/" {
-		return "", errors.New("must name a non-root path")
+		return "", "must name a non-root path", false
 	}
 	if strings.HasSuffix(raw, "/") {
-		return "", errors.New("must not end with '/'")
+		return "", "must not end with '/'", false
 	}
 	if strings.ContainsAny(raw, "\\\x00") {
-		return "", errors.New("contains invalid path character")
+		return "", "contains invalid path character", false
 	}
 	trimmed := strings.TrimPrefix(raw, "/")
 	if trimmed == "" {
-		return "", errors.New("must name a non-root path")
+		return "", "must name a non-root path", false
 	}
 	for seg := range strings.SplitSeq(trimmed, "/") {
 		if seg == "" || seg == "." || seg == ".." {
-			return "", errors.New("must be clean without empty, '.', or '..' segments")
+			return "", "must be clean without empty, '.', or '..' segments", false
 		}
 	}
-	return path.Clean(trimmed), nil
+	return path.Clean(trimmed), "", true
 }
 
-func validateStringMap(kind string, m map[string]string) error {
+func validateStringMap(kind string, m map[string]string) (string, bool) {
 	for k, v := range m {
 		if k == "" {
-			return fmt.Errorf("empty %s key", kind)
+			return "empty " + kind + " key", false
 		}
 		if strings.ContainsRune(k, '\x00') || strings.ContainsRune(v, '\x00') {
-			return fmt.Errorf("%s %q contains NUL byte", kind, k)
+			return kind + " " + strconv.Quote(k) + " contains NUL byte", false
 		}
 	}
-	return nil
+	return "", true
 }
 
-func validateExposedPort(ep string) error {
+func validateExposedPort(ep string) (string, bool) {
 	if ep == "" || strings.ContainsAny(ep, "\x00\r\n \t") {
-		return fmt.Errorf("invalid exposed port %q", ep)
+		return "invalid exposed port " + strconv.Quote(ep), false
 	}
 	portStr, proto, hasProto := strings.Cut(ep, "/")
 	portNum, err := strconv.Atoi(portStr)
 	if err != nil || portNum < 1 || portNum > 65535 || strconv.Itoa(portNum) != portStr {
-		return fmt.Errorf("invalid exposed port number in %q", ep)
+		return "invalid exposed port number in " + strconv.Quote(ep), false
 	}
 	if hasProto && !oci.ValidPlatformToken(proto) {
-		return fmt.Errorf("invalid exposed port protocol in %q", ep)
+		return "invalid exposed port protocol in " + strconv.Quote(ep), false
 	}
-	return nil
+	return "", true
 }
 
-func validateImageConfig(ic *ImageConfig) error {
+func validateImageConfig(ic *ImageConfig, plat Platform) error {
 	if ic == nil {
 		return nil
 	}
+	cfgErr := func(p, detail string) error {
+		return &BuildError{
+			Kind:       BuildInvalidConfig,
+			Platform:   plat,
+			LayerIndex: -1,
+			Path:       p,
+			detail:     detail,
+		}
+	}
 	if ic.ClearEntrypoint && len(ic.Entrypoint) > 0 {
-		return errors.New("ClearEntrypoint cannot be combined with Entrypoint")
+		return cfgErr("", "ClearEntrypoint cannot be combined with Entrypoint")
 	}
 	for i, arg := range ic.Entrypoint {
 		if strings.ContainsRune(arg, '\x00') {
-			return fmt.Errorf("entrypoint[%d] contains NUL byte", i)
+			return cfgErr("", "entrypoint["+strconv.Itoa(i)+"] contains NUL byte")
 		}
 	}
 	if len(ic.Entrypoint) > 0 {
 		if ic.Entrypoint[0] == "" {
-			return errors.New("entrypoint[0] cannot be empty")
+			return cfgErr("", "entrypoint[0] cannot be empty")
 		}
 		if strings.HasPrefix(ic.Entrypoint[0], "/") {
-			if _, err := cleanContainerAbsPath(ic.Entrypoint[0]); err != nil {
-				return fmt.Errorf("entrypoint %q: %w", ic.Entrypoint[0], err)
+			if _, detail, ok := cleanContainerAbsPath(ic.Entrypoint[0]); !ok {
+				return cfgErr(ic.Entrypoint[0], detail)
 			}
 		}
 	}
 	if ic.ClearCmd && len(ic.Cmd) > 0 {
-		return errors.New("ClearCmd cannot be combined with Cmd")
+		return cfgErr("", "ClearCmd cannot be combined with Cmd")
 	}
 	for i, arg := range ic.Cmd {
 		if strings.ContainsRune(arg, '\x00') {
-			return fmt.Errorf("cmd[%d] contains NUL byte", i)
+			return cfgErr("", "cmd["+strconv.Itoa(i)+"] contains NUL byte")
 		}
 	}
-	for _, e := range ic.Env {
+	for i, e := range ic.Env {
 		if strings.ContainsAny(e, "\x00\r\n") {
-			return fmt.Errorf("env %q contains NUL or newline", e)
+			return cfgErr("", "env["+strconv.Itoa(i)+"] contains NUL or newline")
 		}
 		k, _, ok := strings.Cut(e, "=")
 		if !ok || k == "" {
-			return fmt.Errorf("env %q must have non-empty KEY=VALUE form", e)
+			return cfgErr("", "env["+strconv.Itoa(i)+"] must have non-empty KEY=VALUE form")
 		}
 	}
 	if strings.ContainsAny(ic.User, "\x00\r\n") {
-		return errors.New("user contains NUL or newline")
+		return cfgErr("", "user contains NUL or newline")
 	}
 	if strings.ContainsAny(ic.WorkingDir, "\x00\r\n") {
-		return errors.New("workingDir contains NUL or newline")
+		return cfgErr("", "workingDir contains NUL or newline")
 	}
 	for _, ep := range ic.ExposedPorts {
-		if err := validateExposedPort(ep); err != nil {
-			return err
+		if detail, ok := validateExposedPort(ep); !ok {
+			return cfgErr(ep, detail)
 		}
 	}
 	for _, vol := range ic.Volumes {
 		if vol == "" || strings.ContainsAny(vol, "\x00\r\n") {
-			return fmt.Errorf("invalid volume %q", vol)
+			return cfgErr(vol, "invalid volume")
 		}
 	}
 	if strings.ContainsAny(ic.StopSignal, "\x00\r\n \t") {
-		return fmt.Errorf("invalid stopSignal %q", ic.StopSignal)
+		return cfgErr("", "invalid stopSignal "+strconv.Quote(ic.StopSignal))
 	}
-	if err := validateStringMap("label", ic.Labels); err != nil {
-		return err
+	if detail, ok := validateStringMap("label", ic.Labels); !ok {
+		return cfgErr("", detail)
 	}
-	if err := validateStringMap("annotation", ic.Annotations); err != nil {
-		return err
+	if detail, ok := validateStringMap("annotation", ic.Annotations); !ok {
+		return cfgErr("", detail)
 	}
 	return nil
 }
@@ -600,14 +669,16 @@ func mergeEnv(base, additions []string) []string {
 	return out
 }
 
-func resolveEffectiveConfig(baseCfg *v1.ConfigFile, hasBase bool, globalCfg ImageConfig, platCfg *ImageConfig) (effectivePlatformConfig, error) {
+func resolveEffectiveConfig(plat Platform, baseCfg *v1.ConfigFile, hasBase bool, globalCfg ImageConfig, platCfg *ImageConfig) (effectivePlatformConfig, error) {
 	mutatesEntrypoint := func(ic *ImageConfig) bool {
 		return ic != nil && (ic.ClearEntrypoint || len(ic.Entrypoint) > 0)
 	}
 	var out effectivePlatformConfig
+	inheritedEntrypoint := false
 	if hasBase && baseCfg != nil {
 		out.entrypoint = slices.Clone(baseCfg.Config.Entrypoint)
-		if !mutatesEntrypoint(&globalCfg) && !mutatesEntrypoint(platCfg) {
+		inheritedEntrypoint = !mutatesEntrypoint(&globalCfg) && !mutatesEntrypoint(platCfg)
+		if inheritedEntrypoint {
 			out.cmd = slices.Clone(baseCfg.Config.Cmd)
 		}
 		out.user = baseCfg.Config.User
@@ -687,136 +758,207 @@ func resolveEffectiveConfig(baseCfg *v1.ConfigFile, hasBase bool, globalCfg Imag
 
 	out.requireEntrypointInLayers = globalCfg.RequireEntrypointInLayers || (platCfg != nil && platCfg.RequireEntrypointInLayers)
 	if len(out.entrypoint) > 0 && strings.HasPrefix(out.entrypoint[0], "/") {
-		cleaned, err := cleanContainerAbsPath(out.entrypoint[0])
-		if err != nil {
-			return effectivePlatformConfig{}, fmt.Errorf("entrypoint %q: %w", out.entrypoint[0], err)
+		cleaned, detail, ok := cleanContainerAbsPath(out.entrypoint[0])
+		if !ok {
+			kind := BuildInvalidConfig
+			if inheritedEntrypoint {
+				kind = BuildBaseArtifactInvalid
+			}
+			return effectivePlatformConfig{}, &BuildError{
+				Kind:       kind,
+				Platform:   plat,
+				LayerIndex: -1,
+				Path:       out.entrypoint[0],
+				detail:     detail,
+			}
 		}
 		out.autoExecEntrypoint = cleaned
 	} else if out.requireEntrypointInLayers {
-		return effectivePlatformConfig{}, errors.New("RequireEntrypointInLayers requires an absolute slash Entrypoint[0]")
+		return effectivePlatformConfig{}, &BuildError{
+			Kind:       BuildInvalidConfig,
+			Platform:   plat,
+			LayerIndex: -1,
+			detail:     "RequireEntrypointInLayers requires an absolute slash Entrypoint[0]",
+		}
 	}
 	return out, nil
 }
 
-func resolveBaseImage(pl *v1.Platform, base BaseSource, remoteOpts []remote.Option) (v1.Image, *v1.ConfigFile, *v1.Platform, bool, error) {
+func resolveBaseImage(ctx context.Context, plat Platform, pl *v1.Platform, base BaseSource, remoteOpts []remote.Option) (v1.Image, *v1.ConfigFile, *v1.Platform, bool, error) {
 	if base.Ref == "" && base.Index == nil {
 		return empty.Image, nil, nil, false, nil
 	}
 	if base.Index != nil {
 		if base.Index.idx == nil {
-			return nil, nil, nil, false, errors.New("nil base Index")
+			return nil, nil, nil, false, &BuildError{
+				Kind:       BuildInvalidBaseSpec,
+				Platform:   plat,
+				LayerIndex: -1,
+				Err:        ErrNilIndex,
+			}
 		}
-		fetched, dp, err := selectFromImageIndex(base.Index.idx, pl)
+		basePath := base.Index.Digest().String()
+		fetched, dp, err := selectFromImageIndex(ctx, plat, basePath, base.Index.Digest(), base.Index.idx, pl)
 		if err != nil {
-			return nil, nil, nil, false, fmt.Errorf("local base index %s: %w", base.Index.Digest(), err)
+			return nil, nil, nil, false, err
 		}
-		baseCfg, err := resolveValidatedBaseConfig(fetched, dp, pl)
+		baseCfg, err := resolveValidatedBaseConfig(ctx, plat, basePath, fetched, dp, pl)
 		if err != nil {
-			return nil, nil, nil, false, fmt.Errorf("local base index %s: %w", base.Index.Digest(), err)
+			return nil, nil, nil, false, err
 		}
 		return fetched, baseCfg, dp, true, nil
 	}
 
-	parsedRef, err := oci.ParseRemoteDigestReference(base.Ref)
+	ref, err := oci.ParseRemoteGGCRDigest(base.Ref)
 	if err != nil {
-		return nil, nil, nil, false, fmt.Errorf("base %q must be an explicit digest reference: %w", base.Ref, err)
+		return nil, nil, nil, false, &BuildError{
+			Kind:       BuildInvalidBaseSpec,
+			Platform:   plat,
+			LayerIndex: -1,
+			Path:       base.Ref,
+			Err:        err,
+		}
 	}
-	ref, err := name.NewDigest(parsedRef.String(), name.StrictValidation)
+	algo, hex, _ := strings.Cut(ref.DigestStr(), ":")
+	fetched, dp, err := fetchRemoteBaseImage(ctx, plat, base.Ref, Digest{Algorithm: algo, Hex: hex}, ref, pl, remoteOpts)
 	if err != nil {
-		return nil, nil, nil, false, fmt.Errorf("base %q must be an explicit digest reference: %w", base.Ref, err)
+		return nil, nil, nil, false, err
 	}
-	fetched, dp, err := fetchRemoteBaseImage(ref, pl, remoteOpts)
+	baseCfg, err := resolveValidatedBaseConfig(ctx, plat, base.Ref, fetched, dp, pl)
 	if err != nil {
-		return nil, nil, nil, false, fmt.Errorf("base %s: %w", base.Ref, err)
-	}
-	baseCfg, err := resolveValidatedBaseConfig(fetched, dp, pl)
-	if err != nil {
-		return nil, nil, nil, false, fmt.Errorf("base %s: %w", base.Ref, err)
+		return nil, nil, nil, false, err
 	}
 	return fetched, baseCfg, dp, true, nil
 }
 
-func resolveValidatedBaseConfig(img v1.Image, descPlatform *v1.Platform, pl *v1.Platform) (*v1.ConfigFile, error) {
+func resolveValidatedBaseConfig(ctx context.Context, plat Platform, basePath string, img v1.Image, descPlatform *v1.Platform, pl *v1.Platform) (*v1.ConfigFile, error) {
 	rawMan, err := img.RawManifest()
 	if err != nil {
-		return nil, err
+		return nil, wrapBuildOperationalErr(ctx, BuildBaseArtifactInvalid, plat, -1, basePath, err)
 	}
 	if err := store.IsImageManifestBytes(rawMan); err != nil {
-		return nil, fmt.Errorf("base manifest: %w", err)
+		return nil, wrapBuildOperationalErr(ctx, BuildBaseArtifactInvalid, plat, -1, basePath, err)
 	}
 	baseCfg, err := img.ConfigFile()
 	if err != nil {
+		return nil, wrapBuildOperationalErr(ctx, BuildBaseArtifactInvalid, plat, -1, basePath, err)
+	}
+	if err := validateBaseImageManifest(ctx, plat, basePath, img, baseCfg); err != nil {
 		return nil, err
 	}
-	if err := validateBaseImageManifest(img, baseCfg); err != nil {
-		return nil, err
-	}
-	if err := checkBaseConfigMatchesPlatform(baseCfg, descPlatform, pl); err != nil {
+	if err := checkBaseConfigMatchesPlatform(plat, basePath, baseCfg, descPlatform, pl); err != nil {
 		return nil, err
 	}
 	return baseCfg, nil
 }
 
-func validateBaseImageManifest(img v1.Image, baseCfg *v1.ConfigFile) error {
+func validateBaseImageManifest(ctx context.Context, plat Platform, basePath string, img v1.Image, baseCfg *v1.ConfigFile) error {
+	invalid := func(detail string) error {
+		return &BuildError{
+			Kind:       BuildBaseArtifactInvalid,
+			Platform:   plat,
+			LayerIndex: -1,
+			Path:       basePath,
+			detail:     detail,
+		}
+	}
 	if baseCfg == nil {
-		return errors.New("nil base config")
+		return invalid("nil base config")
 	}
 	baseMan, err := img.Manifest()
 	if err != nil {
-		return err
+		return wrapBuildOperationalErr(ctx, BuildBaseArtifactInvalid, plat, -1, basePath, err)
 	}
 	if baseMan == nil {
-		return errors.New("nil base manifest")
+		return invalid("nil base manifest")
 	}
 	if !oci.FromV1Hash(baseMan.Config.Digest).Valid() {
-		return fmt.Errorf("base manifest config carries invalid digest %q", baseMan.Config.Digest)
+		return invalid("base manifest config carries invalid digest " + strconv.Quote(baseMan.Config.Digest.String()))
 	}
 	if baseMan.Config.Size < 0 {
-		return fmt.Errorf("base manifest config %s carries negative size %d", baseMan.Config.Digest, baseMan.Config.Size)
+		return invalid("base manifest config carries negative size " + strconv.FormatInt(baseMan.Config.Size, 10))
 	}
 	if len(baseMan.Layers) != len(baseCfg.RootFS.DiffIDs) {
-		return fmt.Errorf("base manifest has %d layers and %d rootfs diff_ids", len(baseMan.Layers), len(baseCfg.RootFS.DiffIDs))
+		return invalid("base manifest has " + strconv.Itoa(len(baseMan.Layers)) + " layers and " + strconv.Itoa(len(baseCfg.RootFS.DiffIDs)) + " rootfs diff_ids")
 	}
 	for i, ld := range baseMan.Layers {
 		if ld.MediaType.IsIndex() {
-			return fmt.Errorf("base manifest layer %d carries index mediaType %q", i, ld.MediaType)
+			return invalid("base manifest layer " + strconv.Itoa(i) + " carries index mediaType " + strconv.Quote(string(ld.MediaType)))
 		}
 		if !oci.FromV1Hash(ld.Digest).Valid() {
-			return fmt.Errorf("base manifest layer %d carries invalid digest %q", i, ld.Digest)
+			return invalid("base manifest layer " + strconv.Itoa(i) + " carries invalid digest " + strconv.Quote(ld.Digest.String()))
 		}
 		if ld.Size < 0 {
-			return fmt.Errorf("base manifest layer %d (%s) carries negative size %d", i, ld.Digest, ld.Size)
+			return invalid("base manifest layer " + strconv.Itoa(i) + " carries negative size " + strconv.FormatInt(ld.Size, 10))
 		}
 		if !oci.FromV1Hash(baseCfg.RootFS.DiffIDs[i]).Valid() {
-			return fmt.Errorf("base config layer %d carries invalid diff_id %q", i, baseCfg.RootFS.DiffIDs[i])
+			return invalid("base config layer " + strconv.Itoa(i) + " carries invalid diff_id " + strconv.Quote(baseCfg.RootFS.DiffIDs[i].String()))
 		}
 	}
 	return nil
 }
 
-func checkBaseConfigMatchesPlatform(baseCfg *v1.ConfigFile, descPlatform *v1.Platform, pl *v1.Platform) error {
+func checkBaseConfigMatchesPlatform(plat Platform, basePath string, baseCfg *v1.ConfigFile, descPlatform *v1.Platform, pl *v1.Platform) error {
+	wantStr := oci.FormatPlatform(pl.OS, pl.Architecture, pl.Variant)
 	if baseCfg.OS != pl.OS || baseCfg.Architecture != pl.Architecture {
-		return fmt.Errorf("base is %s/%s, want %s/%s", baseCfg.OS, baseCfg.Architecture, pl.OS, pl.Architecture)
+		have := oci.FormatPlatform(baseCfg.OS, baseCfg.Architecture, baseCfg.Variant)
+		var avail []string
+		if have != "" {
+			avail = []string{have}
+		}
+		return &BuildError{
+			Kind:       BuildBasePlatformMismatch,
+			Platform:   plat,
+			LayerIndex: -1,
+			Path:       basePath,
+			Err:        &PlatformError{Kind: PlatformMismatch, Requested: wantStr, Available: avail},
+		}
 	}
 	if baseCfg.Variant != "" && !oci.ValidPlatformToken(baseCfg.Variant) {
-		return fmt.Errorf("base config carries invalid variant %q", baseCfg.Variant)
+		return &BuildError{
+			Kind:       BuildBaseArtifactInvalid,
+			Platform:   plat,
+			LayerIndex: -1,
+			Path:       basePath,
+			detail:     "base config carries invalid variant " + strconv.Quote(baseCfg.Variant),
+		}
 	}
 	if descPlatform != nil && descPlatform.Variant != "" && !oci.ValidPlatformToken(descPlatform.Variant) {
-		return fmt.Errorf("base descriptor carries invalid variant %q", descPlatform.Variant)
+		return &BuildError{
+			Kind:       BuildBaseArtifactInvalid,
+			Platform:   plat,
+			LayerIndex: -1,
+			Path:       basePath,
+			detail:     "base descriptor carries invalid variant " + strconv.Quote(descPlatform.Variant),
+		}
 	}
 	if pl.Variant != "" && baseCfg.Variant != "" && baseCfg.Variant != pl.Variant {
-		return fmt.Errorf("base variant is %s, want %s", baseCfg.Variant, pl.Variant)
+		have := oci.FormatPlatform(baseCfg.OS, baseCfg.Architecture, baseCfg.Variant)
+		return &BuildError{
+			Kind:       BuildBasePlatformMismatch,
+			Platform:   plat,
+			LayerIndex: -1,
+			Path:       basePath,
+			Err:        &PlatformError{Kind: PlatformMismatch, Requested: wantStr, Available: []string{have}},
+		}
 	}
 	if pl.Variant != "" && descPlatform != nil && descPlatform.Variant != "" && descPlatform.Variant != pl.Variant {
-		return fmt.Errorf("base descriptor variant is %s, want %s", descPlatform.Variant, pl.Variant)
+		have := oci.FormatPlatform(descPlatform.OS, descPlatform.Architecture, descPlatform.Variant)
+		return &BuildError{
+			Kind:       BuildBasePlatformMismatch,
+			Platform:   plat,
+			LayerIndex: -1,
+			Path:       basePath,
+			Err:        &PlatformError{Kind: PlatformMismatch, Requested: wantStr, Available: []string{have}},
+		}
 	}
 	return nil
 }
 
-func selectFromImageIndex(idx v1.ImageIndex, pl *v1.Platform) (v1.Image, *v1.Platform, error) {
+func selectFromImageIndex(ctx context.Context, plat Platform, basePath string, idxDigest Digest, idx v1.ImageIndex, pl *v1.Platform) (v1.Image, *v1.Platform, error) {
 	man, err := idx.IndexManifest()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, wrapBuildOperationalErr(ctx, BuildBaseArtifactInvalid, plat, -1, basePath, err)
 	}
 	type matched struct {
 		digest    v1.Hash
@@ -825,10 +967,12 @@ func selectFromImageIndex(idx v1.ImageIndex, pl *v1.Platform) (v1.Image, *v1.Pla
 		platform  *v1.Platform
 	}
 	var matches []matched
+	var allAvail []string
 	for _, m := range man.Manifests {
 		if m.Platform == nil {
 			continue
 		}
+		allAvail = append(allAvail, m.Platform.String())
 		if m.Platform.OS == pl.OS && m.Platform.Architecture == pl.Architecture && (pl.Variant == "" || m.Platform.Variant == pl.Variant) {
 			pCopy := *m.Platform
 			matches = append(matches, matched{
@@ -840,42 +984,79 @@ func selectFromImageIndex(idx v1.ImageIndex, pl *v1.Platform) (v1.Image, *v1.Pla
 		}
 	}
 	targetPlat := oci.FormatPlatform(pl.OS, pl.Architecture, pl.Variant)
-	if len(matches) != 1 {
-		return nil, nil, fmt.Errorf("index carries %d entries for %s, want 1", len(matches), targetPlat)
+	if len(matches) == 0 {
+		return nil, nil, &BuildError{
+			Kind:       BuildBasePlatformMismatch,
+			Platform:   plat,
+			LayerIndex: -1,
+			Path:       basePath,
+			Err:        &PlatformError{Kind: PlatformNotFound, Digest: idxDigest, Requested: targetPlat, Available: allAvail},
+		}
+	}
+	if len(matches) > 1 {
+		alts := make([]string, 0, len(matches))
+		for _, m := range matches {
+			alts = append(alts, m.platform.String())
+		}
+		return nil, nil, &BuildError{
+			Kind:       BuildBasePlatformMismatch,
+			Platform:   plat,
+			LayerIndex: -1,
+			Path:       basePath,
+			Err:        &PlatformError{Kind: PlatformAmbiguous, Digest: idxDigest, Requested: targetPlat, Available: alts},
+		}
 	}
 	if matches[0].mediaType.IsIndex() {
-		return nil, nil, fmt.Errorf("index entry %s for %s is a nested index", matches[0].digest, targetPlat)
+		return nil, nil, &BuildError{
+			Kind:       BuildBaseArtifactInvalid,
+			Platform:   plat,
+			LayerIndex: -1,
+			Path:       basePath,
+			Err:        store.NewArtifactError(ArtifactNestedIndex, "", oci.FromV1Hash(matches[0].digest), Digest{}, 0, nil, ""),
+		}
 	}
 	if !oci.FromV1Hash(matches[0].digest).Valid() {
-		return nil, nil, fmt.Errorf("index entry for %s has invalid digest %q", targetPlat, matches[0].digest)
+		return nil, nil, &BuildError{
+			Kind:       BuildBaseArtifactInvalid,
+			Platform:   plat,
+			LayerIndex: -1,
+			Path:       basePath,
+			detail:     "index entry for " + targetPlat + " has invalid digest " + strconv.Quote(matches[0].digest.String()),
+		}
 	}
 	if matches[0].size < 0 {
-		return nil, nil, fmt.Errorf("index entry %s for %s carries negative size %d", matches[0].digest, targetPlat, matches[0].size)
+		return nil, nil, &BuildError{
+			Kind:       BuildBaseArtifactInvalid,
+			Platform:   plat,
+			LayerIndex: -1,
+			Path:       basePath,
+			detail:     "index entry for " + targetPlat + " carries negative size " + strconv.FormatInt(matches[0].size, 10),
+		}
 	}
 	img, err := idx.Image(matches[0].digest)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, wrapBuildOperationalErr(ctx, BuildBaseArtifactInvalid, plat, -1, basePath, err)
 	}
 	return img, matches[0].platform, nil
 }
 
-func fetchRemoteBaseImage(ref name.Digest, pl *v1.Platform, opts []remote.Option) (v1.Image, *v1.Platform, error) {
+func fetchRemoteBaseImage(ctx context.Context, plat Platform, baseRef string, baseDigest Digest, ref name.Digest, pl *v1.Platform, opts []remote.Option) (v1.Image, *v1.Platform, error) {
 	desc, err := remote.Get(ref, opts...)
 	if err != nil {
-		return nil, nil, store.WrapRegistryError(err)
+		return nil, nil, wrapBuildOperationalErr(ctx, BuildBaseFetch, plat, -1, baseRef, store.WrapRegistryErrorContext(ctx, err))
 	}
 	if !desc.MediaType.IsIndex() {
 		img, err := desc.Image()
 		if err != nil {
-			return nil, nil, store.WrapRegistryError(err)
+			return nil, nil, wrapBuildOperationalErr(ctx, BuildBaseFetch, plat, -1, baseRef, store.WrapRegistryErrorContext(ctx, err))
 		}
-		return sanitizedRemoteImage{img}, desc.Platform, nil
+		return sanitizedRemoteImage{ctx: ctx, Image: img}, desc.Platform, nil
 	}
 	idx, err := desc.ImageIndex()
 	if err != nil {
-		return nil, nil, store.WrapRegistryError(err)
+		return nil, nil, wrapBuildOperationalErr(ctx, BuildBaseFetch, plat, -1, baseRef, store.WrapRegistryErrorContext(ctx, err))
 	}
-	return selectFromImageIndex(sanitizedRemoteIndex{idx: idx}, pl)
+	return selectFromImageIndex(ctx, plat, baseRef, baseDigest, sanitizedRemoteIndex{ctx: ctx, idx: idx}, pl)
 }
 
 // sanitizedRemoteIndex wraps a remote v1.ImageIndex so lazy
@@ -883,13 +1064,14 @@ func fetchRemoteBaseImage(ref name.Digest, pl *v1.Platform, opts []remote.Option
 // values while local platform-count mismatches remain non-registry
 // errors.
 type sanitizedRemoteIndex struct {
+	ctx context.Context
 	idx v1.ImageIndex
 }
 
 func (s sanitizedRemoteIndex) MediaType() (types.MediaType, error) {
 	mt, err := s.idx.MediaType()
 	if err != nil {
-		return "", store.WrapRegistryError(err)
+		return "", store.WrapRegistryErrorContext(s.ctx, err)
 	}
 	return mt, nil
 }
@@ -897,7 +1079,7 @@ func (s sanitizedRemoteIndex) MediaType() (types.MediaType, error) {
 func (s sanitizedRemoteIndex) Digest() (v1.Hash, error) {
 	h, err := s.idx.Digest()
 	if err != nil {
-		return v1.Hash{}, store.WrapRegistryError(err)
+		return v1.Hash{}, store.WrapRegistryErrorContext(s.ctx, err)
 	}
 	return h, nil
 }
@@ -905,7 +1087,7 @@ func (s sanitizedRemoteIndex) Digest() (v1.Hash, error) {
 func (s sanitizedRemoteIndex) Size() (int64, error) {
 	n, err := s.idx.Size()
 	if err != nil {
-		return 0, store.WrapRegistryError(err)
+		return 0, store.WrapRegistryErrorContext(s.ctx, err)
 	}
 	return n, nil
 }
@@ -913,7 +1095,7 @@ func (s sanitizedRemoteIndex) Size() (int64, error) {
 func (s sanitizedRemoteIndex) IndexManifest() (*v1.IndexManifest, error) {
 	im, err := s.idx.IndexManifest()
 	if err != nil {
-		return nil, store.WrapRegistryError(err)
+		return nil, store.WrapRegistryErrorContext(s.ctx, err)
 	}
 	return im, nil
 }
@@ -921,7 +1103,7 @@ func (s sanitizedRemoteIndex) IndexManifest() (*v1.IndexManifest, error) {
 func (s sanitizedRemoteIndex) RawManifest() ([]byte, error) {
 	b, err := s.idx.RawManifest()
 	if err != nil {
-		return nil, store.WrapRegistryError(err)
+		return nil, store.WrapRegistryErrorContext(s.ctx, err)
 	}
 	return b, nil
 }
@@ -929,30 +1111,31 @@ func (s sanitizedRemoteIndex) RawManifest() ([]byte, error) {
 func (s sanitizedRemoteIndex) Image(h v1.Hash) (v1.Image, error) {
 	img, err := s.idx.Image(h)
 	if err != nil {
-		return nil, store.WrapRegistryError(err)
+		return nil, store.WrapRegistryErrorContext(s.ctx, err)
 	}
-	return sanitizedRemoteImage{img}, nil
+	return sanitizedRemoteImage{ctx: s.ctx, Image: img}, nil
 }
 
 func (s sanitizedRemoteIndex) ImageIndex(h v1.Hash) (v1.ImageIndex, error) {
 	idx, err := s.idx.ImageIndex(h)
 	if err != nil {
-		return nil, store.WrapRegistryError(err)
+		return nil, store.WrapRegistryErrorContext(s.ctx, err)
 	}
-	return sanitizedRemoteIndex{idx: idx}, nil
+	return sanitizedRemoteIndex{ctx: s.ctx, idx: idx}, nil
 }
 
 // sanitizedRemoteImage wraps a remote v1.Image so lazy layer/manifest
 // fetches report failures as sanitized *RegistryError values while
 // preserving *remote.MountableLayer blob mounting on Registry.Push.
 type sanitizedRemoteImage struct {
+	ctx context.Context
 	v1.Image
 }
 
 func (s sanitizedRemoteImage) MediaType() (types.MediaType, error) {
 	mt, err := s.Image.MediaType()
 	if err != nil {
-		return "", store.WrapRegistryError(err)
+		return "", store.WrapRegistryErrorContext(s.ctx, err)
 	}
 	return mt, nil
 }
@@ -960,7 +1143,7 @@ func (s sanitizedRemoteImage) MediaType() (types.MediaType, error) {
 func (s sanitizedRemoteImage) Digest() (v1.Hash, error) {
 	h, err := s.Image.Digest()
 	if err != nil {
-		return v1.Hash{}, store.WrapRegistryError(err)
+		return v1.Hash{}, store.WrapRegistryErrorContext(s.ctx, err)
 	}
 	return h, nil
 }
@@ -968,7 +1151,7 @@ func (s sanitizedRemoteImage) Digest() (v1.Hash, error) {
 func (s sanitizedRemoteImage) Size() (int64, error) {
 	n, err := s.Image.Size()
 	if err != nil {
-		return 0, store.WrapRegistryError(err)
+		return 0, store.WrapRegistryErrorContext(s.ctx, err)
 	}
 	return n, nil
 }
@@ -976,7 +1159,7 @@ func (s sanitizedRemoteImage) Size() (int64, error) {
 func (s sanitizedRemoteImage) ConfigName() (v1.Hash, error) {
 	h, err := s.Image.ConfigName()
 	if err != nil {
-		return v1.Hash{}, store.WrapRegistryError(err)
+		return v1.Hash{}, store.WrapRegistryErrorContext(s.ctx, err)
 	}
 	return h, nil
 }
@@ -984,7 +1167,7 @@ func (s sanitizedRemoteImage) ConfigName() (v1.Hash, error) {
 func (s sanitizedRemoteImage) Manifest() (*v1.Manifest, error) {
 	m, err := s.Image.Manifest()
 	if err != nil {
-		return nil, store.WrapRegistryError(err)
+		return nil, store.WrapRegistryErrorContext(s.ctx, err)
 	}
 	return m, nil
 }
@@ -992,7 +1175,7 @@ func (s sanitizedRemoteImage) Manifest() (*v1.Manifest, error) {
 func (s sanitizedRemoteImage) RawManifest() ([]byte, error) {
 	b, err := s.Image.RawManifest()
 	if err != nil {
-		return nil, store.WrapRegistryError(err)
+		return nil, store.WrapRegistryErrorContext(s.ctx, err)
 	}
 	return b, nil
 }
@@ -1000,7 +1183,7 @@ func (s sanitizedRemoteImage) RawManifest() ([]byte, error) {
 func (s sanitizedRemoteImage) RawConfigFile() ([]byte, error) {
 	b, err := s.Image.RawConfigFile()
 	if err != nil {
-		return nil, store.WrapRegistryError(err)
+		return nil, store.WrapRegistryErrorContext(s.ctx, err)
 	}
 	return b, nil
 }
@@ -1008,7 +1191,7 @@ func (s sanitizedRemoteImage) RawConfigFile() ([]byte, error) {
 func (s sanitizedRemoteImage) ConfigFile() (*v1.ConfigFile, error) {
 	cf, err := s.Image.ConfigFile()
 	if err != nil {
-		return nil, store.WrapRegistryError(err)
+		return nil, store.WrapRegistryErrorContext(s.ctx, err)
 	}
 	return cf, nil
 }
@@ -1016,11 +1199,11 @@ func (s sanitizedRemoteImage) ConfigFile() (*v1.ConfigFile, error) {
 func (s sanitizedRemoteImage) Layers() ([]v1.Layer, error) {
 	ls, err := s.Image.Layers()
 	if err != nil {
-		return nil, store.WrapRegistryError(err)
+		return nil, store.WrapRegistryErrorContext(s.ctx, err)
 	}
 	out := make([]v1.Layer, len(ls))
 	for i, l := range ls {
-		out[i] = wrapRemoteLayer(l)
+		out[i] = wrapRemoteLayer(s.ctx, l)
 	}
 	return out, nil
 }
@@ -1028,65 +1211,68 @@ func (s sanitizedRemoteImage) Layers() ([]v1.Layer, error) {
 func (s sanitizedRemoteImage) LayerByDigest(h v1.Hash) (v1.Layer, error) {
 	l, err := s.Image.LayerByDigest(h)
 	if err != nil {
-		return nil, store.WrapRegistryError(err)
+		return nil, store.WrapRegistryErrorContext(s.ctx, err)
 	}
-	return wrapRemoteLayer(l), nil
+	return wrapRemoteLayer(s.ctx, l), nil
 }
 
 func (s sanitizedRemoteImage) LayerByDiffID(h v1.Hash) (v1.Layer, error) {
 	l, err := s.Image.LayerByDiffID(h)
 	if err != nil {
-		return nil, store.WrapRegistryError(err)
+		return nil, store.WrapRegistryErrorContext(s.ctx, err)
 	}
-	return wrapRemoteLayer(l), nil
+	return wrapRemoteLayer(s.ctx, l), nil
 }
 
-func wrapRemoteLayer(l v1.Layer) v1.Layer {
+func wrapRemoteLayer(ctx context.Context, l v1.Layer) v1.Layer {
 	if ml, ok := l.(*remote.MountableLayer); ok {
 		return &remote.MountableLayer{
-			Layer:     sanitizedRemoteLayer{ml.Layer},
+			Layer:     sanitizedRemoteLayer{ctx: ctx, Layer: ml.Layer},
 			Reference: ml.Reference,
 		}
 	}
-	return sanitizedRemoteLayer{l}
+	return sanitizedRemoteLayer{ctx: ctx, Layer: l}
 }
 
 type sanitizedRemoteLayer struct {
+	ctx context.Context
 	v1.Layer
 }
 
 func (l sanitizedRemoteLayer) Digest() (v1.Hash, error) {
 	h, err := l.Layer.Digest()
-	return h, store.WrapRegistryError(err)
+	return h, store.WrapRegistryErrorContext(l.ctx, err)
 }
 
 func (l sanitizedRemoteLayer) DiffID() (v1.Hash, error) {
 	h, err := l.Layer.DiffID()
-	return h, store.WrapRegistryError(err)
+	return h, store.WrapRegistryErrorContext(l.ctx, err)
 }
 
 func (l sanitizedRemoteLayer) Size() (int64, error) {
 	n, err := l.Layer.Size()
-	return n, store.WrapRegistryError(err)
+	return n, store.WrapRegistryErrorContext(l.ctx, err)
 }
 
 func (l sanitizedRemoteLayer) Compressed() (io.ReadCloser, error) {
 	rc, err := l.Layer.Compressed()
 	if err != nil {
-		return nil, store.WrapRegistryError(err)
+		return nil, store.WrapRegistryErrorContext(l.ctx, err)
 	}
-	return store.WrapRegistryReadCloser(rc), nil
+	return store.WrapRegistryReadCloserContext(l.ctx, rc), nil
 }
 
 func (l sanitizedRemoteLayer) Uncompressed() (io.ReadCloser, error) {
 	rc, err := l.Layer.Uncompressed()
 	if err != nil {
-		return nil, store.WrapRegistryError(err)
+		return nil, store.WrapRegistryErrorContext(l.ctx, err)
 	}
-	return store.WrapRegistryReadCloser(rc), nil
+	return store.WrapRegistryReadCloserContext(l.ctx, rc), nil
 }
 
 func finalizePlatformImage(
+	ctx context.Context,
+	plat Platform,
 	baseImg v1.Image,
 	hasBase bool,
 	descPlatform *v1.Platform,
@@ -1099,12 +1285,12 @@ func finalizePlatformImage(
 	if len(layers) > 0 {
 		img, err = mutate.AppendLayers(img, layers...)
 		if err != nil {
-			return nil, err
+			return nil, wrapBuildOperationalErr(ctx, BuildBaseArtifactInvalid, plat, -1, "", err)
 		}
 	}
 	cfg, err := img.ConfigFile()
 	if err != nil {
-		return nil, err
+		return nil, wrapBuildOperationalErr(ctx, BuildBaseArtifactInvalid, plat, -1, "", err)
 	}
 	cfg = cfg.DeepCopy()
 	if cfg.RootFS.Type == "" {
@@ -1160,7 +1346,7 @@ func finalizePlatformImage(
 
 	img, err = mutate.ConfigFile(img, cfg)
 	if err != nil {
-		return nil, err
+		return nil, wrapBuildOperationalErr(ctx, BuildBaseArtifactInvalid, plat, -1, "", err)
 	}
 	img = mutate.MediaType(mutate.ConfigMediaType(img, types.OCIConfigJSON), types.OCIManifestSchema1)
 	return cleanManifestImage{
@@ -1238,10 +1424,10 @@ type cachedLayerResult struct {
 	foundAutoEntrypoint bool
 }
 
-func fileModeToTarMode(m fs.FileMode) (int64, error) {
+func fileModeToTarMode(m fs.FileMode) (int64, bool) {
 	const allowed = fs.ModePerm | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky | 0o7000
 	if m&^allowed != 0 {
-		return 0, fmt.Errorf("file mode %v contains unsupported type bits", m)
+		return 0, false
 	}
 	out := int64(m & 0o7777)
 	if m&fs.ModeSetuid != 0 {
@@ -1253,7 +1439,7 @@ func fileModeToTarMode(m fs.FileMode) (int64, error) {
 	if m&fs.ModeSticky != 0 {
 		out |= 0o1000
 	}
-	return out, nil
+	return out, true
 }
 
 func buildLayerCacheKey(
@@ -1265,8 +1451,23 @@ func buildLayerCacheKey(
 	compression Compression,
 ) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "dir=%s\x00reqExec=%t\x00noSym=%t\x00allowCase=%t\x00uid=%d\x00gid=%d\x00auto=%s\x00comp=%d\x00",
-		evalDir, src.RequireExecutables, src.ForbidSymlinks, src.AllowCaseCollisions, src.UID, src.GID, autoExecEntrypoint, compression)
+	b.WriteString("dir=")
+	b.WriteString(evalDir)
+	b.WriteString("\x00reqExec=")
+	b.WriteString(strconv.FormatBool(src.RequireExecutables))
+	b.WriteString("\x00noSym=")
+	b.WriteString(strconv.FormatBool(src.ForbidSymlinks))
+	b.WriteString("\x00allowCase=")
+	b.WriteString(strconv.FormatBool(src.AllowCaseCollisions))
+	b.WriteString("\x00uid=")
+	b.WriteString(strconv.Itoa(src.UID))
+	b.WriteString("\x00gid=")
+	b.WriteString(strconv.Itoa(src.GID))
+	b.WriteString("\x00auto=")
+	b.WriteString(autoExecEntrypoint)
+	b.WriteString("\x00comp=")
+	b.WriteString(strconv.FormatUint(uint64(compression), 10))
+	b.WriteByte(0)
 	for _, e := range sortedExecs {
 		b.WriteString("E:")
 		b.WriteString(e)
@@ -1283,15 +1484,18 @@ func buildLayerCacheKey(
 		b.WriteString(k)
 		b.WriteByte('=')
 		if ov.mode != nil {
-			fmt.Fprintf(&b, "m%o", *ov.mode)
+			b.WriteByte('m')
+			b.WriteString(strconv.FormatInt(*ov.mode, 8))
 		}
 		b.WriteByte(',')
 		if ov.uid != nil {
-			fmt.Fprintf(&b, "u%d", *ov.uid)
+			b.WriteByte('u')
+			b.WriteString(strconv.Itoa(*ov.uid))
 		}
 		b.WriteByte(',')
 		if ov.gid != nil {
-			fmt.Fprintf(&b, "g%d", *ov.gid)
+			b.WriteByte('g')
+			b.WriteString(strconv.Itoa(*ov.gid))
 		}
 		b.WriteByte(0)
 	}
@@ -1317,6 +1521,8 @@ type layerTreeEntry struct {
 
 func walkLayerRoot(
 	ctx context.Context,
+	plat Platform,
+	layerIdx int,
 	treeRoot *os.Root,
 	relSlash string,
 	forbidSymlinks bool,
@@ -1331,28 +1537,28 @@ func walkLayerRoot(
 	}
 	dirLFI, err := treeRoot.Lstat(dirOS)
 	if err != nil {
-		return err
+		return wrapBuildOperationalErr(ctx, BuildLayerWalk, plat, layerIdx, relSlash, err)
 	}
 	if dirLFI.Mode()&fs.ModeSymlink != 0 || !dirLFI.IsDir() {
-		return fmt.Errorf("%s is not a directory", relSlash)
+		return &BuildError{Kind: BuildLayerWalk, Platform: plat, LayerIndex: layerIdx, Path: relSlash, detail: "not a directory"}
 	}
 	df, err := treeRoot.Open(dirOS)
 	if err != nil {
-		return err
+		return wrapBuildOperationalErr(ctx, BuildLayerWalk, plat, layerIdx, relSlash, err)
 	}
 	dirSFI, err := df.Stat()
 	if err != nil {
 		_ = df.Close()
-		return err
+		return wrapBuildOperationalErr(ctx, BuildLayerWalk, plat, layerIdx, relSlash, err)
 	}
 	if !os.SameFile(dirLFI, dirSFI) {
 		_ = df.Close()
-		return fmt.Errorf("directory %s changed concurrently during packaging", relSlash)
+		return &BuildError{Kind: BuildLayerWalk, Platform: plat, LayerIndex: layerIdx, Path: relSlash, detail: "directory changed concurrently during packaging"}
 	}
 	dirEntries, err := df.ReadDir(-1)
 	_ = df.Close()
 	if err != nil {
-		return err
+		return wrapBuildOperationalErr(ctx, BuildLayerWalk, plat, layerIdx, relSlash, err)
 	}
 	sort.Slice(dirEntries, func(i, j int) bool {
 		return dirEntries[i].Name() < dirEntries[j].Name()
@@ -1364,7 +1570,7 @@ func walkLayerRoot(
 		}
 		name := d.Name()
 		if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\\x00") {
-			return fmt.Errorf("invalid directory entry name %q", name)
+			return &BuildError{Kind: BuildLayerWalk, Platform: plat, LayerIndex: layerIdx, Path: name, detail: "invalid directory entry name"}
 		}
 		childSlash := name
 		if relSlash != "" {
@@ -1373,21 +1579,21 @@ func walkLayerRoot(
 		childOS := filepath.FromSlash(childSlash)
 		lfi, err := treeRoot.Lstat(childOS)
 		if err != nil {
-			return err
+			return wrapBuildOperationalErr(ctx, BuildLayerWalk, plat, layerIdx, childSlash, err)
 		}
 		mode := lfi.Mode()
 		switch {
 		case mode&fs.ModeSymlink != 0:
 			if forbidSymlinks {
-				return fmt.Errorf("%s is a symbolic link (ForbidSymlinks is set)", childSlash)
+				return &BuildError{Kind: BuildSymlink, Platform: plat, LayerIndex: layerIdx, Path: childSlash, detail: "ForbidSymlinks is set"}
 			}
 			rawTarget, err := treeRoot.Readlink(childOS)
 			if err != nil {
-				return err
+				return wrapBuildOperationalErr(ctx, BuildLayerWalk, plat, layerIdx, childSlash, err)
 			}
 			cleanTarget, err := store.ValidateContainerSymlinkTarget(childSlash, rawTarget)
 			if err != nil {
-				return err
+				return &BuildError{Kind: BuildSymlink, Platform: plat, LayerIndex: layerIdx, Path: childSlash, Err: err}
 			}
 			*out = append(*out, layerTreeEntry{
 				rel:        childSlash,
@@ -1403,7 +1609,7 @@ func walkLayerRoot(
 				kind:     layerEntryDir,
 				lfi:      lfi,
 			})
-			if err := walkLayerRoot(ctx, treeRoot, childSlash, forbidSymlinks, out); err != nil {
+			if err := walkLayerRoot(ctx, plat, layerIdx, treeRoot, childSlash, forbidSymlinks, out); err != nil {
 				return err
 			}
 		case mode.IsRegular():
@@ -1415,7 +1621,13 @@ func walkLayerRoot(
 				lfi:      lfi,
 			})
 		default:
-			return fmt.Errorf("%s is a special file (%s); layers admit only directories, regular files, and in-root symlinks", childSlash, mode)
+			return &BuildError{
+				Kind:       BuildLayerWalk,
+				Platform:   plat,
+				LayerIndex: layerIdx,
+				Path:       childSlash,
+				detail:     "special file (" + mode.String() + ") is not permitted in image layers",
+			}
 		}
 	}
 	return nil
@@ -1423,23 +1635,34 @@ func walkLayerRoot(
 
 func packageCanonicalLayer(
 	ctx context.Context,
+	plat Platform,
+	layerIdx int,
 	src LayerSource,
 	autoExecEntrypoint string,
 	compression Compression,
 	cache map[string]cachedLayerResult,
 ) (cachedLayerResult, error) {
+	specErr := func(p, detail string) error {
+		return &BuildError{
+			Kind:       BuildInvalidLayerSpec,
+			Platform:   plat,
+			LayerIndex: layerIdx,
+			Path:       p,
+			detail:     detail,
+		}
+	}
 	if strings.TrimSpace(src.Dir) == "" {
-		return cachedLayerResult{}, errors.New("empty layer directory")
+		return cachedLayerResult{}, specErr("", "empty layer directory")
 	}
 	if src.UID < 0 || src.GID < 0 {
-		return cachedLayerResult{}, fmt.Errorf("negative default UID/GID (%d:%d)", src.UID, src.GID)
+		return cachedLayerResult{}, specErr("", "negative default UID/GID ("+strconv.Itoa(src.UID)+":"+strconv.Itoa(src.GID)+")")
 	}
 
 	execSet := make(map[string]bool, len(src.Executables))
 	for _, rawExec := range src.Executables {
-		cleaned, err := cleanContainerAbsPath(rawExec)
-		if err != nil {
-			return cachedLayerResult{}, fmt.Errorf("executable %q: %w", rawExec, err)
+		cleaned, detail, ok := cleanContainerAbsPath(rawExec)
+		if !ok {
+			return cachedLayerResult{}, specErr(rawExec, detail)
 		}
 		execSet[cleaned] = true
 	}
@@ -1451,32 +1674,32 @@ func packageCanonicalLayer(
 
 	normOverrides := make(map[string]resolvedOverride, len(src.Overrides))
 	for rawPath, ov := range src.Overrides {
-		cleaned, err := cleanOverridePath(rawPath)
-		if err != nil {
-			return cachedLayerResult{}, fmt.Errorf("override %q: %w", rawPath, err)
+		cleaned, detail, ok := cleanOverridePath(rawPath)
+		if !ok {
+			return cachedLayerResult{}, specErr(rawPath, detail)
 		}
 		if _, dup := normOverrides[cleaned]; dup {
-			return cachedLayerResult{}, fmt.Errorf("duplicate override path %q", rawPath)
+			return cachedLayerResult{}, specErr(rawPath, "duplicate override path")
 		}
 		var ro resolvedOverride
 		if ov.UID != nil {
 			if *ov.UID < 0 {
-				return cachedLayerResult{}, fmt.Errorf("override %q has negative UID %d", rawPath, *ov.UID)
+				return cachedLayerResult{}, specErr(rawPath, "negative override UID "+strconv.Itoa(*ov.UID))
 			}
 			u := *ov.UID
 			ro.uid = &u
 		}
 		if ov.GID != nil {
 			if *ov.GID < 0 {
-				return cachedLayerResult{}, fmt.Errorf("override %q has negative GID %d", rawPath, *ov.GID)
+				return cachedLayerResult{}, specErr(rawPath, "negative override GID "+strconv.Itoa(*ov.GID))
 			}
 			g := *ov.GID
 			ro.gid = &g
 		}
 		if ov.Mode != nil {
-			tm, err := fileModeToTarMode(*ov.Mode)
-			if err != nil {
-				return cachedLayerResult{}, fmt.Errorf("override %q: %w", rawPath, err)
+			tm, ok := fileModeToTarMode(*ov.Mode)
+			if !ok {
+				return cachedLayerResult{}, specErr(rawPath, "file mode "+ov.Mode.String()+" contains unsupported type bits")
 			}
 			ro.mode = &tm
 		}
@@ -1485,14 +1708,20 @@ func packageCanonicalLayer(
 
 	dir, err := filepath.EvalSymlinks(src.Dir)
 	if err != nil {
-		return cachedLayerResult{}, err
+		return cachedLayerResult{}, wrapBuildOperationalErr(ctx, BuildLayerWalk, plat, layerIdx, src.Dir, err)
 	}
 	info, err := os.Stat(dir)
 	if err != nil {
-		return cachedLayerResult{}, err
+		return cachedLayerResult{}, wrapBuildOperationalErr(ctx, BuildLayerWalk, plat, layerIdx, src.Dir, err)
 	}
 	if !info.IsDir() {
-		return cachedLayerResult{}, fmt.Errorf("%s is not a directory", src.Dir)
+		return cachedLayerResult{}, &BuildError{
+			Kind:       BuildLayerWalk,
+			Platform:   plat,
+			LayerIndex: layerIdx,
+			Path:       src.Dir,
+			detail:     "not a directory",
+		}
 	}
 
 	cacheKey := buildLayerCacheKey(dir, sortedExecs, src, normOverrides, autoExecEntrypoint, compression)
@@ -1502,12 +1731,12 @@ func packageCanonicalLayer(
 
 	treeRoot, err := os.OpenRoot(dir)
 	if err != nil {
-		return cachedLayerResult{}, err
+		return cachedLayerResult{}, wrapBuildOperationalErr(ctx, BuildLayerWalk, plat, layerIdx, src.Dir, err)
 	}
 	defer treeRoot.Close()
 
 	var entries []layerTreeEntry
-	if err := walkLayerRoot(ctx, treeRoot, "", src.ForbidSymlinks, &entries); err != nil {
+	if err := walkLayerRoot(ctx, plat, layerIdx, treeRoot, "", src.ForbidSymlinks, &entries); err != nil {
 		return cachedLayerResult{}, err
 	}
 
@@ -1520,7 +1749,13 @@ func packageCanonicalLayer(
 		for _, e := range entries {
 			key := strings.ToLower(e.cleanKey)
 			if prev, dup := folded[key]; dup && prev != e.cleanKey {
-				return cachedLayerResult{}, fmt.Errorf("case-colliding paths %q and %q in layer directory", prev, e.cleanKey)
+				return cachedLayerResult{}, &BuildError{
+					Kind:       BuildCaseCollision,
+					Platform:   plat,
+					LayerIndex: layerIdx,
+					Path:       e.cleanKey,
+					detail:     "collides with " + strconv.Quote(prev),
+				}
 			}
 			folded[key] = e.cleanKey
 		}
@@ -1566,7 +1801,13 @@ func packageCanonicalLayer(
 			}
 		case layerEntrySymlink:
 			if hasOv && ov.mode != nil {
-				return cachedLayerResult{}, fmt.Errorf("cannot override permission mode on symbolic link /%s", e.cleanKey)
+				return cachedLayerResult{}, &BuildError{
+					Kind:       BuildSymlink,
+					Platform:   plat,
+					LayerIndex: layerIdx,
+					Path:       "/" + e.cleanKey,
+					detail:     "cannot override permission mode on symbolic link",
+				}
 			}
 			h.Typeflag = tar.TypeSymlink
 			h.Linkname = e.linkTarget
@@ -1588,16 +1829,16 @@ func packageCanonicalLayer(
 			}
 		}
 		if err := tw.WriteHeader(h); err != nil {
-			return cachedLayerResult{}, err
+			return cachedLayerResult{}, wrapBuildOperationalErr(ctx, BuildLayerWalk, plat, layerIdx, e.cleanKey, err)
 		}
 		if e.kind == layerEntryReg {
-			if err := copyExactFile(ctx, tw, treeRoot, e.cleanKey, e.lfi, e.size); err != nil {
-				return cachedLayerResult{}, fmt.Errorf("copying %s: %w", e.cleanKey, err)
+			if err := copyExactFile(ctx, plat, layerIdx, tw, treeRoot, e.cleanKey, e.lfi, e.size); err != nil {
+				return cachedLayerResult{}, err
 			}
 		}
 	}
 	if err := tw.Close(); err != nil {
-		return cachedLayerResult{}, err
+		return cachedLayerResult{}, wrapBuildOperationalErr(ctx, BuildLayerWalk, plat, layerIdx, src.Dir, err)
 	}
 
 	if len(matchedOverrides) != len(normOverrides) {
@@ -1608,19 +1849,31 @@ func packageCanonicalLayer(
 		sort.Strings(ovKeys)
 		for _, k := range ovKeys {
 			if !matchedOverrides[k] {
-				return cachedLayerResult{}, fmt.Errorf("override /%s names no entry in layer directory", k)
+				return cachedLayerResult{}, &BuildError{
+					Kind:       BuildMissingRequiredPath,
+					Platform:   plat,
+					LayerIndex: layerIdx,
+					Path:       "/" + k,
+					detail:     "override names no entry in layer directory",
+				}
 			}
 		}
 	}
 	if src.RequireExecutables {
 		for _, k := range sortedExecs {
 			if !matchedExecs[k] {
-				return cachedLayerResult{}, fmt.Errorf("executable /%s names no regular file in layer directory", k)
+				return cachedLayerResult{}, &BuildError{
+					Kind:       BuildMissingRequiredPath,
+					Platform:   plat,
+					LayerIndex: layerIdx,
+					Path:       "/" + k,
+					detail:     "executable names no regular file in layer directory",
+				}
 			}
 		}
 	}
 
-	lyr, err := compressDeterministicLayer(buf.Bytes(), compression)
+	lyr, err := compressDeterministicLayer(ctx, plat, layerIdx, buf.Bytes(), compression)
 	if err != nil {
 		return cachedLayerResult{}, err
 	}
@@ -1632,17 +1885,15 @@ func packageCanonicalLayer(
 	return res, nil
 }
 
-func compressDeterministicLayer(uncomp []byte, compression Compression) (v1.Layer, error) {
+func compressDeterministicLayer(ctx context.Context, plat Platform, layerIdx int, uncomp []byte, compression Compression) (v1.Layer, error) {
 	diffID := oci.SHA256Bytes(uncomp)
 
 	switch compression {
-	case CompressionNone:
-		return store.NewVerifiedLayer(uncomp, diffID, diffID, types.OCIUncompressedLayer), nil
 	case CompressionGzip:
 		var cbuf bytes.Buffer
 		gw, err := gzip.NewWriterLevel(&cbuf, gzip.DefaultCompression)
 		if err != nil {
-			return nil, err
+			return nil, wrapBuildOperationalErr(ctx, BuildLayerWalk, plat, layerIdx, "", err)
 		}
 		gw.Name = ""
 		gw.Comment = ""
@@ -1651,10 +1902,10 @@ func compressDeterministicLayer(uncomp []byte, compression Compression) (v1.Laye
 		gw.OS = 255
 		if _, err := gw.Write(uncomp); err != nil {
 			_ = gw.Close()
-			return nil, err
+			return nil, wrapBuildOperationalErr(ctx, BuildLayerWalk, plat, layerIdx, "", err)
 		}
 		if err := gw.Close(); err != nil {
-			return nil, err
+			return nil, wrapBuildOperationalErr(ctx, BuildLayerWalk, plat, layerIdx, "", err)
 		}
 		comp := cbuf.Bytes()
 		compDigest := oci.SHA256Bytes(comp)
@@ -1669,44 +1920,44 @@ func compressDeterministicLayer(uncomp []byte, compression Compression) (v1.Laye
 			zstd.WithZeroFrames(true),
 		)
 		if err != nil {
-			return nil, err
+			return nil, wrapBuildOperationalErr(ctx, BuildLayerWalk, plat, layerIdx, "", err)
 		}
 		if _, err := zw.Write(uncomp); err != nil {
 			_ = zw.Close()
-			return nil, err
+			return nil, wrapBuildOperationalErr(ctx, BuildLayerWalk, plat, layerIdx, "", err)
 		}
 		if err := zw.Close(); err != nil {
-			return nil, err
+			return nil, wrapBuildOperationalErr(ctx, BuildLayerWalk, plat, layerIdx, "", err)
 		}
 		comp := cbuf.Bytes()
 		compDigest := oci.SHA256Bytes(comp)
 		return store.NewVerifiedLayer(comp, compDigest, diffID, types.OCILayerZStd), nil
 	default:
-		return nil, fmt.Errorf("unsupported compression %d", compression)
+		return store.NewVerifiedLayer(uncomp, diffID, diffID, types.OCIUncompressedLayer), nil
 	}
 }
 
-func copyExactFile(ctx context.Context, dst io.Writer, treeRoot *os.Root, relSlash string, wantLFI fs.FileInfo, wantSize int64) error {
+func copyExactFile(ctx context.Context, plat Platform, layerIdx int, dst io.Writer, treeRoot *os.Root, relSlash string, wantLFI fs.FileInfo, wantSize int64) error {
 	osPath := filepath.FromSlash(relSlash)
 	curLFI, err := treeRoot.Lstat(osPath)
 	if err != nil {
-		return err
+		return wrapBuildOperationalErr(ctx, BuildLayerWalk, plat, layerIdx, relSlash, err)
 	}
 	if curLFI.Mode()&fs.ModeSymlink != 0 || !curLFI.Mode().IsRegular() {
-		return fmt.Errorf("%s is not a regular file", relSlash)
+		return &BuildError{Kind: BuildLayerWalk, Platform: plat, LayerIndex: layerIdx, Path: relSlash, detail: "not a regular file"}
 	}
 	f, err := treeRoot.Open(osPath)
 	if err != nil {
-		return err
+		return wrapBuildOperationalErr(ctx, BuildLayerWalk, plat, layerIdx, relSlash, err)
 	}
 	defer f.Close()
 
 	st, err := f.Stat()
 	if err != nil {
-		return err
+		return wrapBuildOperationalErr(ctx, BuildLayerWalk, plat, layerIdx, relSlash, err)
 	}
 	if !st.Mode().IsRegular() || !os.SameFile(wantLFI, st) {
-		return fmt.Errorf("%s changed concurrently during packaging", relSlash)
+		return &BuildError{Kind: BuildLayerWalk, Platform: plat, LayerIndex: layerIdx, Path: relSlash, detail: "changed concurrently during packaging"}
 	}
 
 	const chunk = 4 << 20
@@ -1719,7 +1970,7 @@ func copyExactFile(ctx context.Context, dst io.Writer, treeRoot *os.Root, relSla
 		n, err := io.CopyN(dst, f, step)
 		copied += n
 		if err != nil {
-			return err
+			return wrapBuildOperationalErr(ctx, BuildLayerWalk, plat, layerIdx, relSlash, err)
 		}
 	}
 	// Detect concurrent file growth after Lstat and surface any
@@ -1727,10 +1978,16 @@ func copyExactFile(ctx context.Context, dst io.Writer, treeRoot *os.Root, relSla
 	var extra [1]byte
 	n, rerr := f.Read(extra[:])
 	if n > 0 {
-		return fmt.Errorf("file grew beyond expected %d bytes during packaging", wantSize)
+		return &BuildError{
+			Kind:       BuildLayerWalk,
+			Platform:   plat,
+			LayerIndex: layerIdx,
+			Path:       relSlash,
+			detail:     "file grew beyond expected " + strconv.FormatInt(wantSize, 10) + " bytes during packaging",
+		}
 	}
 	if rerr != nil && !errors.Is(rerr, io.EOF) {
-		return rerr
+		return wrapBuildOperationalErr(ctx, BuildLayerWalk, plat, layerIdx, relSlash, rerr)
 	}
 	return nil
 }

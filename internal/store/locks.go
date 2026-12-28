@@ -3,12 +3,13 @@ package store
 import (
 	"context"
 	"errors"
-	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -28,14 +29,6 @@ import (
 // prefix-free (no kind equals another kind followed by "-", the
 // property injectivity rests on), so no id can forge another
 // kind's claim file.
-
-// ErrLockingUnsound reports a store filesystem whose advisory locks
-// do not conflict between two open file descriptions. Held-lock
-// liveness is the store's only liveness authority, and a filesystem
-// that grants two holders would let a sweeper judge every live
-// claim dead (REQ-store-adopt) — the store refuses rather than
-// destroys.
-const ErrLockingUnsound Error = "store filesystem's advisory locking is unsound: a second try-lock on a held lock did not conflict; use a filesystem with working advisory locks"
 
 // locksDirOf is the tier's one name site.
 func locksDirOf(path string) string { return filepath.Join(path, "locks") }
@@ -88,12 +81,11 @@ func upperDirOf(path, name string) string {
 // UpperDir returns the named upper's dialect root without creating
 // or validating anything.
 func (s *Store) UpperDir(name string) string {
+	if s == nil {
+		return ""
+	}
 	return filepath.Join(upperDirOf(s.path, name), "upper")
 }
-
-// ErrInvalidUpperName refuses a named upper whose name is not a single
-// printable path element (api.md REQ-api-mount-id).
-const ErrInvalidUpperName Error = "ocifs: upper name is not a single path element"
 
 // UpperBaseError reports that a store-managed named upper is already bound to
 // a different base image digest (writable.md REQ-writable-base-binding).
@@ -104,6 +96,9 @@ type UpperBaseError struct {
 }
 
 func (e *UpperBaseError) Error() string {
+	if e == nil {
+		return "ocifs: upper base mismatch"
+	}
 	return "upper " + strconv.Quote(e.Name) + " is bound to base " + e.Recorded.String() + "; refusing base " + e.Base.String() + " — a whiteout set produced over one base applied to another materializes a tree nobody wrote"
 }
 
@@ -114,6 +109,12 @@ func (e *UpperBaseError) Error() string {
 // (REQ-writable-base-binding). The returned directory is the dialect
 // tree root.
 func (s *Store) NewUpper(ctx context.Context, name string, base oci.Digest) (string, error) {
+	if s == nil || s.bk == nil {
+		return "", ErrNilStore
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if !validMountID(name) {
 		return "", ErrInvalidUpperName
 	}
@@ -262,7 +263,7 @@ func (s *Store) upperClaimHeld(name string) bool {
 // row is residue exactly like a native one.
 func (s *Store) rowExists(ctx context.Context, keyspace, id string) bool {
 	exists := true
-	err := dbView(ctx, s.bk.db, func(rtx *pando.Tx) error {
+	err := dbView(ctx, s.bk, func(rtx *pando.Tx) error {
 		ks, err := rtx.Tree(keyspace)
 		if err != nil {
 			return err
@@ -367,6 +368,52 @@ func probeAcquire(p string) (*oslock.Lock, error) {
 	return oslock.Acquire(ctx, p)
 }
 
+func splitOSLockProbeCause(ctx context.Context, err error) (error, string) {
+	if err == nil {
+		return nil, ""
+	}
+	if ctxErr := ContextErr(ctx, err); ctxErr != nil {
+		return ctxErr, ""
+	}
+	var oe oci.Error
+	if errors.As(err, &oe) {
+		return oe, ""
+	}
+	var pe *os.PathError
+	if errors.As(err, &pe) {
+		return pe, ""
+	}
+	var le *os.LinkError
+	if errors.As(err, &le) {
+		return le, ""
+	}
+	var se *os.SyscallError
+	if errors.As(err, &se) {
+		return se, ""
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		return errno, ""
+	}
+	for _, target := range [...]error{fs.ErrNotExist, fs.ErrPermission, fs.ErrExist, fs.ErrClosed, fs.ErrInvalid} {
+		if errors.Is(err, target) {
+			return target, ""
+		}
+	}
+	return nil, err.Error()
+}
+
+func unwrapOSLockErr(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	cause, detail := splitOSLockProbeCause(ctx, err)
+	if cause != nil {
+		return cause
+	}
+	return &StoreError{Kind: StoreLockProbeIO, detail: detail}
+}
+
 // probeLockingSoundnessWith is the probe with the second
 // description's try injectable — the only seam through which the
 // refusal and undecided arms are reachable on a filesystem whose
@@ -377,7 +424,8 @@ func probeLockingSoundnessWith(locksDir string, try func(string) (*oslock.Lock, 
 	p := filepath.Join(locksDir, "probe-"+uuid.NewString())
 	held, err := probeAcquire(p)
 	if err != nil {
-		return fmt.Errorf("locking-soundness probe: acquiring the probe lock: %w", err)
+		cause, _ := splitOSLockProbeCause(nil, err)
+		return &StoreError{Kind: StoreLockProbeIO, detail: "acquiring the probe lock", Err: cause}
 	}
 	second, err := try(p)
 	if errors.Is(err, oslock.ErrHeld) {
@@ -396,7 +444,8 @@ func probeLockingSoundnessWith(locksDir string, try func(string) (*oslock.Lock, 
 	if err != nil {
 		// Neither held nor granted: the probe could not judge —
 		// surfaced as undecided, never a soundness verdict.
-		return fmt.Errorf("locking-soundness probe: %w", err)
+		cause, detail := splitOSLockProbeCause(nil, err)
+		return &StoreError{Kind: StoreLockProbeIO, detail: detail, Err: cause}
 	}
-	return ErrLockingUnsound
+	return &StoreError{Kind: StoreLockingUnsound}
 }

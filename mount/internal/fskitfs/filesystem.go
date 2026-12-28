@@ -3,10 +3,10 @@ package fskitfs
 import (
 	"context"
 	"crypto/sha256"
-	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	fskit "github.com/greatliontech/fskit-go"
@@ -15,6 +15,91 @@ import (
 	"github.com/greatliontech/ocifs/internal/projection"
 	"github.com/greatliontech/ocifs/internal/store"
 )
+
+// ConfigErrorKind classifies a declarative FSKit mount configuration failure.
+type ConfigErrorKind uint8
+
+const (
+	// ConfigMissingStore reports a mount resource URL naming no store root.
+	ConfigMissingStore ConfigErrorKind = iota
+	// ConfigMissingImage reports mount options naming no image reference.
+	ConfigMissingImage
+	// ConfigImageNotDigest reports a non-digest-form image reference.
+	ConfigImageNotDigest
+	// ConfigInvalidPlatform reports an invalid platform option value.
+	ConfigInvalidPlatform
+	// ConfigMissingState reports mount options naming no per-mount state directory.
+	ConfigMissingState
+)
+
+// String returns a stable symbolic name for k.
+func (k ConfigErrorKind) String() string {
+	switch k {
+	case ConfigMissingStore:
+		return "missing_store"
+	case ConfigMissingImage:
+		return "missing_image"
+	case ConfigImageNotDigest:
+		return "image_not_digest"
+	case ConfigInvalidPlatform:
+		return "invalid_platform"
+	case ConfigMissingState:
+		return "missing_state"
+	default:
+		return "config_error_kind(" + strconv.FormatUint(uint64(k), 10) + ")"
+	}
+}
+
+// ConfigError reports a structured FSKit mount option or resource refusal.
+type ConfigError struct {
+	Kind  ConfigErrorKind
+	Value string
+	Err   error
+}
+
+// Error formats the configuration error deterministically from Kind, Value,
+// and Err.
+func (e *ConfigError) Error() string {
+	if e == nil {
+		return "fskitfs: invalid mount configuration"
+	}
+	var b strings.Builder
+	b.WriteString("fskitfs: ")
+	switch e.Kind {
+	case ConfigMissingStore:
+		b.WriteString("mount resource names no store root")
+	case ConfigMissingImage:
+		b.WriteString("mount options name no image (image=repository@digest)")
+	case ConfigImageNotDigest:
+		b.WriteString("image ")
+		b.WriteString(strconv.Quote(e.Value))
+		b.WriteString(" is not digest-form")
+	case ConfigInvalidPlatform:
+		b.WriteString("invalid platform ")
+		b.WriteString(strconv.Quote(e.Value))
+	case ConfigMissingState:
+		b.WriteString("mount options name no per-mount state directory")
+	default:
+		b.WriteString(e.Kind.String())
+		if e.Value != "" {
+			b.WriteString(": ")
+			b.WriteString(strconv.Quote(e.Value))
+		}
+	}
+	if e.Err != nil {
+		b.WriteString(": ")
+		b.WriteString(e.Err.Error())
+	}
+	return b.String()
+}
+
+// Unwrap returns the underlying domain error, if any.
+func (e *ConfigError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
 
 // Config is the appex's entire declarative configuration
 // (REQ-proj-server): the store location arrives as the mount
@@ -55,7 +140,7 @@ func ParseConfig(resourceURL string, args []string) (Config, error) {
 		storePath = u.Path
 	}
 	if storePath == "" {
-		return cfg, fmt.Errorf("mount resource names no store root")
+		return cfg, &ConfigError{Kind: ConfigMissingStore}
 	}
 	cfg.Store = filepath.Clean(storePath)
 
@@ -81,12 +166,12 @@ func ParseConfig(resourceURL string, args []string) (Config, error) {
 		}
 	}
 	if cfg.Image == "" {
-		return cfg, fmt.Errorf("mount options name no image (image=repository@digest)")
+		return cfg, &ConfigError{Kind: ConfigMissingImage}
 	}
 	if !strings.Contains(cfg.Image, "@") {
 		// The appex never re-resolves tags: identity must be a
 		// digest reference (REQ-store-digest-entry).
-		return cfg, fmt.Errorf("image %q is not digest-form", cfg.Image)
+		return cfg, &ConfigError{Kind: ConfigImageNotDigest, Value: cfg.Image}
 	}
 	return cfg, nil
 }
@@ -166,7 +251,7 @@ func loadVolume(cfg Config) (*Volume, fskit.VolumeIdentity, error) {
 	if cfg.Platform != "" {
 		p, err := oci.ParsePlatform(cfg.Platform)
 		if err != nil {
-			return nil, fskit.VolumeIdentity{}, fmt.Errorf("platform %q: %w", cfg.Platform, err)
+			return nil, fskit.VolumeIdentity{}, &ConfigError{Kind: ConfigInvalidPlatform, Value: cfg.Platform, Err: err}
 		}
 		platform = &p
 	}
@@ -196,7 +281,7 @@ func loadVolume(cfg Config) (*Volume, fskit.VolumeIdentity, error) {
 		// The report must have a per-mount home (REQ-proj-report).
 		// Silently self-registering one would leak state directories
 		// nothing reclaims.
-		return nil, fskit.VolumeIdentity{}, fmt.Errorf("mount options name no per-mount state directory (state=…)")
+		return nil, fskit.VolumeIdentity{}, &ConfigError{Kind: ConfigMissingState}
 	}
 	if err := s.PublishMountReport(context.Background(), filepath.Base(cfg.State), proj.Report()); err != nil {
 		return nil, fskit.VolumeIdentity{}, err

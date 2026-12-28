@@ -3,7 +3,6 @@ package store
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
 
 	"github.com/google/uuid"
@@ -98,7 +97,7 @@ func decodeMountRecord(data []byte) (MountRecord, error) {
 		return rec, err
 	}
 	if ver != mountRecVersion {
-		return rec, fmt.Errorf("mount record version %d (want %d): %w", ver, mountRecVersion, os.ErrNotExist)
+		return rec, os.ErrNotExist
 	}
 	if rec.Owner.Pid, err = r.i64(); err != nil {
 		return rec, err
@@ -168,9 +167,23 @@ func decodeMountRecord(data []byte) (MountRecord, error) {
 	return rec, nil
 }
 
+func decodeValidatedMountRecord(v []byte) (MountRecord, error) {
+	if len(v) == 0 {
+		return MountRecord{}, ErrCorruptBookkeeping
+	}
+	if v[0] != mountRecVersion {
+		return MountRecord{}, os.ErrNotExist
+	}
+	rec, err := decodeMountRecord(v)
+	if err != nil || !rec.Image.Valid() || (rec.UpperName != "" && !validMountID(rec.UpperName)) {
+		return MountRecord{}, ErrCorruptBookkeeping
+	}
+	return rec, nil
+}
+
 // MountPut writes the mount's record.
 func (b *bookkeeping) MountPut(ctx context.Context, id string, rec MountRecord) error {
-	return b.db.Update(ctx, func(tx *pando.Tx) error {
+	return b.update(ctx, func(tx *pando.Tx) error {
 		ks, err := tx.Tree(ksMounts)
 		if err != nil {
 			return err
@@ -183,7 +196,7 @@ func (b *bookkeeping) MountPut(ctx context.Context, id string, rec MountRecord) 
 // os.ErrNotExist.
 func (b *bookkeeping) MountGet(ctx context.Context, id string) (MountRecord, error) {
 	var rec MountRecord
-	err := viewContext(ctx, b.db, func(rtx *pando.Tx) error {
+	err := b.view(ctx, func(rtx *pando.Tx) error {
 		ks, err := rtx.Tree(ksMounts)
 		if err != nil {
 			return err
@@ -193,11 +206,11 @@ func (b *bookkeeping) MountGet(ctx context.Context, id string) (MountRecord, err
 			return err
 		}
 		if !ok {
-			return fmt.Errorf("mount record %q: %w", id, os.ErrNotExist)
+			return os.ErrNotExist
 		}
-		rec, err = decodeMountRecord(v)
+		rec, err = decodeValidatedMountRecord(v)
 		if err != nil {
-			return fmt.Errorf("mount record %q: %w", id, err)
+			return err
 		}
 		return nil
 	})
@@ -209,7 +222,7 @@ func (b *bookkeeping) MountGet(ctx context.Context, id string) (MountRecord, err
 // returns os.ErrNotExist are never mistaken for absent rows.
 func (b *bookkeeping) MountRowPresent(ctx context.Context, id string) (bool, error) {
 	present := false
-	err := viewContext(ctx, b.db, func(rtx *pando.Tx) error {
+	err := b.view(ctx, func(rtx *pando.Tx) error {
 		ks, err := rtx.Tree(ksMounts)
 		if err != nil {
 			return err
@@ -231,7 +244,7 @@ func (b *bookkeeping) MountRowPresent(ctx context.Context, id string) (bool, err
 // residuals never races another field. Republication is an
 // idempotent set.
 func (b *bookkeeping) MountUpdateReport(ctx context.Context, id string, rep projection.Report) error {
-	return b.db.Update(ctx, func(tx *pando.Tx) error {
+	return b.update(ctx, func(tx *pando.Tx) error {
 		ks, err := tx.Tree(ksMounts)
 		if err != nil {
 			return err
@@ -241,11 +254,11 @@ func (b *bookkeeping) MountUpdateReport(ctx context.Context, id string, rep proj
 			return err
 		}
 		if !ok {
-			return fmt.Errorf("mount record %q: %w", id, os.ErrNotExist)
+			return os.ErrNotExist
 		}
-		rec, err := decodeMountRecord(v)
+		rec, err := decodeValidatedMountRecord(v)
 		if err != nil {
-			return fmt.Errorf("mount record %q: %w", id, err)
+			return err
 		}
 		rec.Report = rep
 		rec.Published = true
@@ -271,7 +284,13 @@ func newMountRecord(image oci.Digest, upperName, mountpoint string) MountRecord 
 // DeleteMountRecord removes the mount's record — a failed mount
 // attempt leaves no row (REQ-store-mount-registry).
 func (s *Store) DeleteMountRecord(ctx context.Context, id string) error {
-	return s.bk.db.Update(ctx, func(tx *pando.Tx) error {
+	if s == nil || s.bk == nil {
+		return ErrNilStore
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return s.bk.update(ctx, func(tx *pando.Tx) error {
 		ks, err := tx.Tree(ksMounts)
 		if err != nil {
 			return err
@@ -285,11 +304,26 @@ func (s *Store) DeleteMountRecord(ctx context.Context, id string) error {
 // consumers, orchestrators, and inspection (projection.md
 // REQ-proj-report reads through the store).
 func (s *Store) MountRecord(ctx context.Context, id string) (MountRecord, error) {
+	if s == nil || s.bk == nil {
+		return MountRecord{}, ErrNilStore
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !validMountID(id) {
+		return MountRecord{}, ErrInvalidMountID
+	}
 	return s.bk.MountGet(ctx, id)
 }
 
 // PublishMountReport replaces the report in the mount's record.
 func (s *Store) PublishMountReport(ctx context.Context, id string, rep projection.Report) error {
+	if s == nil || s.bk == nil {
+		return ErrNilStore
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	return s.bk.MountUpdateReport(ctx, id, rep)
 }
 
@@ -329,15 +363,18 @@ func (c *MountClaim) retire() {
 // up. ErrHeld refuses as already-serving. Ownership passes to the
 // registration, which folds it into the mount's claim.
 func (s *Store) ClaimUpper(name string) (*oslock.Lock, error) {
+	if s == nil {
+		return nil, ErrNilStore
+	}
 	if !validMountID(name) {
 		return nil, ErrInvalidUpperName
 	}
 	l, err := s.tryAcquireClaim(s.upperLockPath(name))
 	if errors.Is(err, oslock.ErrHeld) {
-		return nil, fmt.Errorf("upper %q already serves a writable mount", name)
+		return nil, &InUseError{Kind: InUseUpper, Resource: name}
 	}
 	if err != nil {
-		return nil, fmt.Errorf("upper %q claim: %w", name, err)
+		return nil, unwrapOSLockErr(nil, err)
 	}
 	return l, nil
 }
@@ -347,6 +384,9 @@ func (s *Store) ClaimUpper(name string) (*oslock.Lock, error) {
 // before any mounts/<id> directory operation runs so duplicate or
 // racing same-id mounts cannot detach or delete a live mount's state.
 func (s *Store) ClaimMount(id string) (string, *oslock.Lock, error) {
+	if s == nil {
+		return "", nil, ErrNilStore
+	}
 	if id == "" {
 		uid, err := uuid.NewRandom()
 		if err != nil {
@@ -359,10 +399,10 @@ func (s *Store) ClaimMount(id string) (string, *oslock.Lock, error) {
 	}
 	mountLock, err := s.tryAcquireClaim(s.mountLockPath(id))
 	if errors.Is(err, oslock.ErrHeld) {
-		return "", nil, fmt.Errorf("mount id %q is in use by a live mount", id)
+		return "", nil, &InUseError{Kind: InUseMountID, Resource: id}
 	}
 	if err != nil {
-		return "", nil, fmt.Errorf("mount id %q claim: %w", id, err)
+		return "", nil, unwrapOSLockErr(nil, err)
 	}
 	return id, mountLock, nil
 }
@@ -374,6 +414,13 @@ func (s *Store) ClaimMount(id string) (string, *oslock.Lock, error) {
 func (s *Store) AbortMountClaim(ctx context.Context, id string, mountLock *oslock.Lock) {
 	if mountLock == nil {
 		return
+	}
+	if s == nil || s.bk == nil {
+		mountLock.Close()
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	if s.rowExists(ctx, ksMounts, id) {
 		mountLock.Close()
@@ -394,6 +441,15 @@ func (s *Store) AbortMountClaim(ctx context.Context, id string, mountLock *osloc
 // unleased — REQ-store-gc-safe) and overwrites any dead leftover
 // row. On failure nothing is held and no row is written.
 func (s *Store) RegisterMountRecordArbitrated(ctx context.Context, id string, image oci.Digest, upperName, mountpoint string, upper *oslock.Lock) (*MountClaim, error) {
+	if s == nil || s.bk == nil {
+		if upper != nil {
+			upper.Close()
+		}
+		return nil, ErrNilStore
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	resolvedID, mountLock, err := s.ClaimMount(id)
 	if err != nil {
 		if upper != nil {
@@ -411,8 +467,23 @@ func (s *Store) RegisterMountRecordArbitrated(ctx context.Context, id string, im
 // BEFORE releasing mountLock so no unfenced stateDir deletion races a
 // concurrent remount.
 func (s *Store) RegisterMountRecordClaimed(ctx context.Context, id string, image oci.Digest, upperName, mountpoint, cleanupStateDir string, mountLock, upper *oslock.Lock) (*MountClaim, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if s == nil || s.bk == nil {
+		if cleanupStateDir != "" {
+			_ = os.RemoveAll(cleanupStateDir)
+		}
+		if upper != nil {
+			upper.Close()
+		}
+		if mountLock != nil {
+			mountLock.Close()
+		}
+		return nil, ErrNilStore
+	}
 	claim := &MountClaim{mount: mountLock, upper: upper}
-	err := s.bk.db.Update(ctx, func(tx *pando.Tx) error {
+	err := s.bk.update(ctx, func(tx *pando.Tx) error {
 		ks, err := tx.Tree(ksMounts)
 		if err != nil {
 			return err
@@ -446,6 +517,12 @@ func (s *Store) RegisterMountRecordClaimed(ctx context.Context, id string, image
 // directory remains for the consumer (api.md REQ-api-mountpoint)
 // as collectible scaffolding. A nil claim removes the row only.
 func (s *Store) DeregisterMount(ctx context.Context, id string, claim *MountClaim) error {
+	if s == nil || s.bk == nil {
+		return ErrNilStore
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := s.DeleteMountRecord(ctx, id); err != nil {
 		return err
 	}

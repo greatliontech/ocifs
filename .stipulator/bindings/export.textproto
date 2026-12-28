@@ -118,7 +118,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/ocifs/internal/store.Store.materializeAt"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "3bb823826588a489c8309853cd00ca31fdb0a4688e35839546b028664004d318"
+  shape_hash: "4bd2c0e9a4b151f0cf29211ddb78f0d361ea89d46b8a02dae9968909f59a7751"
 }
 
 bindings {
@@ -208,7 +208,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/ocifs/internal/store.Store.materializeAt"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "3bb823826588a489c8309853cd00ca31fdb0a4688e35839546b028664004d318"
+  shape_hash: "4bd2c0e9a4b151f0cf29211ddb78f0d361ea89d46b8a02dae9968909f59a7751"
 }
 
 bindings {

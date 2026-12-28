@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"io"
 	"time"
 
@@ -25,6 +24,15 @@ import (
 // acquirable under the local namespace (REQ-writable-commit-image).
 // No live mount is involved: the upper is read from disk as-is.
 func (s *Store) CommitUpper(ctx context.Context, img *Image, upperRoot string) (oci.Digest, error) {
+	if s == nil || s.bk == nil {
+		return oci.Digest{}, ErrNilStore
+	}
+	if img == nil {
+		return oci.Digest{}, ErrNilImage
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	// A commit is an ingest under the lease, row-last
 	// (REQ-store-single-writer): content blobs, descriptor, then the
 	// localimages root row, all inside the leased span.
@@ -48,7 +56,7 @@ func (s *Store) CommitUpper(ctx context.Context, img *Image, upperRoot string) (
 
 	baseManifest, _, err := s.retainedManifest(img.Hash())
 	if err != nil {
-		return oci.Digest{}, fmt.Errorf("base manifest %s: %w", img.Hash(), err)
+		return oci.Digest{}, err
 	}
 
 	// Config: diff IDs and history extended. The uncompressed
@@ -121,6 +129,15 @@ func (s *Store) CommitUpper(ctx context.Context, img *Image, upperRoot string) (
 // CommitNamedUpper is CommitUpper against a store-managed upper,
 // validating its base binding first (REQ-writable-base-binding).
 func (s *Store) CommitNamedUpper(ctx context.Context, img *Image, name string) (oci.Digest, error) {
+	if s == nil || s.bk == nil {
+		return oci.Digest{}, ErrNilStore
+	}
+	if img == nil {
+		return oci.Digest{}, ErrNilImage
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if !validMountID(name) {
 		return oci.Digest{}, ErrInvalidUpperName
 	}

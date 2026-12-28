@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"errors"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -14,19 +16,6 @@ import (
 
 	"github.com/greatliontech/ocifs/internal/oci"
 	"github.com/greatliontech/ocifs/internal/projection"
-)
-
-const (
-	// ErrNilStore refuses operations on a nil or uninitialized store handle.
-	ErrNilStore Error = "ocifs: nil OCIFS store"
-	// ErrInvalidMountID refuses a mount id that is not a single printable
-	// path element (api.md REQ-api-mount-id).
-	ErrInvalidMountID Error = "ocifs: mount id is not a single path element"
-	// ErrMountNotFound reports that no mount record exists for the queried id.
-	ErrMountNotFound Error = "ocifs: mount record not found"
-	// ErrCorruptBookkeeping reports an on-disk bookkeeping row whose key or
-	// current-version payload violates the wire format (store.md REQ-store-bookkeeping).
-	ErrCorruptBookkeeping Error = "ocifs: corrupt bookkeeping record"
 )
 
 // PlatformImage records a single platform's built or verified manifest
@@ -92,8 +81,8 @@ func (s *Store) prepareRead(ctx context.Context) (context.Context, error) {
 	return ctx, nil
 }
 
-func (s *Store) walkKeyspace(keyspace string, fn func(k, v []byte) error) error {
-	return s.bk.db.View(func(rtx *pando.Tx) error {
+func (s *Store) walkKeyspace(ctx context.Context, keyspace string, fn func(k, v []byte) error) error {
+	return s.bk.view(ctx, func(rtx *pando.Tx) error {
 		ks, err := rtx.Tree(keyspace)
 		if err != nil {
 			return err
@@ -141,12 +130,12 @@ func compareRefRecord(a, b RefRecord) int {
 // Refs enumerates every cached reference resolution in deterministic
 // (Registry, Repository, Identifier) order without mutating store state.
 func (s *Store) Refs(ctx context.Context) ([]RefRecord, error) {
-	_, err := s.prepareRead(ctx)
+	ctx, err := s.prepareRead(ctx)
 	if err != nil {
 		return nil, err
 	}
 	out := []RefRecord{}
-	err = s.walkKeyspace(ksRefs, func(k, v []byte) error {
+	err = s.walkKeyspace(ctx, ksRefs, func(k, v []byte) error {
 		rec, rerr := parseRefRow(k, v)
 		if rerr != nil {
 			return rerr
@@ -184,7 +173,7 @@ func (s *Store) LocalImages(ctx context.Context) ([]LocalImageRecord, error) {
 		return nil, err
 	}
 	out := []LocalImageRecord{}
-	err = s.walkKeyspace(ksLocalImages, func(k, v []byte) error {
+	err = s.walkKeyspace(ctx, ksLocalImages, func(k, v []byte) error {
 		h, ok := digestFromKey(k)
 		if !ok || !h.Valid() {
 			return ErrCorruptBookkeeping
@@ -343,7 +332,7 @@ func (s *Store) Uppers(ctx context.Context) ([]UpperRecord, error) {
 		return nil, err
 	}
 	out := []UpperRecord{}
-	err = s.walkKeyspace(ksUppers, func(k, v []byte) error {
+	err = s.walkKeyspace(ctx, ksUppers, func(k, v []byte) error {
 		name := string(k)
 		if !validMountID(name) {
 			return ErrCorruptBookkeeping
@@ -375,25 +364,16 @@ func (s *Store) Uppers(ctx context.Context) ([]UpperRecord, error) {
 }
 
 func inspectMountStatusFromRow(id string, v []byte) (MountStatus, error) {
-	if len(v) == 0 {
-		return MountStatus{}, ErrCorruptBookkeeping
-	}
-	if v[0] != mountRecVersion {
-		return MountStatus{
-			ID:             id,
-			ForeignVersion: true,
-			Report:         projection.Report{Entries: []projection.ReportEntry{}},
-		}, nil
-	}
-	rec, err := decodeMountRecord(v)
+	rec, err := decodeValidatedMountRecord(v)
 	if err != nil {
-		return MountStatus{}, ErrCorruptBookkeeping
-	}
-	if !rec.Image.Valid() {
-		return MountStatus{}, ErrCorruptBookkeeping
-	}
-	if rec.UpperName != "" && !validMountID(rec.UpperName) {
-		return MountStatus{}, ErrCorruptBookkeeping
+		if errors.Is(err, os.ErrNotExist) {
+			return MountStatus{
+				ID:             id,
+				ForeignVersion: true,
+				Report:         projection.Report{Entries: []projection.ReportEntry{}},
+			}, nil
+		}
+		return MountStatus{}, err
 	}
 	entries := make([]projection.ReportEntry, len(rec.Report.Entries))
 	copy(entries, rec.Report.Entries)
@@ -418,7 +398,7 @@ func (s *Store) Mounts(ctx context.Context) ([]MountStatus, error) {
 		return nil, err
 	}
 	out := []MountStatus{}
-	err = s.walkKeyspace(ksMounts, func(k, v []byte) error {
+	err = s.walkKeyspace(ctx, ksMounts, func(k, v []byte) error {
 		id := string(k)
 		if !validMountID(id) {
 			return ErrCorruptBookkeeping
@@ -448,7 +428,7 @@ func (s *Store) Mounts(ctx context.Context) ([]MountStatus, error) {
 // MountStatus returns the status and held-lock liveness verdict for a
 // single mount id without creating or unlinking dead mount claim locks.
 func (s *Store) MountStatus(ctx context.Context, id string) (MountStatus, error) {
-	_, err := s.prepareRead(ctx)
+	ctx, err := s.prepareRead(ctx)
 	if err != nil {
 		return MountStatus{}, err
 	}
@@ -459,7 +439,7 @@ func (s *Store) MountStatus(ctx context.Context, id string) (MountStatus, error)
 		st    MountStatus
 		found bool
 	)
-	err = s.bk.db.View(func(rtx *pando.Tx) error {
+	err = s.bk.view(ctx, func(rtx *pando.Tx) error {
 		ks, err := rtx.Tree(ksMounts)
 		if err != nil {
 			return err

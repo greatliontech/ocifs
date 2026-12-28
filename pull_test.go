@@ -156,10 +156,9 @@ func TestPullSurface(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { never.Close() })
-	if _, err := never.Pull(context.Background(), refStr); err == nil {
-		t.Fatal("uncached pull succeeded under PullNever")
-	} else if !strings.Contains(err.Error(), "Never") {
-		t.Fatalf("unexpected error: %v", err)
+	var pe *PolicyError
+	if _, err := never.Pull(context.Background(), refStr); !errors.Is(err, ErrPolicyNever) || !errors.As(err, &pe) || pe.Kind != PolicyUncached || pe.Policy != PullNever {
+		t.Fatalf("uncached pull under PullNever = %v (%+v), want PolicyUncached", err, pe)
 	}
 }
 
@@ -529,8 +528,9 @@ func TestResolveUnderPolicy(t *testing.T) {
 		t.Fatal("a resolution under Always materialized the image")
 	}
 	// A store held at Never grants no call a policy past it.
-	if _, err := never.Resolve(context.Background(), refStr, ResolveUnder(PullAlways)); err == nil || !strings.Contains(err.Error(), "held at Never") {
-		t.Fatalf("Always asked of a store held at Never: %v", err)
+	var heldPE *PolicyError
+	if _, err := never.Resolve(context.Background(), refStr, ResolveUnder(PullAlways)); !errors.Is(err, ErrPolicyNever) || !errors.As(err, &heldPE) || heldPE.Kind != PolicyHeldAtNever || heldPE.Policy != PullAlways {
+		t.Fatalf("Always asked of a store held at Never: %v (%+v)", err, heldPE)
 	}
 	if res, err := never.Resolve(context.Background(), refStr, ResolveUnder(PullNever)); err != nil || res.Digest != first {
 		t.Fatalf("Never asked of a store held at Never: %+v %v", res, err)
@@ -610,8 +610,8 @@ func TestConstructionClonesSettingsAndIgnoresNilOptions(t *testing.T) {
 	// is a no-op, and zero-value OCIFS refuses BuildIndex, Registry, Load,
 	// LoadIndex, Index, and DiscoverCarriers.
 	for _, badDir := range []string{"", "   "} {
-		if _, err := New(WithWorkDir(badDir)); err == nil || !strings.Contains(err.Error(), "empty work directory") {
-			t.Fatalf("New(WithWorkDir(%q)) = %v, want empty work directory error", badDir, err)
+		if _, err := New(WithWorkDir(badDir)); !errors.Is(err, ErrEmptyWorkDir) {
+			t.Fatalf("New(WithWorkDir(%q)) = %v, want ErrEmptyWorkDir", badDir, err)
 		}
 	}
 	var nilHold *Hold

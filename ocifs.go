@@ -2,7 +2,6 @@ package ocifs
 
 import (
 	"context"
-	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -134,13 +133,6 @@ type Verifier = store.Verifier
 // platform selection happens only after the seam passes).
 type ResolvedIdentity = store.ResolvedIdentity
 
-// VerificationError is the error an acquisition or a resolution
-// returns when the configured Verifier rejects it. Match with
-// errors.As to distinguish verification failure from resolution
-// failure. Nothing is served and the reference cache records nothing
-// for the failed resolution.
-type VerificationError = store.VerificationError
-
 // WithVerifier configures the verification seam's hook
 // (docs/specs/verification-seam.md).
 func WithVerifier(v Verifier) Option {
@@ -227,7 +219,7 @@ func New(opts ...Option) (*OCIFS, error) {
 	}
 	cfg.apply(opts)
 	if cfg.workDir == "" {
-		return nil, errors.New("ocifs: empty work directory")
+		return nil, ErrEmptyWorkDir
 	}
 
 	kc := cfg.keychain()
@@ -280,6 +272,10 @@ func (o *OCIFS) newImage(img *store.Image) *Image {
 	return &Image{ofs: o, img: img}
 }
 
+func (i *Image) valid() bool {
+	return i != nil && i.ofs != nil && i.ofs.store != nil && i.img != nil
+}
+
 // Digest returns the digest of the platform-selected manifest — the
 // identity of the materialized image (REQ-store-platform-serves-child).
 func (i *Image) Digest() Digest {
@@ -317,6 +313,9 @@ func PullWithPlatform(p Platform) PullOption {
 func (o *OCIFS) Pull(ctx context.Context, imageRef string, opts ...PullOption) (*Image, error) {
 	if o == nil || o.store == nil {
 		return nil, ErrNilStore
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	var r pullReq
 	for _, opt := range opts {
@@ -371,6 +370,9 @@ func (o *OCIFS) Resolve(ctx context.Context, imageRef string, opts ...ResolveOpt
 	if o == nil || o.store == nil {
 		return nil, ErrNilStore
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	r := resolveReq{policy: o.pullPolicy}
 	for _, opt := range opts {
 		if opt != nil {
@@ -415,8 +417,11 @@ func (o *OCIFS) LoadIndex(ctx context.Context, idx *Index) (Digest, error) {
 	if o == nil || o.store == nil {
 		return Digest{}, ErrNilStore
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if idx == nil || idx.idx == nil {
-		return Digest{}, errors.New("ocifs: nil Index")
+		return Digest{}, ErrNilIndex
 	}
 	for _, p := range idx.platforms {
 		if p.Platform.OSVersion != "" || !oci.ValidPlatformToken(p.Platform.OS) || !oci.ValidPlatformToken(p.Platform.Architecture) || (p.Platform.Variant != "" && !oci.ValidPlatformToken(p.Platform.Variant)) {
@@ -437,6 +442,9 @@ func (o *OCIFS) Load(ctx context.Context, path string) (Digest, []Platform, erro
 	if o == nil || o.store == nil {
 		return Digest{}, nil, ErrNilStore
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	return o.store.Load(ctx, path)
 }
 
@@ -448,6 +456,9 @@ func (o *OCIFS) Load(ctx context.Context, path string) (Digest, []Platform, erro
 func (o *OCIFS) Index(ctx context.Context, digest Digest) (*Index, error) {
 	if o == nil || o.store == nil {
 		return nil, ErrNilStore
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	vIdx, err := o.store.ReadIndex(ctx, digest)
 	if err != nil {
@@ -461,8 +472,11 @@ func (o *OCIFS) Index(ctx context.Context, digest Digest) (*Index, error) {
 // single-platform *Index usable with Registry.Push, Index.WriteLayout,
 // or BaseSource (api.md REQ-api-load).
 func (i *Image) Index(ctx context.Context) (*Index, error) {
-	if i == nil || i.ofs == nil || i.ofs.store == nil || i.img == nil {
-		return nil, errors.New("ocifs: nil Image")
+	if !i.valid() {
+		return nil, ErrNilImage
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	return i.ofs.Index(ctx, i.Digest())
 }
@@ -507,6 +521,9 @@ func (o *OCIFS) GC(ctx context.Context, opts ...GCOption) (*GCResult, error) {
 	if o == nil || o.store == nil {
 		return nil, ErrNilStore
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	co := store.CollectOpts{Grace: o.gcGrace}
 	for _, opt := range opts {
 		if opt != nil {
@@ -523,6 +540,9 @@ func (o *OCIFS) RemoveRef(ctx context.Context, ref string) error {
 	if o == nil || o.store == nil {
 		return ErrNilStore
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	return o.store.RemoveRef(ctx, ref)
 }
 
@@ -531,6 +551,9 @@ func (o *OCIFS) RemoveRef(ctx context.Context, ref string) error {
 func (o *OCIFS) RemoveImage(ctx context.Context, digest Digest) error {
 	if o == nil || o.store == nil {
 		return ErrNilStore
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	if !digest.Valid() {
 		return oci.NewReferenceError(RefInvalidDigest, digest.String(), "")
@@ -543,6 +566,9 @@ func (o *OCIFS) RemoveImage(ctx context.Context, digest Digest) error {
 func (o *OCIFS) RemoveUpper(ctx context.Context, name string) error {
 	if o == nil || o.store == nil {
 		return ErrNilStore
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	return o.store.RemoveUpper(ctx, name)
 }
@@ -558,6 +584,9 @@ func (o *OCIFS) RemoveAll(ctx context.Context) ([]Digest, error) {
 	if o == nil || o.store == nil {
 		return nil, ErrNilStore
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	return o.store.RemoveAll(ctx)
 }
 
@@ -570,24 +599,6 @@ type Hold struct {
 	claim *store.OpClaim
 }
 
-// ErrGone refuses a hold or index export over an image a collection
-// took before it, and ErrCondemned refuses a hold over an image a live
-// sweep has condemned: the consumer re-acquires and tries again
-// (api.md REQ-api-hold, REQ-api-load). ErrRegistry classifies remote
-// registry HTTP and transport failures, and ErrNotFound matches HTTP
-// 404 or unknown-artifact OCI diagnostic codes (api.md
-// REQ-api-registry-errors).
-const (
-	ErrGone      Error = store.ErrGone
-	ErrCondemned Error = store.ErrCondemned
-	ErrRegistry  Error = store.ErrRegistry
-	ErrNotFound  Error = store.ErrNotFound
-)
-
-// RegistryError reports a sanitized remote OCI registry HTTP or
-// transport failure (api.md REQ-api-registry-errors).
-type RegistryError = store.RegistryError
-
 // Hold takes a hold over the image (api.md REQ-api-hold): an
 // in-flight operation pinning its manifest, a collection root while
 // the holder lives. The hold comes before the export it vouches for:
@@ -598,8 +609,11 @@ func (o *OCIFS) Hold(ctx context.Context, img *Image) (*Hold, error) {
 	if o == nil || o.store == nil {
 		return nil, ErrNilStore
 	}
-	if img == nil {
-		return nil, errors.New("ocifs: hold over no image")
+	if img == nil || img.img == nil {
+		return nil, ErrNilImage
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	claim, err := o.store.Hold(ctx, img.Digest())
 	if err != nil {
@@ -615,6 +629,12 @@ func (o *OCIFS) Hold(ctx context.Context, img *Image) (*Hold, error) {
 func (h *Hold) Release(ctx context.Context) error {
 	if h == nil || h.claim == nil {
 		return nil
+	}
+	if h.ofs == nil || h.ofs.store == nil {
+		return ErrNilStore
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	claim := h.claim
 	h.claim = nil

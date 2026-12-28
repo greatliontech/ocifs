@@ -44,6 +44,16 @@
 // [DispositionOmitted], [DispositionAltered], or [DispositionResidual] entry
 // and its symbolic [Reason].
 //
+// # Errors
+//
+// Package-level sentinel errors share the immutable string-backed [Error] type
+// ([ErrNilStore], [ErrMultipleUppers], [ErrInvalidMountID],
+// [ErrInvalidUpperName], [ErrCorruptBookkeeping], [ErrInUse],
+// [ErrInvalidExtraDir], [ErrMountUnsupported], and [ErrWritableUnsupported]).
+// Match sentinels with [errors.Is] and structured mount precondition or
+// backend execution failures ([*MountError], alongside store and OCI domain
+// errors from github.com/greatliontech/ocifs) with [errors.As].
+//
 // Normative contracts live in docs/specs/projection.md, docs/specs/writable.md,
 // and docs/specs/api.md.
 package mount

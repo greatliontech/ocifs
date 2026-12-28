@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"slices"
 	"strings"
@@ -23,6 +22,12 @@ import (
 // row, not the remote. A missing row is not an error: the root is
 // equally severed.
 func (s *Store) RemoveRef(ctx context.Context, refStr string) error {
+	if s == nil || s.bk == nil {
+		return ErrNilStore
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	parsed, err := oci.ParseStoreReference(refStr)
 	if err != nil {
 		return err
@@ -31,7 +36,7 @@ func (s *Store) RemoveRef(ctx context.Context, refStr string) error {
 	if err != nil {
 		return err
 	}
-	err = s.bk.db.Update(ctx, func(tx *pando.Tx) error {
+	err = s.bk.update(ctx, func(tx *pando.Tx) error {
 		ks, err := tx.Tree(ksRefs)
 		if err != nil {
 			return err
@@ -137,7 +142,13 @@ func (s *Store) localImageChildren(h oci.Digest) []oci.Digest {
 // child of a local index) is refused, as is one a live mount row this
 // version cannot read may serve.
 func (s *Store) RemoveImage(ctx context.Context, manifest oci.Digest) error {
-	err := s.bk.db.Update(ctx, func(tx *pando.Tx) error {
+	if s == nil || s.bk == nil {
+		return ErrNilStore
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	err := s.bk.update(ctx, func(tx *pando.Tx) error {
 		live, err := s.liveMounts(tx)
 		if err != nil {
 			return err
@@ -145,11 +156,11 @@ func (s *Store) RemoveImage(ctx context.Context, manifest oci.Digest) error {
 		related := s.localImageChildren(manifest)
 		for _, candidate := range related {
 			if ids := live.served[candidate]; len(ids) > 0 {
-				return fmt.Errorf("image %s is served by live mount %q", manifest, ids[0])
+				return &InUseError{Kind: InUseImage, Resource: manifest.String(), Holder: ids[0]}
 			}
 		}
 		if len(live.foreign) > 0 {
-			return fmt.Errorf("image %s removal refused: live mount row %q is unreadable to this version", manifest, live.foreign[0])
+			return &InUseError{Kind: InUseImageForeignMount, Resource: manifest.String(), Holder: live.foreign[0]}
 		}
 		ks, err := tx.Tree(ksLocalImages)
 		if err != nil {
@@ -210,6 +221,12 @@ func (s *Store) RemoveImage(ctx context.Context, manifest oci.Digest) error {
 var removeUpperTree = forceRemoveTree
 
 func (s *Store) RemoveUpper(ctx context.Context, upperName string) error {
+	if s == nil || s.bk == nil {
+		return ErrNilStore
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if !validMountID(upperName) {
 		return ErrInvalidUpperName
 	}
@@ -218,10 +235,10 @@ func (s *Store) RemoveUpper(ctx context.Context, upperName string) error {
 	}
 	l, err := s.tryAcquireClaim(s.upperLockPath(upperName))
 	if errors.Is(err, oslock.ErrHeld) {
-		return fmt.Errorf("upper %q is served by a live writable mount", upperName)
+		return &InUseError{Kind: InUseUpper, Resource: upperName}
 	}
 	if err != nil {
-		return fmt.Errorf("upper %q claim: %w", upperName, err)
+		return unwrapOSLockErr(ctx, err)
 	}
 	// Fallible filesystem removal runs BEFORE deleting the base-binding row:
 	// if tree deletion fails or crashes mid-way, the row and lock file survive
@@ -233,7 +250,7 @@ func (s *Store) RemoveUpper(ctx context.Context, upperName string) error {
 	// Once the tree is deleted from disk, complete row deletion under
 	// WithoutCancel so a deadline expiring mid-removal does not strand the
 	// binding row of an already-deleted upper.
-	err = s.bk.db.Update(context.WithoutCancel(ctx), func(tx *pando.Tx) error {
+	err = s.bk.update(context.WithoutCancel(ctx), func(tx *pando.Tx) error {
 		ks, err := tx.Tree(ksUppers)
 		if err != nil {
 			return err
@@ -265,8 +282,14 @@ func (s *Store) RemoveUpper(ctx context.Context, upperName string) error {
 // no reachability while the root lives. Named uppers keep their base
 // bindings: they are the explicit act's to remove.
 func (s *Store) RemoveAll(ctx context.Context) ([]oci.Digest, error) {
+	if s == nil || s.bk == nil {
+		return nil, ErrNilStore
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	kept := []oci.Digest{}
-	err := s.bk.db.Update(ctx, func(tx *pando.Tx) error {
+	err := s.bk.update(ctx, func(tx *pando.Tx) error {
 		kept = []oci.Digest{}
 		live, err := s.liveMounts(tx)
 		if err != nil {

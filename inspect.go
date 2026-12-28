@@ -33,18 +33,6 @@ const (
 	ReasonResidualForeignFile = projection.ReasonResidualForeignFile
 )
 
-// ErrNilStore refuses operations on a nil or uninitialized OCIFS handle.
-// ErrInvalidMountID refuses a mount id that is not a single printable path
-// element (api.md REQ-api-mount-id). ErrMountNotFound reports an absent
-// mount record. ErrCorruptBookkeeping reports a malformed on-disk
-// bookkeeping key or current-version record (api.md REQ-api-inspect).
-const (
-	ErrNilStore           Error = store.ErrNilStore
-	ErrInvalidMountID     Error = store.ErrInvalidMountID
-	ErrMountNotFound      Error = store.ErrMountNotFound
-	ErrCorruptBookkeeping Error = store.ErrCorruptBookkeeping
-)
-
 // RefRecord describes a cached reference resolution in the store's refs
 // keyspace: Reference (canonical `<registry>/<repository>:<tag>` or
 // `<registry>/<repository>@<digest>`), Registry, Repository, Identifier,

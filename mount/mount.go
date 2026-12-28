@@ -2,8 +2,6 @@ package mount
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -99,23 +97,32 @@ func (im *ImageMount) ConfigFile() *ocifs.ConfigFile {
 }
 
 func (im *ImageMount) deregisterLocked() error {
-	if im.deregistered {
+	if im == nil || im.deregistered {
 		return nil
 	}
-	if err := im.st.DeregisterMount(context.Background(), im.id, im.claim); err != nil {
-		return err
+	if im.st != nil {
+		if err := im.st.DeregisterMount(context.Background(), im.id, im.claim); err != nil {
+			return err
+		}
 	}
 	im.claim = nil
 	im.deregistered = true
-	// Unmount is a garbage-creating transition (REQ-store-gc-collect).
-	im.st.AutoCollect(context.Background())
+	if im.st != nil {
+		// Unmount is a garbage-creating transition (REQ-store-gc-collect).
+		im.st.AutoCollect(context.Background())
+	}
 	return nil
 }
 
 // Wait blocks until the mount server exits and any associated deregistration
 // completes (also deregistering the mount if it was unmounted externally).
 func (im *ImageMount) Wait() {
-	im.server.Wait()
+	if im == nil {
+		return
+	}
+	if im.server != nil {
+		im.server.Wait()
+	}
 	im.unmountMu.Lock()
 	if !im.deregistered {
 		_ = im.deregisterLocked()
@@ -124,29 +131,41 @@ func (im *ImageMount) Wait() {
 }
 
 func (im *ImageMount) Unmount() error {
+	if im == nil {
+		return nil
+	}
 	im.unmountMu.Lock()
 	defer im.unmountMu.Unlock()
 	if im.deregistered {
 		return nil
 	}
-	err := im.server.Unmount()
-	// Deregistration only when the mount actually stopped serving —
-	// a failed unmount keeps the row and the held claim, and with
-	// them the named upper's one-writable-mount refusal, in force
-	// (REQ-store-mount-registry).
-	if err != nil {
-		return err
+	if im.server != nil {
+		// Deregistration only when the mount actually stopped serving —
+		// a failed unmount keeps the row and the held claim, and with
+		// them the named upper's one-writable-mount refusal, in force
+		// (REQ-store-mount-registry).
+		if err := im.server.Unmount(); err != nil {
+			return wrapMountBackendErr("umount", im.mountPoint, err)
+		}
 	}
 	return im.deregisterLocked()
 }
 
 func (im *ImageMount) MountPoint() string {
+	if im == nil {
+		return ""
+	}
 	return im.mountPoint
 }
 
 // UpperPath returns the upper directory a writable mount serves
 // ("" for a read-only mount) — the path to hand to Commit.
-func (im *ImageMount) UpperPath() string { return im.upperRoot }
+func (im *ImageMount) UpperPath() string {
+	if im == nil {
+		return ""
+	}
+	return im.upperRoot
+}
 
 type mountSettings struct {
 	mountPoint string
@@ -209,7 +228,11 @@ func WithNamedUpper(name string) Option {
 // Mount acquires imgRef through ofs and serves a filesystem projection.
 func Mount(ofs *ocifs.OCIFS, imgRef string, opts ...Option) (*ImageMount, error) {
 	if ofs == nil {
-		return nil, errors.New("mount: nil OCIFS store")
+		return nil, ErrNilStore
+	}
+	st, workDir, extraDirs := ofs.MountState(store.Internal{})
+	if st == nil {
+		return nil, ErrNilStore
 	}
 	cfg := mountSettings{ctx: context.Background()}
 	for _, opt := range opts {
@@ -221,10 +244,9 @@ func Mount(ofs *ocifs.OCIFS, imgRef string, opts ...Option) (*ImageMount, error)
 		cfg.ctx = context.Background()
 	}
 	if cfg.upperDir != "" && cfg.upperName != "" {
-		return nil, fmt.Errorf("mount takes at most one upper: WithUpperDir or WithNamedUpper")
+		return nil, ErrMultipleUppers
 	}
 
-	st, workDir, extraDirs := ofs.MountState(store.Internal{})
 	im := &ImageMount{
 		st:         st,
 		workDir:    workDir,
@@ -335,9 +357,12 @@ func Mount(ofs *ocifs.OCIFS, imgRef string, opts ...Option) (*ImageMount, error)
 // its projection has not yet published.
 func ReportOf(ofs *ocifs.OCIFS, id string) (Report, bool, error) {
 	if ofs == nil {
-		return Report{}, false, errors.New("mount: nil OCIFS store")
+		return Report{}, false, ErrNilStore
 	}
 	st, _, _ := ofs.MountState(store.Internal{})
+	if st == nil {
+		return Report{}, false, ErrNilStore
+	}
 	rec, err := st.MountRecord(context.Background(), id)
 	if err != nil {
 		return Report{}, false, err

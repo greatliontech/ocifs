@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 
@@ -49,20 +48,32 @@ const (
 // writer's refusal — leaves the writer holding a partial archive,
 // as any stream does.
 func (s *Store) Archive(ctx context.Context, img *Image, w io.Writer, form ArchiveForm) (oci.Digest, error) {
+	if s == nil || s.bk == nil {
+		return oci.Digest{}, ErrNilStore
+	}
+	if img == nil {
+		return oci.Digest{}, ErrNilImage
+	}
+	if w == nil {
+		return oci.Digest{}, ErrNilWriter
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if form != DockerArchive && form != OCILayout {
-		return oci.Digest{}, fmt.Errorf("archive %s: no archive form %d", img.h, form)
+		return oci.Digest{}, ErrInvalidArchiveForm
 	}
 	opClaim, err := s.BeginOp(ctx, opKindArchive, []oci.Digest{img.h}, nil)
 	if err != nil {
 		if errors.Is(err, ErrCondemned) {
-			return oci.Digest{}, fmt.Errorf("archive %s: %w", img.h, ErrGone)
+			return oci.Digest{}, &GoneError{Kind: GoneCollected, Digest: img.h}
 		}
 		return oci.Digest{}, err
 	}
 	defer func() { _ = s.EndOp(context.WithoutCancel(ctx), opClaim) }()
 	m, raw, err := s.retainedManifest(img.h)
 	if err != nil {
-		return oci.Digest{}, fmt.Errorf("archive %s: the manifest: %w", img.h, err)
+		return oci.Digest{}, err
 	}
 	cfgDigest := oci.FromV1Hash(m.Config.Digest)
 	blobs := []oci.Digest{cfgDigest}
@@ -71,7 +82,10 @@ func (s *Store) Archive(ctx context.Context, img *Image, w io.Writer, form Archi
 	}
 	for _, h := range blobs {
 		if _, err := os.Stat(s.ociBlobPath(h)); err != nil {
-			return oci.Digest{}, fmt.Errorf("archive %s: blob %s: %w", img.h, h, blobErr(err))
+			if errors.Is(err, os.ErrNotExist) {
+				return oci.Digest{}, &GoneError{Kind: GoneCollected, Digest: img.h, Blob: h}
+			}
+			return oci.Digest{}, err
 		}
 	}
 	tw := tar.NewWriter(&ctxWriter{ctx: ctx, w: w})
@@ -93,8 +107,8 @@ func (s *Store) Archive(ctx context.Context, img *Image, w io.Writer, form Archi
 		if err := writeBytes(tw, "manifest.json", manifest); err != nil {
 			return oci.Digest{}, err
 		}
-		if err := s.writeBlob(tw, entry.Config, cfgDigest); err != nil {
-			return oci.Digest{}, fmt.Errorf("archive %s: blob %s: %w", img.h, cfgDigest, err)
+		if err := s.writeBlob(tw, entry.Config, img.h, cfgDigest); err != nil {
+			return oci.Digest{}, err
 		}
 		writtenLayers := make(map[oci.Digest]struct{}, len(m.Layers))
 		for i, l := range m.Layers {
@@ -103,8 +117,8 @@ func (s *Store) Archive(ctx context.Context, img *Image, w io.Writer, form Archi
 				continue
 			}
 			writtenLayers[ld] = struct{}{}
-			if err := s.writeBlob(tw, entry.Layers[i], ld); err != nil {
-				return oci.Digest{}, fmt.Errorf("archive %s: blob %s: %w", img.h, ld, err)
+			if err := s.writeBlob(tw, entry.Layers[i], img.h, ld); err != nil {
+				return oci.Digest{}, err
 			}
 		}
 		id = cfgDigest
@@ -144,8 +158,8 @@ func (s *Store) Archive(ctx context.Context, img *Image, w io.Writer, form Archi
 				continue
 			}
 			writtenBlobs[h] = struct{}{}
-			if err := s.writeBlob(tw, "blobs/"+h.Algorithm+"/"+h.Hex, h); err != nil {
-				return oci.Digest{}, fmt.Errorf("archive %s: blob %s: %w", img.h, h, err)
+			if err := s.writeBlob(tw, "blobs/"+h.Algorithm+"/"+h.Hex, img.h, h); err != nil {
+				return oci.Digest{}, err
 			}
 		}
 		id = img.h
@@ -161,20 +175,26 @@ func (s *Store) Archive(ctx context.Context, img *Image, w io.Writer, form Archi
 func (s *Store) retainedManifest(h oci.Digest) (*v1.Manifest, []byte, error) {
 	raw, err := os.ReadFile(s.ociBlobPath(h))
 	if err != nil {
-		return nil, nil, blobErr(err)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil, &GoneError{Kind: GoneCollected, Digest: h, Blob: h}
+		}
+		return nil, nil, err
 	}
 	m, err := v1.ParseManifest(bytes.NewReader(raw))
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, &ArtifactError{Kind: ArtifactInvalidManifest, Digest: h, detail: err.Error()}
 	}
 	return m, raw, nil
 }
 
 // writeBlob writes the retained blob at h as the archive entry name.
-func (s *Store) writeBlob(tw *tar.Writer, name string, h oci.Digest) error {
+func (s *Store) writeBlob(tw *tar.Writer, name string, imgDigest, h oci.Digest) error {
 	f, err := os.Open(s.ociBlobPath(h))
 	if err != nil {
-		return blobErr(err)
+		if errors.Is(err, os.ErrNotExist) {
+			return &GoneError{Kind: GoneCollected, Digest: imgDigest, Blob: h}
+		}
+		return err
 	}
 	defer f.Close()
 	fi, err := f.Stat()
@@ -216,13 +236,4 @@ func (c *ctxWriter) Write(p []byte) (int, error) {
 		return 0, err
 	}
 	return c.w.Write(p)
-}
-
-// blobErr names an absent blob as gone: the acquisition's content
-// collected from under the image, which a re-acquisition restores.
-func blobErr(err error) error {
-	if errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("%w (collected since the acquisition)", ErrGone)
-	}
-	return err
 }

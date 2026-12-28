@@ -4,7 +4,6 @@ package mount
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"os"
 
@@ -24,10 +23,10 @@ func platformResolveUpper(im *ImageMount, img *store.Image) error {
 	case im.upperDir != "":
 		fi, err := os.Stat(im.upperDir)
 		if err != nil {
-			return fmt.Errorf("upper directory: %w", err)
+			return err
 		}
 		if !fi.IsDir() {
-			return fmt.Errorf("upper %q is not a directory", im.upperDir)
+			return &MountError{Kind: MountUpperNotDir, Op: "upper", Path: im.upperDir}
 		}
 		im.upperRoot = im.upperDir
 	case im.upperName != "":
@@ -77,7 +76,7 @@ func platformMount(im *ImageMount, _ string, _ *store.Image, view *layer.View, m
 	}
 	srv, err := fs.Mount(mountPoint, root, opts)
 	if err != nil {
-		return nil, err
+		return nil, wrapMountBackendErr("mount", mountPoint, err)
 	}
 	return srv, nil
 }

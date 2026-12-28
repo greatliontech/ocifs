@@ -95,16 +95,25 @@
 // # Errors
 //
 // Package-level sentinel errors share the immutable string-backed [Error] type:
-// [ErrIntegrity], [ErrGone], [ErrCondemned], [ErrRegistry], [ErrNotFound],
-// [ErrRejectedCarrier], [ErrTagTaken], [ErrNilStore], [ErrInvalidMountID],
-// [ErrInvalidUpperName], [ErrMountNotFound], [ErrCorruptBookkeeping],
-// [ErrCommitUnsupported], [ErrInvalidDigest], [ErrInvalidPlatform],
-// [ErrPlatformMismatch], [ErrInvalidReference], [ErrLocalNamespace], [ErrAuth],
-// [ErrPathEscape], [ErrCorruptUpper], and [ErrInvalidExtraDir]. Match sentinels
-// with [errors.Is] and structured errors ([*IntegrityError],
-// [*VerificationError], [*RegistryError], [*UpperBaseError],
-// [*ReferenceError], [*PlatformError], [*LayerError], [*ExportError],
-// [*UpperError], [*ProjectionError]) with [errors.As].
+// [ErrNilStore], [ErrNilRegistry], [ErrNilIndex], [ErrNilImage], [ErrNilWriter],
+// [ErrEmptyWorkDir], [ErrEmptyPath], [ErrMissingUpper], [ErrMultipleUppers],
+// [ErrInvalidMountID], [ErrMountNotFound], [ErrInvalidUpperName],
+// [ErrCorruptBookkeeping], [ErrCommitUnsupported], [ErrPreLayoutStore],
+// [ErrPreDatabaseStore], [ErrPrePandoStore], [ErrIncompatibleBookkeepingStore],
+// [ErrLockingUnsound], [ErrInvalidPullPolicy], [ErrPolicyNever],
+// [ErrInvalidArchiveForm], [ErrInvalidCompression], [ErrInUse], [ErrGone],
+// [ErrDamagedLocalImage], [ErrCondemned], [ErrRegistry], [ErrNotFound],
+// [ErrUnexpectedHTTPStatus], [ErrIntegrity], [ErrArtifactFormat],
+// [ErrBuildSpec], [ErrTagTaken], [ErrRejectedCarrier], [ErrInvalidDigest],
+// [ErrInvalidPlatform], [ErrPlatformMismatch], [ErrInvalidReference],
+// [ErrLocalNamespace], [ErrAuth], [ErrPathEscape], [ErrCorruptUpper], and
+// [ErrInvalidExtraDir]. Match sentinels with [errors.Is] and structured errors
+// ([*ReferenceError], [*PlatformError], [*StoreError] including
+// [StoreBookkeepingIO], [*InUseError], [*PolicyError], [*GoneError],
+// [*ArtifactError], [*AuthError], [*TagTakenError], [*CarrierError],
+// [*BuildError], [*RegistryError], [*VerificationError], [*IntegrityError],
+// [*UpperBaseError], [*LayerError], [*ExportError], [*UpperError],
+// [*ProjectionError]) with [errors.As].
 //
 // Normative contracts live under docs/specs/ (starting with docs/specs/api.md).
 package ocifs

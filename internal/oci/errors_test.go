@@ -545,6 +545,44 @@ func TestReferenceErrorEmitterMatrix(t *testing.T) {
 			wantValue: "OCIFS.LOCAL/commits:v1",
 			wantLocal: true,
 		},
+		{
+			name: "CarrierSubjectDigest_invalid_digest",
+			valid: func() error {
+				if _, err := ParseRemoteGGCRReference(validRemoteTag); err != nil {
+					return err
+				}
+				if _, err := ParseGGCRTag(validRemoteTag); err != nil {
+					return err
+				}
+				if _, err := ParseRemoteGGCRDigest(validRemoteDig); err != nil {
+					return err
+				}
+				repo, err := ParseGGCRRepository(validRepo)
+				if err != nil {
+					return err
+				}
+				wantDig := Digest{Algorithm: "sha256", Hex: validHex}
+				got, err := CarrierSubjectDigest(repo, wantDig)
+				if err != nil {
+					return err
+				}
+				if got.DigestStr() != wantDig.String() || got.Context().String() != validRepo {
+					return ErrInvalidReference
+				}
+				return nil
+			},
+			fault: func() error {
+				repo, err := ParseGGCRRepository(validRepo)
+				if err != nil {
+					return err
+				}
+				_, err = CarrierSubjectDigest(repo, Digest{Algorithm: "sha256", Hex: "bad"})
+				return err
+			},
+			wantKind:  RefInvalidDigest,
+			wantValue: "sha256:bad",
+			wantDig:   true,
+		},
 	}
 
 	for _, tc := range cases {
