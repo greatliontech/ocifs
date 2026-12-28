@@ -4,8 +4,8 @@ go 1.27.4
 
 require (
 	github.com/google/go-containerregistry v0.22.0
-	github.com/greatliontech/ocifs v0.17.1
-	github.com/greatliontech/ocifs/mount v0.17.1
+	github.com/greatliontech/ocifs v0.17.3
+	github.com/greatliontech/ocifs/mount v0.17.3
 	github.com/greatliontech/pando v0.2.1
 	github.com/spf13/cobra v1.10.2
 	pgregory.net/rapid v1.3.0
