@@ -954,15 +954,15 @@ func TestOperationalFaultMatrixExit1(t *testing.T) {
 	if err := os.MkdirAll(existingDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if code, _, _ := h.run("pull", host+"/fault/collide:v1", "-w", storeDir); code != 0 {
-		t.Fatal("seed pull collide:v1 failed")
+	if code, _, errOut := h.run("pull", "--platform", "linux/amd64", host+"/fault/collide:v1", "-w", storeDir); code != 0 {
+		t.Fatalf("seed pull collide:v1 failed: %s", errOut)
 	}
-	if code, _, _ := h.run("export", host+"/fault/collide:v1", existingDir, "-w", storeDir); code != 1 {
+	if code, _, _ := h.run("export", "--platform", "linux/amd64", host+"/fault/collide:v1", existingDir, "-w", storeDir); code != 1 {
 		t.Fatalf("export pre-existing dir exit = %d, want 1", code)
 	}
 	for _, args := range [][]string{
-		{"save", host + "/fault/collide:v1", existingDir, "-w", storeDir},
-		{"save", "--archive", host + "/fault/collide:v1", archive2, "-w", storeDir},
+		{"save", "--platform", "linux/amd64", host + "/fault/collide:v1", existingDir, "-w", storeDir},
+		{"save", "--archive", "--platform", "linux/amd64", host + "/fault/collide:v1", archive2, "-w", storeDir},
 		{"build", "--platform", "linux/amd64", "--layer", layer2, "--layout", existingDir},
 		{"build", "--platform", "linux/amd64", "--layer", layer2, "--archive", archive2},
 	} {
@@ -991,7 +991,7 @@ func TestOperationalFaultMatrixExit1(t *testing.T) {
 	if err := os.MkdirAll(collideDirTarget, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if code, _, _ := h.run("archive", host+"/fault/collide:v1", "-o", collideDirTarget, "-w", storeDir); code != 1 {
+	if code, _, _ := h.run("archive", "--platform", "linux/amd64", host+"/fault/collide:v1", "-o", collideDirTarget, "-w", storeDir); code != 1 {
 		t.Fatalf("archive rename-onto-dir exit = %d, want 1", code)
 	}
 	remEntries, err := os.ReadDir(archiveStageDir)
@@ -1002,7 +1002,7 @@ func TestOperationalFaultMatrixExit1(t *testing.T) {
 		t.Fatalf("failed archive left staging temp files in %s: %v", archiveStageDir, remEntries)
 	}
 	missingParentOut := filepath.Join(h.rootDir, "no-such-parent", "out.tar")
-	errStage := executeForTypedError(t, h.env, "archive", host+"/fault/collide:v1", "-o", missingParentOut, "-w", storeDir)
+	errStage := executeForTypedError(t, h.env, "archive", "--platform", "linux/amd64", host+"/fault/collide:v1", "-o", missingParentOut, "-w", storeDir)
 	var opErr *cliOpError
 	if !errors.As(errStage, &opErr) || !errors.Is(errStage, fs.ErrNotExist) {
 		t.Fatalf("archive missing parent err = %v, want *cliOpError wrapping fs.ErrNotExist", errStage)
@@ -1069,7 +1069,7 @@ func TestOperationalFaultMatrixExit1(t *testing.T) {
 		{"load", filepath.Join(h.rootDir, "no-such-archive.tar"), "-w", storeDir},
 		{"save", "sha256:" + strings.Repeat("f", 64), filepath.Join(h.rootDir, "save-fail"), "-w", storeDir},
 		{"save", host + "/fault/missing:v1", filepath.Join(h.rootDir, "save-fail-tag"), "-w", storeDir},
-		{"save", "--archive", host + "/fault/collide:v1", filepath.Join(fileNotDir, "sub", "out.tar.gz"), "-w", storeDir},
+		{"save", "--archive", "--platform", "linux/amd64", host + "/fault/collide:v1", filepath.Join(fileNotDir, "sub", "out.tar.gz"), "-w", storeDir},
 		{"layout", "verify", filepath.Join(h.rootDir, "no-such-layout")},
 		{"push", "./no-such-layout", host + "/fault/nope:v1"},
 		{"push", "./no-such-archive.tar.gz", host + "/fault/nope:v1", "--from", "source"},
@@ -1118,7 +1118,7 @@ func TestOperationalFaultMatrixExit1(t *testing.T) {
 	}
 
 	corruptIdxStore := filepath.Join(h.rootDir, "corrupt-idx-store")
-	if code, _, errOut := h.run("pull", host+"/fault/collide:v1", "-w", corruptIdxStore); code != 0 {
+	if code, _, errOut := h.run("pull", "--platform", "linux/amd64", host+"/fault/collide:v1", "-w", corruptIdxStore); code != 0 {
 		t.Fatalf("pull into corruptIdxStore: %s", errOut)
 	}
 	ociBlobsTier := filepath.Join(corruptIdxStore, "oci", "blobs")
@@ -1233,7 +1233,7 @@ func TestOperationalFaultMatrixExit1(t *testing.T) {
 	if err := os.MkdirAll(existingOutDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	renameDirErr := executeForTypedError(t, h.env, "archive", host+"/fault/collide:v1", "-o", existingOutDir, "-w", storeDir)
+	renameDirErr := executeForTypedError(t, h.env, "archive", "--platform", "linux/amd64", host+"/fault/collide:v1", "-o", existingOutDir, "-w", storeDir)
 	var renameOpErr *cliOpError
 	if !errors.As(renameDirErr, &renameOpErr) || renameOpErr.op != "commit archive" {
 		t.Fatalf("archive -o existingDir err = %v (%T), want *cliOpError(commit archive)", renameDirErr, renameDirErr)
@@ -1254,11 +1254,11 @@ func TestOperationalFaultMatrixExit1(t *testing.T) {
 	// Store-mode push ErrTagTaken refusal when destination tag points to a different digest,
 	// plus canceled-context propagation across ls, rm image, rm all, and gc!
 	holdStore := filepath.Join(h.rootDir, "hold-store")
-	if code, _, errOut := h.run("pull", host+"/fault/collide:v1", "-w", holdStore); code != 0 {
+	if code, _, errOut := h.run("pull", "--platform", "linux/amd64", host+"/fault/collide:v1", "-w", holdStore); code != 0 {
 		t.Fatalf("pull into holdStore: %s", errOut)
 	}
 	pushSyntheticImage(t, host+"/fault/other-tag:v1", "linux", "amd64", []tarEntrySpec{{name: "other.txt", body: "diff"}})
-	errStoreCollide := executeForTypedError(t, h.env, "push", host+"/fault/collide:v1", host+"/fault/other-tag:v1", "--from", "store", "-w", holdStore)
+	errStoreCollide := executeForTypedError(t, h.env, "push", "--platform", "linux/amd64", host+"/fault/collide:v1", host+"/fault/other-tag:v1", "--from", "store", "-w", holdStore)
 	if !errors.Is(errStoreCollide, ocifs.ErrTagTaken) {
 		t.Fatalf("store-mode colliding push err = %v, want ErrTagTaken", errStoreCollide)
 	}

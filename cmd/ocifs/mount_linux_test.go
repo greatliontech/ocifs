@@ -546,7 +546,7 @@ func TestLinuxMountInProcessSignalAndBrokenStdout(t *testing.T) {
 	// 3. External unmount without signal wakes `<-waitDone` and exits 0 cleanly (and while mounted,
 	// `rm image` refuses to remove a live-mounted local image with exit 1!).
 	localSaveDir := filepath.Join(h.rootDir, "local-layout")
-	if code, _, errOut := h.run("save", refStr, localSaveDir, "-w", storeDir); code != 0 {
+	if code, _, errOut := h.run("save", "--platform", "linux/amd64", refStr, localSaveDir, "-w", storeDir); code != 0 {
 		t.Fatalf("save localSaveDir: %s", errOut)
 	}
 	codeLoadLocal, localRefRaw, errOut := h.run("load", localSaveDir, "-w", storeDir)
@@ -571,7 +571,7 @@ func TestLinuxMountInProcessSignalAndBrokenStdout(t *testing.T) {
 	env3.stderr = &inprocStderr3
 	doneCh3 := make(chan int, 1)
 	go func() {
-		doneCh3 <- runCLI(t.Context(), env3, []string{"mount", localImgRef, extMnt, "-w", storeDir, "--id", "ext-1"})
+		doneCh3 <- runCLI(t.Context(), env3, []string{"mount", "--platform", "linux/amd64", localImgRef, extMnt, "-w", storeDir, "--id", "ext-1"})
 		_ = readyW3.Close()
 	}()
 	if _, err := bufio.NewReader(readyR3).ReadString('\n'); err != nil {

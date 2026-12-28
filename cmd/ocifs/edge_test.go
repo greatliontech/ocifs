@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -164,7 +165,7 @@ func TestEdgeMultiPlatformBuildInheritanceOverridesSaveAndPush(t *testing.T) {
 	// overrides over -f specs, and build --push --force overwriting an existing remote tag!
 	hStdin := newHarness(t)
 	hStdin.env.transport = srv.Client().Transport
-	hStdin.env.stdin = strings.NewReader(`{"config":{"entrypoint":["/bin/old"],"cmd":["--old"]},"platforms":{"linux/amd64":{"base":"` + baseLayout + `"},"linux/arm64":{"base":"` + baseLayout + `"}}}`)
+	hStdin.env.stdin = strings.NewReader(`{"config":{"entrypoint":["/bin/old"],"cmd":["--old"]},"platforms":{"linux/amd64":{"base":` + strconv.Quote(baseLayout) + `},"linux/arm64":{"base":` + strconv.Quote(baseLayout) + `}}}`)
 	code, outHumanBuild, errOut := hStdin.run("build", "-f", "-", "--clear-entrypoint", "--clear-cmd")
 	if code != 0 || !strings.HasPrefix(outHumanBuild, "sha256:") {
 		t.Fatalf("stdin build with --clear-entrypoint/--clear-cmd failed: code=%d out=%q err=%q", code, outHumanBuild, errOut)
@@ -244,7 +245,7 @@ func TestEdgeMultiPlatformBuildInheritanceOverridesSaveAndPush(t *testing.T) {
 	if code != 0 || strings.TrimSpace(resNever) != childBuilt.Digest {
 		t.Fatalf("resolve --policy never: code=%d out=%q err=%q", code, resNever, errOut)
 	}
-	code, _, errOut = h.run("push", childTag, host+"/edge/from-cached-tag:v1", "-w", storeDir)
+	code, _, errOut = h.run("push", childTag, host+"/edge/from-cached-tag:v1", "--platform", "linux/amd64", "-w", storeDir)
 	if code != 0 {
 		t.Fatalf("push cached tag in --from auto: %s", errOut)
 	}
