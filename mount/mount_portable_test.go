@@ -3,6 +3,7 @@ package mount
 import (
 	"archive/tar"
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"log"
@@ -326,5 +327,119 @@ func TestImageMountIDAndWithPlatform(t *testing.T) {
 	WithPlatform(wantPlat)(&cfg)
 	if cfg.platform == nil || *cfg.platform != wantPlat {
 		t.Fatalf("WithPlatform = %+v, want %+v", cfg.platform, wantPlat)
+	}
+}
+
+func TestMountWithPullPolicyAndWithVerifierPortable(t *testing.T) {
+	srv := httptest.NewServer(registry.New(registry.Logger(log.New(io.Discard, "", 0))))
+	t.Cleanup(srv.Close)
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	if err := tw.WriteHeader(&tar.Header{Name: "f", Typeflag: tar.TypeReg, Mode: 0o644, Size: 2}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(tw, "ok"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	layerBytes := buf.Bytes()
+	lyr, err := tarball.LayerFromOpener(func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(layerBytes)), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, err := mutate.AppendLayers(empty.Image, lyr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refStr := u.Host + "/test/mount-opts:v1"
+	ref, err := name.ParseReference(refStr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.Write(ref, img); err != nil {
+		t.Fatal(err)
+	}
+
+	scratch := scratchtest.In(t, filepath.Join(".scratch", "mount-policy-verifier"))
+
+	// 1. PullNever store ceiling refuses stronger WithPullPolicy before touching mounts/.
+	neverStore, err := ocifs.New(
+		ocifs.WithWorkDir(filepath.Join(scratch, "never")),
+		ocifs.WithPullPolicy(ocifs.PullNever),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { neverStore.Close() })
+
+	var pe *ocifs.PolicyError
+	if _, err := Mount(neverStore, refStr, WithPullPolicy(ocifs.PullAlways)); !errors.Is(err, ocifs.ErrPolicyNever) || !errors.As(err, &pe) || pe.Kind != ocifs.PolicyHeldAtNever {
+		t.Fatalf("Mount(WithPullPolicy(Always)) on PullNever store = %v (%+v)", err, pe)
+	}
+	if _, err := Mount(neverStore, refStr, WithPullPolicy(ocifs.PullPolicy(91))); !errors.Is(err, ocifs.ErrInvalidPullPolicy) {
+		t.Fatalf("Mount(WithPullPolicy(91)) = %v, want ErrInvalidPullPolicy", err)
+	}
+
+	// 2. Monotonic store-then-call verifier ordering on Mount:
+	//    store reject short-circuits mount WithVerifier; mount WithVerifier reject
+	//    aborts before creating any mounts/ state!
+	const (
+		errStoreDeny Error = "store verifier denied mount"
+		errMountDeny Error = "per-call verifier denied mount"
+	)
+	var rejectStore atomic.Bool
+	rejectStore.Store(true)
+	storeWork := filepath.Join(scratch, "work")
+	ofs, err := ocifs.New(
+		ocifs.WithWorkDir(storeWork),
+		ocifs.WithVerifier(func(_ context.Context, _ ocifs.ResolvedIdentity) error {
+			if rejectStore.Load() {
+				return errStoreDeny
+			}
+			return nil
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ofs.Close() })
+
+	callRan := false
+	var ve *ocifs.VerificationError
+	if _, err := Mount(ofs, refStr, WithVerifier(func(_ context.Context, _ ocifs.ResolvedIdentity) error {
+		callRan = true
+		return nil
+	})); !errors.Is(err, errStoreDeny) || !errors.As(err, &ve) || callRan {
+		t.Fatalf("Mount store reject did not short-circuit WithVerifier: err=%v callRan=%v", err, callRan)
+	}
+	if _, err := Mount(ofs, refStr, WithVerifier(nil)); !errors.Is(err, errStoreDeny) {
+		t.Fatalf("Mount(WithVerifier(nil)) disabled store verifier: %v", err)
+	}
+
+	// Uncached reference under WithPullPolicy(PullNever) fails before verifier runs.
+	rejectStore.Store(false)
+	if _, err := Mount(ofs, u.Host+"/test/absent:v1", WithPullPolicy(ocifs.PullNever)); !errors.Is(err, ocifs.ErrPolicyNever) {
+		t.Fatalf("Mount(WithPullPolicy(Never)) on uncached ref = %v, want ErrPolicyNever", err)
+	}
+
+	// Store admits, per-call WithVerifier rejects -> no orphan state under mounts/.
+	if _, err := Mount(ofs, refStr, WithID("rejected-mnt"), WithVerifier(func(_ context.Context, id ocifs.ResolvedIdentity) error {
+		if id.Reference != refStr || id.IsIndex || len(id.Platforms) != 0 {
+			t.Errorf("unexpected mount ResolvedIdentity: %+v", id)
+		}
+		return errMountDeny
+	})); !errors.Is(err, errMountDeny) || !errors.As(err, &ve) {
+		t.Fatalf("Mount(WithVerifier reject) = %v, want errMountDeny", err)
+	}
+	if ents, err := os.ReadDir(filepath.Join(storeWork, "mounts")); err != nil || len(ents) != 0 {
+		t.Fatalf("rejected Mount left mounts/ entries: %v (%v)", ents, err)
 	}
 }

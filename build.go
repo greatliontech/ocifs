@@ -33,7 +33,8 @@ import (
 )
 
 // Compression selects the deterministic framing applied to directory
-// layers assembled by BuildIndex.
+// layers assembled by BuildIndex and OCI Image Layout archives written
+// by Index.WriteArchive.
 type Compression uint8
 
 const (
@@ -1885,56 +1886,69 @@ func packageCanonicalLayer(
 	return res, nil
 }
 
-func compressDeterministicLayer(ctx context.Context, plat Platform, layerIdx int, uncomp []byte, compression Compression) (v1.Layer, error) {
-	diffID := oci.SHA256Bytes(uncomp)
+type nopWriteCloser struct {
+	io.Writer
+}
 
-	switch compression {
+func (nopWriteCloser) Close() error { return nil }
+
+func newDeterministicCompressedWriter(w io.Writer, comp Compression) (io.WriteCloser, error) {
+	switch comp {
+	case CompressionNone:
+		return nopWriteCloser{Writer: w}, nil
 	case CompressionGzip:
-		var cbuf bytes.Buffer
-		gw, err := gzip.NewWriterLevel(&cbuf, gzip.DefaultCompression)
-		if err != nil {
-			return nil, wrapBuildOperationalErr(ctx, BuildLayerWalk, plat, layerIdx, "", err)
-		}
+		gw := gzip.NewWriter(w)
 		gw.Name = ""
 		gw.Comment = ""
 		gw.Extra = nil
 		gw.ModTime = time.Time{}
 		gw.OS = 255
-		if _, err := gw.Write(uncomp); err != nil {
-			_ = gw.Close()
-			return nil, wrapBuildOperationalErr(ctx, BuildLayerWalk, plat, layerIdx, "", err)
-		}
-		if err := gw.Close(); err != nil {
-			return nil, wrapBuildOperationalErr(ctx, BuildLayerWalk, plat, layerIdx, "", err)
-		}
-		comp := cbuf.Bytes()
-		compDigest := oci.SHA256Bytes(comp)
-		return store.NewVerifiedLayer(comp, compDigest, diffID, types.OCILayer), nil
+		return gw, nil
 	case CompressionZstd:
-		var cbuf bytes.Buffer
-		zw, err := zstd.NewWriter(&cbuf,
+		return zstd.NewWriter(w,
 			zstd.WithEncoderConcurrency(1),
 			zstd.WithEncoderLevel(zstd.SpeedDefault),
 			zstd.WithEncoderCRC(true),
 			zstd.WithWindowSize(4<<20),
 			zstd.WithZeroFrames(true),
 		)
-		if err != nil {
-			return nil, wrapBuildOperationalErr(ctx, BuildLayerWalk, plat, layerIdx, "", err)
-		}
-		if _, err := zw.Write(uncomp); err != nil {
-			_ = zw.Close()
-			return nil, wrapBuildOperationalErr(ctx, BuildLayerWalk, plat, layerIdx, "", err)
-		}
-		if err := zw.Close(); err != nil {
-			return nil, wrapBuildOperationalErr(ctx, BuildLayerWalk, plat, layerIdx, "", err)
-		}
-		comp := cbuf.Bytes()
-		compDigest := oci.SHA256Bytes(comp)
-		return store.NewVerifiedLayer(comp, compDigest, diffID, types.OCILayerZStd), nil
 	default:
+		return nil, ErrInvalidCompression
+	}
+}
+
+func writeCompressedStream(w io.Writer, comp Compression, fn func(io.Writer) error) error {
+	cw, err := newDeterministicCompressedWriter(w, comp)
+	if err != nil {
+		return err
+	}
+	if err := fn(cw); err != nil {
+		_ = cw.Close()
+		return err
+	}
+	return cw.Close()
+}
+
+func compressDeterministicLayer(ctx context.Context, plat Platform, layerIdx int, uncomp []byte, compression Compression) (v1.Layer, error) {
+	diffID := oci.SHA256Bytes(uncomp)
+	if compression == CompressionNone {
 		return store.NewVerifiedLayer(uncomp, diffID, diffID, types.OCIUncompressedLayer), nil
 	}
+	mt := types.OCILayer
+	if compression == CompressionZstd {
+		mt = types.OCILayerZStd
+	}
+	var cbuf bytes.Buffer
+	err := writeCompressedStream(&cbuf, compression, func(cw io.Writer) error {
+		_, werr := cw.Write(uncomp)
+		return werr
+	})
+	if err != nil {
+		return nil, wrapBuildOperationalErr(ctx, BuildLayerWalk, plat, layerIdx, "", err)
+	}
+	comp := cbuf.Bytes()
+	compDigest := oci.SHA256Bytes(comp)
+	return store.NewVerifiedLayer(comp, compDigest, diffID, mt), nil
 }
 
 func copyExactFile(ctx context.Context, plat Platform, layerIdx int, dst io.Writer, treeRoot *os.Root, relSlash string, wantLFI fs.FileInfo, wantSize int64) error {

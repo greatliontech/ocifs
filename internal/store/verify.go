@@ -1,27 +1,60 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"slices"
 	"strings"
+
+	v1 "github.com/google/go-containerregistry/pkg/v1"
 
 	"github.com/greatliontech/ocifs/internal/oci"
 )
 
+// RequestOptions configures per-call platform selection, pull-policy
+// override, and monotonic per-call verification for ImageWithOptions
+// and ResolveWithOptions.
+type RequestOptions struct {
+	Platform *oci.Platform
+	Policy   *PullPolicy
+	Verifier Verifier
+}
+
+// ResolvedTop holds the verified top-level metadata produced by
+// resolving and structurally validating a manifest or image index.
+type ResolvedTop struct {
+	Reference string
+	Digest    oci.Digest
+	MediaType string
+	IsIndex   bool
+	Platforms []PlatformImage
+}
+
 // ResolvedIdentity is the verification seam's input
 // (docs/specs/verification-seam.md REQ-seam-input): the reference as
 // the consumer requested it, the top-level digest it resolved to,
-// and the top-level artifact's bytes. For a multi-platform image the
-// bytes are the image index — the artifact signatures are made over.
-// Platform selection happens only after the seam passes, so a
-// verifier targeting per-platform children derives their digests
-// from these bytes.
+// its canonical media type, index vs standalone manifest classification,
+// sorted platform child descriptors, and the top-level artifact's bytes.
+// For a multi-platform image the bytes are the image index — the
+// artifact signatures are made over. Platform selection happens only
+// after the seam passes.
 type ResolvedIdentity struct {
 	// Reference is the reference string as requested — tag or digest
 	// form, unresolved and unnormalized.
 	Reference string
 	// Digest is the resolved top-level digest.
 	Digest oci.Digest
+	// MediaType is the canonical media type of the top-level artifact.
+	MediaType string
+	// IsIndex reports whether the top-level artifact is an image index
+	// rather than a standalone image manifest.
+	IsIndex bool
+	// Platforms lists the deterministically sorted platform child
+	// descriptors declared on an image index (omitting unknown/unknown
+	// attestations and platformless entries), or an empty non-nil slice
+	// for a standalone image manifest.
+	Platforms []PlatformImage
 	// Artifact is the top-level artifact's bytes as retained: an
 	// image index for a multi-platform image, otherwise the image
 	// manifest. Network-fetched bytes were digest-verified on
@@ -80,18 +113,32 @@ func (e *VerificationError) Unwrap() error {
 	return e.Err
 }
 
-// verify runs the seam for one request after top-level resolution
-// and before any materialization for the request
-// (REQ-seam-position). The top-level artifact is read from the
-// retained oci/ tier: tag-form network resolutions retain it in
-// resolveTop, cached content's copy is retained by ingest order, and
-// the fetch branch below covers the rest — a digest-form request's
-// first contact as much as a damaged retained copy — by digest under
-// the ingest lock.
-func (s *Store) verify(ctx context.Context, req request, top oci.Digest, lg *leaseGuard) error {
-	if s.verifier == nil {
-		return nil
+func parseVerifiedManifestStructure(raw []byte, manDigest oci.Digest) (*v1.Manifest, error) {
+	m, err := v1.ParseManifest(bytes.NewReader(raw))
+	if err != nil {
+		return nil, &ArtifactError{Kind: ArtifactInvalidManifest, Digest: manDigest, detail: err.Error()}
 	}
+	if !oci.FromV1Hash(m.Config.Digest).Valid() {
+		return nil, &ArtifactError{Kind: ArtifactMissingDigest, Digest: manDigest, detail: "config descriptor has invalid or missing digest"}
+	}
+	for _, ld := range m.Layers {
+		ldDigest := oci.FromV1Hash(ld.Digest)
+		if !ldDigest.Valid() {
+			return nil, &ArtifactError{Kind: ArtifactMissingDigest, Digest: manDigest, detail: "layer descriptor has invalid or missing digest"}
+		}
+		if ld.MediaType.IsIndex() {
+			return nil, &ArtifactError{Kind: ArtifactNestedIndex, Digest: ldDigest}
+		}
+	}
+	return m, nil
+}
+
+// verify ensures the resolved top-level artifact is retained and
+// structurally valid in oci/ before any materialization or refs-row
+// publication, extracts its canonical metadata, and runs any
+// store-configured verifier followed monotonically by any per-call
+// verifier (REQ-seam-optional, REQ-seam-position, REQ-seam-input).
+func (s *Store) verify(ctx context.Context, req request, top oci.Digest, lg *leaseGuard) (ResolvedTop, error) {
 	raw, err := s.ensureManifest(ctx, nil, top)
 	if errors.Is(err, errIncomplete) {
 		f := s.newFetcher(req, top)
@@ -99,17 +146,77 @@ func (s *Store) verify(ctx context.Context, req request, top oci.Digest, lg *lea
 		// (REQ-store-single-writer, the reverse order deadlocks
 		// against the commit path).
 		if lerr := lg.ensure(ctx); lerr != nil {
-			return lerr
+			return ResolvedTop{}, lerr
 		}
 		s.ingestMu.Lock()
 		raw, err = s.ensureManifest(ctx, f, top)
 		s.ingestMu.Unlock()
 	}
 	if err != nil {
-		return err
+		return ResolvedTop{}, err
 	}
-	if err := s.verifier(ctx, ResolvedIdentity{Reference: req.rawRef, Digest: top, Artifact: raw}); err != nil {
-		return &VerificationError{Reference: req.rawRef, Digest: top, Err: err}
+
+	kind, probeMT, err := manifestKind(raw)
+	if err != nil {
+		return ResolvedTop{}, withArtifactDigest(err, top)
 	}
-	return nil
+	var platforms []PlatformImage
+	if kind == kindIndex {
+		im, perr := v1.ParseIndexManifest(bytes.NewReader(raw))
+		if perr != nil {
+			return ResolvedTop{}, &ArtifactError{Kind: ArtifactInvalidIndex, Digest: top, detail: perr.Error()}
+		}
+		platforms = make([]PlatformImage, 0, len(im.Manifests))
+		for _, d := range im.Manifests {
+			childDigest := oci.FromV1Hash(d.Digest)
+			if !childDigest.Valid() {
+				return ResolvedTop{}, &ArtifactError{Kind: ArtifactMissingDigest, Digest: top, detail: "index manifest descriptor has invalid or missing digest"}
+			}
+			if d.MediaType.IsIndex() {
+				return ResolvedTop{}, &ArtifactError{Kind: ArtifactNestedIndex, Digest: childDigest}
+			}
+			if hasRunnablePlatform(d.Platform) {
+				platforms = append(platforms, PlatformImage{
+					Platform: oci.FromV1Platform(*d.Platform),
+					Digest:   childDigest,
+				})
+			}
+		}
+		slices.SortFunc(platforms, comparePlatformImage)
+	} else {
+		if _, err := parseVerifiedManifestStructure(raw, top); err != nil {
+			return ResolvedTop{}, err
+		}
+		platforms = []PlatformImage{}
+	}
+
+	mediaType := string(probeMT)
+	isIndex := kind == kindIndex
+	makeIdentity := func() ResolvedIdentity {
+		return ResolvedIdentity{
+			Reference: req.rawRef,
+			Digest:    top,
+			MediaType: mediaType,
+			IsIndex:   isIndex,
+			Platforms: slices.Clone(platforms),
+			Artifact:  slices.Clone(raw),
+		}
+	}
+	if s.verifier != nil {
+		if verr := s.verifier(ctx, makeIdentity()); verr != nil {
+			return ResolvedTop{}, &VerificationError{Reference: req.rawRef, Digest: top, Err: verr}
+		}
+	}
+	if req.verifier != nil {
+		if verr := req.verifier(ctx, makeIdentity()); verr != nil {
+			return ResolvedTop{}, &VerificationError{Reference: req.rawRef, Digest: top, Err: verr}
+		}
+	}
+	return ResolvedTop{
+		Reference: req.rawRef,
+		Digest:    top,
+		MediaType: mediaType,
+		IsIndex:   isIndex,
+		Platforms: platforms,
+	}, nil
 }

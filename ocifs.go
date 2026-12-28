@@ -119,18 +119,22 @@ func WithDefaultPlatform(p Platform) Option {
 }
 
 // Verifier is the verification seam's consumer-supplied hook
-// (docs/specs/verification-seam.md): it judges every acquisition's
-// resolved identity against the consumer's trust policy, after
-// top-level resolution and before any content is materialized for
-// the request — cached content included. ocifs ships no
-// implementation and depends on no signature tooling. Without a
-// configured Verifier, no verification occurs.
+// (docs/specs/verification-seam.md): it judges every acquisition's or
+// resolution's resolved identity against the consumer's trust policy,
+// after top-level resolution and before any content is materialized for
+// the request — cached content included. A verifier may be configured
+// store-wide at construction ([WithVerifier]) and monotonically per
+// call ([ResolveWithVerifier], [PullWithVerifier],
+// [ExportWithVerifier], [CommitWithVerifier]). ocifs ships no
+// implementation and depends on no signature tooling.
 type Verifier = store.Verifier
 
-// ResolvedIdentity is what a Verifier receives: the reference as
-// requested, the resolved top-level digest, and the top-level
-// artifact's bytes (the image index for a multi-platform image —
-// platform selection happens only after the seam passes).
+// ResolvedIdentity is what a Verifier receives: an isolated copy of the
+// reference as requested, the resolved top-level digest, its canonical
+// media type, whether the top-level artifact is an image index, its
+// sorted platform child descriptors, and the top-level artifact's bytes
+// (the image index for a multi-platform image — platform selection
+// happens only after the seam passes).
 type ResolvedIdentity = store.ResolvedIdentity
 
 // WithVerifier configures the verification seam's hook
@@ -296,6 +300,8 @@ type PullOption func(*pullReq)
 
 type pullReq struct {
 	platform *Platform
+	policy   *PullPolicy
+	verifier Verifier
 }
 
 // PullWithPlatform requests an explicit platform: index selection is
@@ -306,9 +312,29 @@ func PullWithPlatform(p Platform) PullOption {
 	}
 }
 
+// PullWithPolicy overrides the store's pull policy for this pull call
+// alone (api.md REQ-api-acquire, store.md REQ-store-pull-policy). A
+// store configured with PullNever refuses any stronger per-call policy
+// with *PolicyError{Kind: PolicyHeldAtNever}.
+func PullWithPolicy(p PullPolicy) PullOption {
+	return func(r *pullReq) {
+		r.policy = &p
+	}
+}
+
+// PullWithVerifier supplies an additional per-call Verifier executed
+// monotonically after any store-configured Verifier for this pull call
+// alone (verification-seam.md REQ-seam-optional). A nil Verifier leaves
+// any store-configured Verifier in effect.
+func PullWithVerifier(v Verifier) PullOption {
+	return func(r *pullReq) {
+		r.verifier = v
+	}
+}
+
 // Pull materializes imageRef — tag or digest form, resolved per the
-// pull policy — and returns the image. Digest-form references are
-// materialized without any tag re-resolution
+// store's or per-call pull policy — and returns the image. Digest-form
+// references are materialized without any tag re-resolution
 // (REQ-store-digest-entry).
 func (o *OCIFS) Pull(ctx context.Context, imageRef string, opts ...PullOption) (*Image, error) {
 	if o == nil || o.store == nil {
@@ -323,49 +349,75 @@ func (o *OCIFS) Pull(ctx context.Context, imageRef string, opts ...PullOption) (
 			opt(&r)
 		}
 	}
-	img, err := o.store.Image(ctx, imageRef, r.platform)
+	img, err := o.store.ImageWithOptions(ctx, imageRef, store.RequestOptions{
+		Platform: r.platform,
+		Policy:   r.policy,
+		Verifier: r.verifier,
+	})
 	if err != nil {
 		return nil, err
 	}
 	return o.newImage(img), nil
 }
 
-// Resolved is what a resolution yields: the reference as requested
-// and the top-level digest it resolved to, admitted by the
-// verification seam where one is configured.
+// Resolved is what a resolution yields: the reference as requested,
+// the top-level digest it resolved to, its canonical media type,
+// whether the top-level artifact is an image index, and its sorted
+// per-platform child manifest descriptors, admitted by the
+// verification seam where one is configured (api.md REQ-api-resolve).
 type Resolved struct {
 	// Reference is the reference exactly as requested.
 	Reference string
 	// Digest is the top-level digest the reference resolved to: the
 	// index of a multi-platform image, the manifest otherwise.
 	Digest Digest
+	// MediaType is the canonical media type of the top-level artifact.
+	MediaType string
+	// IsIndex reports whether the top-level artifact is an image index
+	// rather than a standalone image manifest.
+	IsIndex bool
+	// Platforms lists the deterministically sorted platform child
+	// descriptors declared on an image index (omitting unknown/unknown
+	// attestations and platformless descriptors), or an empty non-nil
+	// slice for a standalone image manifest.
+	Platforms []PlatformImage
 }
 
 // ResolveOption shapes one resolution.
 type ResolveOption func(*resolveReq)
 
 type resolveReq struct {
-	policy PullPolicy
+	policy   *PullPolicy
+	verifier Verifier
 }
 
-// ResolveUnder resolves under the given pull policy in place of the
-// store's, for this call alone (api.md REQ-api-resolve): a consumer
-// re-resolving a reference it holds cached asks Always of the one
-// call. A store held at Never grants no call a policy past it.
-func ResolveUnder(p PullPolicy) ResolveOption {
+// ResolveWithPolicy resolves under the given pull policy in place of
+// the store's, for this call alone (api.md REQ-api-resolve): a consumer
+// re-resolving a reference it holds cached asks PullAlways of the one
+// call. A store configured with PullNever refuses any stronger per-call
+// policy with *PolicyError{Kind: PolicyHeldAtNever}.
+func ResolveWithPolicy(p PullPolicy) ResolveOption {
 	return func(r *resolveReq) {
-		r.policy = p
+		r.policy = &p
 	}
 }
 
-// Resolve resolves imageRef — tag or digest form, per the store's
-// pull policy or the one an option states for this call alone
-// (ResolveUnder) — to its top-level digest and runs the verification
-// seam on it exactly as an acquisition would, materializing nothing
-// (api.md REQ-api-resolve): for a consumer whose substrate fetches
-// the content itself by that digest, this is the whole of the
-// acquisition. A digest-form reference resolves to itself and still
-// runs the seam.
+// ResolveWithVerifier supplies an additional per-call Verifier executed
+// monotonically after any store-configured Verifier for this resolution
+// call alone (verification-seam.md REQ-seam-optional). A nil Verifier
+// leaves any store-configured Verifier in effect.
+func ResolveWithVerifier(v Verifier) ResolveOption {
+	return func(r *resolveReq) {
+		r.verifier = v
+	}
+}
+
+// Resolve resolves imageRef — tag or digest form, per the store's pull
+// policy or ResolveWithPolicy — to its top-level artifact metadata,
+// runs the store-configured and optional per-call verification seam,
+// and records the reference-cache entry on admission while
+// materializing no child manifests, configs, or layers (api.md
+// REQ-api-resolve).
 func (o *OCIFS) Resolve(ctx context.Context, imageRef string, opts ...ResolveOption) (*Resolved, error) {
 	if o == nil || o.store == nil {
 		return nil, ErrNilStore
@@ -373,17 +425,26 @@ func (o *OCIFS) Resolve(ctx context.Context, imageRef string, opts ...ResolveOpt
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	r := resolveReq{policy: o.pullPolicy}
+	var r resolveReq
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&r)
 		}
 	}
-	h, err := o.store.ResolveUnder(ctx, imageRef, r.policy)
+	top, err := o.store.ResolveWithOptions(ctx, imageRef, store.RequestOptions{
+		Policy:   r.policy,
+		Verifier: r.verifier,
+	})
 	if err != nil {
 		return nil, err
 	}
-	return &Resolved{Reference: imageRef, Digest: h}, nil
+	return &Resolved{
+		Reference: top.Reference,
+		Digest:    top.Digest,
+		MediaType: top.MediaType,
+		IsIndex:   top.IsIndex,
+		Platforms: top.Platforms,
+	}, nil
 }
 
 // Keychain is the store's credential resolution (api.md

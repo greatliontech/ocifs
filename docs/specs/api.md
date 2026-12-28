@@ -4,10 +4,11 @@ The `ocifs` repository exposes two Go modules: the root `ocifs`
 module (`github.com/greatliontech/ocifs`), providing store
 initialization, credential resolution, stateless registry operations,
 image acquisition, resolution, signature-carrier discovery,
-deterministic image-index building, OCI image-layout reading and
-writing, local archive and index ingest, export, archive, commit,
-holds, read-only store inspection, removal, and garbage collection with
-zero filesystem-mount dependencies, and the nested `mount` module
+deterministic image-index building, store-free local OCI layout and
+archive detection, reading, and writing, local archive and index
+ingest, export, archive, commit, holds, read-only store inspection,
+removal, and garbage collection with zero filesystem-mount
+dependencies, and the nested `mount` module
 (`github.com/greatliontech/ocifs/mount`), providing live filesystem
 projection mounting, mount-report inspection, and the `ocifs`
 (`mount/cmd/ocifs`) and `ocifs-fskit` (`mount/cmd/ocifs-fskit`) CLIs.
@@ -68,20 +69,38 @@ the pull policy and platform rules in `store.md`, and by digest with
 explicit platform (`store.md` REQ-store-digest-entry). Both yield a
 materialized image whose config file is accessible to the consumer,
 and both run the verification seam (`verification-seam.md`) when a
-verifier is configured.
+verifier is configured at construction or per call. Every
+by-reference acquisition — including pull, mount, export, and commit
+base resolution — runs under the store's pull policy unless the call
+states one for itself alone, subject to the store's `Never` ceiling
+(`store.md` REQ-store-pull-policy), and runs any per-call verifier
+monotonically after any store-configured verifier
+(`verification-seam.md` REQ-seam-optional).
 
 **REQ-api-resolve** (behavior): The library MUST offer resolution by
 reference string (tag or digest form), resolved per the pull policy
-and running the verification seam exactly as an acquisition would,
-that yields the resolved top-level digest and materializes nothing:
-no layer content is fetched, unpacked, or exported, and the
-reference cache records nothing, since nothing was ingested. The
-policy a resolution runs under is the store's unless the call states
-one for itself alone — a consumer re-resolving a reference it holds
-cached asks `Always` of that call — and a store held at `Never` is
-its consumer's word that it dials for nothing: a call asks nothing
-past it, and is refused. An acquisition runs under the store's
-policy alone.
+and running the verification seam (`verification-seam.md`, including
+any per-call verifier monotonically after any store-configured
+verifier) after ensuring the resolved top-level artifact is retained
+and structurally valid in `oci/`, yielding the requested reference,
+the resolved top-level digest, its canonical media type, whether the
+top-level artifact is an image index, and its sorted per-platform
+child manifest descriptors (omitting `unknown/unknown` attestations
+and platformless entries, and empty for a standalone manifest, whose
+configuration and layer blobs are never fetched by resolution). An
+admitted resolution records the reference-cache entry for the
+top-level digest under the ingest lease (`store.md`
+REQ-store-ingest-order, REQ-store-gc-safe) while materializing no
+child manifests, configurations, layer blobs, layer indexes, or
+exports and appending nothing to `oci/index.json`, so subsequent
+resolutions under `IfNotPresent` or `Never` answer offline from the
+retained top-level artifact and subsequent acquisitions under
+`IfNotPresent` materialize missing child and layer blobs by digest
+through that cached top-level identity. The policy a resolution runs
+under is the store's unless the call states one for itself alone — a
+consumer re-resolving a reference it holds cached asks `Always` of
+that call — and a store held at `Never` grants no call a policy past
+it.
 
 ## Mount
 
@@ -167,18 +186,22 @@ construction.
 
 **REQ-api-commit** (behavior): The library MUST offer commit of an
 upper over its base image (`writable.md`): the base by reference
-(resolved per the pull policy, the verification seam governing like
-any acquisition), the upper in either mount form, no live mount
-required; the result is the committed image, acquirable by its
-digest under the store's local namespace (`store.md`).
+(resolved per the store's or per-call pull policy, with the
+store-configured and optional per-call verification seam governing
+base acquisition like any acquisition), the upper in either mount
+form, no live mount required; the result is the committed image,
+acquirable by its digest under the store's local namespace
+(`store.md`), where post-commit local re-acquisition runs only any
+store-configured verifier.
 
 ## Export
 
 **REQ-api-export** (behavior): The library MUST offer export of a
 materialized image into a caller-supplied target directory or the
 store-managed export cache, per `export.md` — by reference string,
-resolved per the pull policy and running the verification seam like
-any acquisition, and from an image already acquired — pulled or
+resolved per the store's or per-call pull policy and running the
+store-configured and optional per-call verification seam like any
+acquisition, and from an image already acquired — pulled or
 committed — which exports exactly what that acquisition
 materialized, its selected platform included, with no second
 resolution and no second seam run: a consumer that needs both the
@@ -407,18 +430,32 @@ manifest descriptors, and deep-copied per-platform child image
 configurations looked up by child manifest digest while rejecting
 unknown or non-platform-child digests.
 
-**REQ-api-layout** (behavior): The library MUST support offline OCI
-image-layout directories: atomically staging and writing any verified
-image index to a new directory with `0755` directories and `0644`
-files while refusing pre-existing target paths and removing staging
-directories on failure, and reading and cryptographically verifying an
-existing layout directory offline while refusing symbolic links
-anywhere in the layout tree, unwrapping a single-entry top-level
-wrapper index when present, and verifying index, child manifest,
-configuration, platform consistency and uniqueness, and layer blob
-SHA-256 digests, yielding a verified image index whose per-platform
-child manifest descriptors and deep-copied child image configurations
-are inspectable by child manifest digest.
+**REQ-api-layout** (behavior): The library MUST support store-free
+local OCI layouts and archives: atomically staging and writing any
+verified image index to a new OCI image-layout directory with `0755`
+directories and `0644` files while refusing pre-existing target paths
+and removing staging directories on failure; streaming any verified
+image index deterministically as an OCI image-layout PAX tar archive
+(uncompressed, deterministic gzip, or deterministic single-threaded
+zstd, validating preconditions and index structure before writing any
+byte and verifying every streamed blob's declared size and SHA-256
+digest); classifying any local filesystem path without opening a
+store or extracting archives into layout directory, tar/gzip/zstd
+archive file, or neither while refusing empty paths and symbolic
+links at the probed path or `oci-layout` marker; reading and
+cryptographically verifying a strict OCI image-layout directory
+offline while refusing symbolic links anywhere in the layout tree and
+archive files; and reading and cryptographically verifying any local
+OCI image-layout directory, OCI image-layout tar, gzipped-tar, or
+zstd-compressed tar archive, or `docker save` archive into a verified
+image index without opening a store on disk (unwrapping a
+single-entry top-level wrapper index when present, normalizing
+missing index-descriptor platforms from child configurations,
+skipping `unknown/unknown` attestation descriptors, and verifying
+index, child manifest, configuration, platform uniqueness, layer
+SHA-256 digests, and uncompressed layer `diff_ids`), with
+per-platform child manifest descriptors and deep-copied child image
+configurations inspectable by child manifest digest.
 
 **REQ-api-load** (behavior): The store MUST offer symmetric local
 image-index ingestion and export: ingesting a verified image index or

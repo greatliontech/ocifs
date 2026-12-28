@@ -312,7 +312,7 @@ type PolicyErrorKind uint8
 const (
 	// PolicyInvalid reports a PullPolicy value outside IfNotPresent, Always, and Never.
 	PolicyInvalid PolicyErrorKind = iota
-	// PolicyHeldAtNever reports a per-call ResolveUnder policy stronger than a store configured with PullNever.
+	// PolicyHeldAtNever reports any per-call pull policy stronger than a store configured with PullNever.
 	PolicyHeldAtNever
 	// PolicyUncached reports a tag reference absent from the local refs cache under PullNever.
 	PolicyUncached

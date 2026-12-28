@@ -18,7 +18,9 @@
 // a client sharing an open store's credentials and transport):
 //
 //   - [WithPullPolicy] selects [PullIfNotPresent] (default), [PullAlways], or
-//     [PullNever].
+//     [PullNever] as the store's default policy ([ResolveWithPolicy],
+//     [PullWithPolicy], [ExportWithPolicy], and [CommitWithPolicy] override it
+//     per call, bounded by a store held at [PullNever]).
 //   - [WithDefaultPlatform] overrides the default target platform (host OS/arch,
 //     or linux/<arch> on macOS).
 //   - [WithAuthSource], [WithEnableDefaultKeychain], and [WithGetenv] configure
@@ -26,11 +28,13 @@
 //     the same credential resolver standalone.
 //   - [WithTransport] routes every registry round trip through a caller-supplied
 //     HTTP transport.
-//   - [WithVerifier] installs a consumer-supplied trust hook invoked after
-//     top-level resolution and before any content is materialized, including for
-//     cached references. [Registry.DiscoverCarriers] and [OCIFS.DiscoverCarriers]
-//     lazily enumerate OCI referrer and legacy signature-tag carriers for a
-//     digest.
+//   - [WithVerifier] installs a store-wide trust hook invoked after top-level
+//     resolution and before any content is materialized, including for cached
+//     references; [ResolveWithVerifier], [PullWithVerifier],
+//     [ExportWithVerifier], and [CommitWithVerifier] layer monotonic per-call
+//     verifiers after any store-wide hook. [Registry.DiscoverCarriers] and
+//     [OCIFS.DiscoverCarriers] lazily enumerate OCI referrer and legacy
+//     signature-tag carriers for a digest.
 //   - [WithVerifyCachedExports] enables integrity verification and atomic
 //     self-healing on every cached export served by the store.
 //   - [WithAutoGC] and [WithGCGrace] control automatic garbage collection after
@@ -40,12 +44,14 @@
 //
 // # Acquisition, Holds, Export, and Archiving
 //
-// [OCIFS.Resolve] resolves a tag or digest reference through the configured
-// [Verifier] without downloading or unpacking layer content, while
-// [Registry.Resolve] and [Registry.ListTags] perform stateless remote HEAD
-// resolution and paginated tag enumeration. [OCIFS.Pull] materializes the
-// platform-selected image into the local store and returns an [*Image] bound to
-// that store.
+// [OCIFS.Resolve] resolves a tag or digest reference through the store's and
+// any per-call [Verifier], caches the admitted top-level reference resolution,
+// and returns [*Resolved] metadata (digest, canonical media type, index vs
+// manifest classification, and sorted platform child descriptors) without
+// downloading or unpacking layer content, while [Registry.Resolve] and
+// [Registry.ListTags] perform stateless remote HEAD resolution and paginated
+// tag enumeration. [OCIFS.Pull] materializes the platform-selected image into
+// the local store and returns an [*Image] bound to that store.
 //
 // To protect an acquired image and its cached export from concurrent garbage
 // collection across reference removals, take a [*Hold] via [OCIFS.Hold] before
@@ -68,11 +74,19 @@
 // and [EntryOverride] ownership and permission overrides.
 //
 // [Index.WriteLayout] atomically writes a verified [*Index] to an OCI Image
-// Layout directory, and [ReadLayout] reads and cryptographically verifies an
-// existing layout offline. [Index.ConfigFile] returns a deep copy of any
-// platform child manifest's [*ConfigFile] by child digest. [Registry.Push]
-// publishes any verified [*Index] to an explicit tag reference, refusing to
-// overwrite another digest unless [PushWithForce] is supplied.
+// Layout directory, and [Index.WriteArchive] streams a verified [*Index]
+// deterministically as an OCI Image Layout PAX tar archive framed with
+// [CompressionNone], [CompressionGzip], or [CompressionZstd]. [DetectSource]
+// classifies a local filesystem path into [SourceLayout], [SourceArchive], or
+// [SourceNone] without opening a store or decompressing archives. [ReadLayout]
+// reads and cryptographically verifies a strict OCI Image Layout directory
+// offline, while [ReadSource] reads and cryptographically verifies an OCI Image
+// Layout directory, an OCI Image Layout archive, or a docker save archive into
+// a verified [*Index] without opening a store on disk. [Index.ConfigFile]
+// returns a deep copy of any platform child manifest's [*ConfigFile] by child
+// digest. [Registry.Push] publishes any verified [*Index] to an explicit tag
+// reference, refusing to overwrite another digest unless [PushWithForce] is
+// supplied.
 //
 // [OCIFS.LoadIndex] and [OCIFS.Load] ingest a verified [*Index], an OCI Image
 // Layout directory or archive, or a docker save tarball into the store's local

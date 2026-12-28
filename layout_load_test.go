@@ -28,6 +28,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/klauspost/compress/zstd"
+	"pgregory.net/rapid"
 
 	"github.com/greatliontech/ocifs/internal/oci"
 	"github.com/greatliontech/ocifs/internal/scratchtest"
@@ -1634,8 +1635,9 @@ func TestWriteLayoutAndLoadIndexRejectNegativeDescriptorSizes(t *testing.T) {
 
 	// Direct writeLayoutFile negative-size refusal before opening/creating target file.
 	unopenedPath := filepath.Join(scratch, "must-not-be-created")
-	if err := writeLayoutFile(unopenedPath, strings.NewReader("abc"), nil, -1); err == nil {
-		t.Fatal("writeLayoutFile accepted negative wantSize")
+	var negLayoutAE *ArtifactError
+	if err := writeLayoutFile(unopenedPath, "oci-layout", strings.NewReader("abc"), ArtifactInvalidIndex, nil, -1); !errors.Is(err, ErrArtifactFormat) || !errors.As(err, &negLayoutAE) || negLayoutAE.Kind != ArtifactSizeMismatch || negLayoutAE.Path != "oci-layout" {
+		t.Fatalf("writeLayoutFile(-1) = %v (%+v), want ArtifactSizeMismatch(oci-layout)", err, negLayoutAE)
 	}
 	if _, statErr := os.Lstat(unopenedPath); !errors.Is(statErr, fs.ErrNotExist) {
 		t.Fatalf("writeLayoutFile created %s despite negative wantSize", unopenedPath)
@@ -1998,5 +2000,1115 @@ func TestWriteLayoutSyntheticFaultyIndexAndDescriptorGuards(t *testing.T) {
 		if _, statErr := os.Lstat(outDir); !errors.Is(statErr, fs.ErrNotExist) {
 			t.Fatalf("%s: failed WriteLayout left target %s behind", tc.name, outDir)
 		}
+		var abuf bytes.Buffer
+		aErr := tc.idx.WriteArchive(&abuf, CompressionNone)
+		if !errors.Is(aErr, ErrArtifactFormat) || !errors.As(aErr, &ae) || ae.Kind != tc.wantKind {
+			t.Fatalf("%s: WriteArchive = %v (%+v), want ArtifactError(%v)", tc.name, aErr, ae, tc.wantKind)
+		}
 	}
+
+	// Additional prepareIndexLayout guards: RawManifest error, invalid child JSON, RawConfigFile error,
+	// Layers() error, layer count mismatch, nested index layer mediaType, and conflicting duplicate blob sizes.
+	extraChildFaults := []struct {
+		name     string
+		child    v1.Image
+		wantKind ArtifactErrorKind
+	}{
+		{
+			name:     "child_raw_manifest_err",
+			child:    tamperedManifestImage{Image: validChild, rawManErr: errSyntheticChild},
+			wantKind: ArtifactInvalidManifest,
+		},
+		{
+			name:     "child_invalid_manifest_json",
+			child:    tamperedManifestImage{Image: validChild, rawOverride: []byte("{bad-manifest")},
+			wantKind: ArtifactInvalidManifest,
+		},
+		{
+			name:     "child_raw_config_err",
+			child:    tamperedManifestImage{Image: validChild, rawCfgErr: errSyntheticChild},
+			wantKind: ArtifactInvalidConfig,
+		},
+		{
+			name:     "child_layers_err",
+			child:    tamperedManifestImage{Image: validChild, layersErr: errSyntheticChild},
+			wantKind: ArtifactInvalidLayer,
+		},
+		{
+			name:     "child_layer_count_mismatch",
+			child:    tamperedManifestImage{Image: validChild, layersOverride: []v1.Layer{}},
+			wantKind: ArtifactInvalidManifest,
+		},
+		{
+			name: "child_nested_index_layer_mediatype",
+			child: tamperedManifestImage{
+				Image:          validChild,
+				mutateManifest: func(m *v1.Manifest) { m.Layers[0].MediaType = types.OCIImageIndex },
+			},
+			wantKind: ArtifactNestedIndex,
+		},
+		{
+			name: "conflicting_duplicate_blob_size",
+			child: tamperedManifestImage{
+				Image: validChild,
+				mutateManifest: func(m *v1.Manifest) {
+					dup := m.Layers[0]
+					dup.Size = m.Layers[0].Size + 1
+					m.Layers = append(m.Layers, dup)
+				},
+				layersOverride: []v1.Layer{validLayers[0], validLayers[0]},
+			},
+			wantKind: ArtifactSizeMismatch,
+		},
+		{
+			name: "conflicting_layer_and_config_blob_size",
+			child: tamperedManifestImage{
+				Image: validChild,
+				mutateManifest: func(m *v1.Manifest) {
+					m.Layers[0].Digest = m.Config.Digest
+					m.Layers[0].Size = m.Config.Size + 1
+				},
+			},
+			wantKind: ArtifactSizeMismatch,
+		},
+	}
+	for _, ef := range extraChildFaults {
+		cd, derr := ef.child.Digest()
+		cs, serr := ef.child.Size()
+		if derr != nil || serr != nil {
+			cd = oci.ToV1Hash(validChildDig)
+			cs = validChildSize
+		}
+		ii := staticIndex{
+			im: &v1.IndexManifest{
+				SchemaVersion: 2,
+				MediaType:     types.OCIImageIndex,
+				Manifests:     []v1.Descriptor{{MediaType: types.OCIManifestSchema1, Size: cs, Digest: cd}},
+			},
+			images: map[v1.Hash]v1.Image{cd: ef.child},
+		}
+		td, _ := ii.Digest()
+		fIdx := &Index{idx: ii, digest: oci.FromV1Hash(td)}
+		var abuf bytes.Buffer
+		err := fIdx.WriteArchive(&abuf, CompressionNone)
+		var ae *ArtifactError
+		if !errors.Is(err, ErrArtifactFormat) || !errors.As(err, &ae) || ae.Kind != ef.wantKind || abuf.Len() != 0 {
+			t.Fatalf("%s: WriteArchive = %v (%+v) len=%d, want ArtifactError(%v) with 0 bytes", ef.name, err, ae, abuf.Len(), ef.wantKind)
+		}
+	}
+
+	if err := writeCompressedStream(io.Discard, Compression(99), func(io.Writer) error { return nil }); !errors.Is(err, ErrInvalidCompression) {
+		t.Fatalf("writeCompressedStream(invalid) = %v, want ErrInvalidCompression", err)
+	}
+
+	// 3. Upfront rawMan/rawCfg validation in prepareIndexLayout (0 bytes written in WriteArchive,
+	//    0 newly created parent dirs in WriteLayout) & logical ArtifactError coordinates in WriteLayout!
+	validCfgRaw, err := validChild.RawConfigFile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	validCfgDig := SHA256Bytes(validCfgRaw)
+	validLayerDigHash, err := validLayers[0].Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	validLayerPath := "blobs/sha256/" + validLayerDigHash.Hex
+	validChildPath := "blobs/sha256/" + validChildDig.Hex
+	validCfgPath := "blobs/sha256/" + validCfgDig.Hex
+
+	// Same-length flipped rawMan and rawCfg so size checks pass and SHA-256 digest checks trigger up front!
+	flippedManRaw := bytes.Clone(validChildRaw)
+	flippedManRaw[len(flippedManRaw)-1] ^= 0x01
+	flippedCfgRaw := bytes.Clone(validCfgRaw)
+	flippedCfgRaw[len(flippedCfgRaw)-1] ^= 0x01
+
+	noCfgDigRaw := bytes.ReplaceAll(validChildRaw, []byte(`,"digest":"`+validChildMan.Config.Digest.String()+`"`), nil)
+	if bytes.Equal(noCfgDigRaw, validChildRaw) {
+		noCfgDigRaw = bytes.ReplaceAll(validChildRaw, []byte(`"digest":"`+validChildMan.Config.Digest.String()+`",`), nil)
+	}
+
+	mkCustomIndex := func(desc v1.Descriptor, child v1.Image) *Index {
+		im := &v1.IndexManifest{
+			SchemaVersion: 2,
+			MediaType:     types.OCIImageIndex,
+			Manifests:     []v1.Descriptor{desc},
+		}
+		ii := staticIndex{
+			im:     im,
+			images: map[v1.Hash]v1.Image{desc.Digest: child},
+		}
+		td, _ := ii.Digest()
+		return &Index{idx: ii, digest: oci.FromV1Hash(td)}
+	}
+
+	cfgSizeMismatchChild := tamperedManifestImage{
+		Image:          validChild,
+		mutateManifest: func(m *v1.Manifest) { m.Config.Size = int64(len(validCfgRaw)) + 7 },
+	}
+	csmDig, _ := cfgSizeMismatchChild.Digest()
+	csmSize, _ := cfgSizeMismatchChild.Size()
+
+	otherValidHash := v1.Hash{Algorithm: "sha256", Hex: strings.Repeat("d", 64)}
+	cfgDigMismatchChild := tamperedManifestImage{
+		Image:          validChild,
+		mutateManifest: func(m *v1.Manifest) { m.Config.Digest = otherValidHash },
+	}
+	cdmDig, _ := cfgDigMismatchChild.Digest()
+	cdmSize, _ := cfgDigMismatchChild.Size()
+
+	noCfgDigChild := tamperedManifestImage{
+		Image:       validChild,
+		rawOverride: noCfgDigRaw,
+	}
+	ncdDig, _ := noCfgDigChild.Digest()
+	ncdSize, _ := noCfgDigChild.Size()
+
+	upfrontCases := []struct {
+		name       string
+		idx        *Index
+		wantKind   ArtifactErrorKind
+		wantPath   string
+		wantDigest Digest
+		wantActual Digest
+		wantLimit  int64
+	}{
+		{
+			name: "manifest_missing_digest",
+			idx: func() *Index {
+				rawNoDigIdx := []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json","size":10}]}`)
+				return &Index{
+					idx:    staticIndex{rawBytes: rawNoDigIdx},
+					digest: SHA256Bytes(rawNoDigIdx),
+				}
+			}(),
+			wantKind: ArtifactMissingDigest,
+		},
+		{
+			name: "manifest_size_mismatch",
+			idx: mkCustomIndex(v1.Descriptor{
+				MediaType: types.OCIManifestSchema1,
+				Size:      validChildSize + 5,
+				Digest:    oci.ToV1Hash(validChildDig),
+			}, validChild),
+			wantKind:   ArtifactSizeMismatch,
+			wantPath:   validChildPath,
+			wantDigest: validChildDig,
+			wantLimit:  validChildSize + 5,
+		},
+		{
+			name: "manifest_digest_mismatch",
+			idx: mkCustomIndex(v1.Descriptor{
+				MediaType: types.OCIManifestSchema1,
+				Size:      int64(len(flippedManRaw)),
+				Digest:    oci.ToV1Hash(validChildDig),
+			}, tamperedManifestImage{Image: validChild, rawOverride: flippedManRaw}),
+			wantKind:   ArtifactDigestMismatch,
+			wantPath:   validChildPath,
+			wantDigest: validChildDig,
+			wantActual: SHA256Bytes(flippedManRaw),
+		},
+		{
+			name: "config_missing_digest",
+			idx: mkCustomIndex(v1.Descriptor{
+				MediaType: types.OCIManifestSchema1,
+				Size:      ncdSize,
+				Digest:    ncdDig,
+			}, noCfgDigChild),
+			wantKind: ArtifactMissingDigest,
+		},
+		{
+			name: "config_size_mismatch",
+			idx: mkCustomIndex(v1.Descriptor{
+				MediaType: types.OCIManifestSchema1,
+				Size:      csmSize,
+				Digest:    csmDig,
+			}, cfgSizeMismatchChild),
+			wantKind:   ArtifactSizeMismatch,
+			wantPath:   validCfgPath,
+			wantDigest: validCfgDig,
+			wantLimit:  int64(len(validCfgRaw)) + 7,
+		},
+		{
+			name: "config_digest_mismatch",
+			idx: mkCustomIndex(v1.Descriptor{
+				MediaType: types.OCIManifestSchema1,
+				Size:      cdmSize,
+				Digest:    cdmDig,
+			}, cfgDigMismatchChild),
+			wantKind:   ArtifactDigestMismatch,
+			wantPath:   "blobs/sha256/" + otherValidHash.Hex,
+			wantDigest: oci.FromV1Hash(otherValidHash),
+			wantActual: SHA256Bytes(flippedCfgRaw[:0]), // overridden below with validCfgDig
+		},
+		{
+			name: "conflicting_earlier_blob_and_manifest_size",
+			idx: func() *Index {
+				// First child declares a layer with validChild's manifest digest but wrong size;
+				// second child is validChild itself, hitting addBlob(md.Digest, md.Size) conflict!
+				c1 := tamperedManifestImage{
+					Image: validChild,
+					mutateManifest: func(m *v1.Manifest) {
+						m.Layers[0].Digest = oci.ToV1Hash(validChildDig)
+						m.Layers[0].Size = validChildSize + 9
+					},
+				}
+				c1Dig, _ := c1.Digest()
+				c1Size, _ := c1.Size()
+				im := &v1.IndexManifest{
+					SchemaVersion: 2,
+					MediaType:     types.OCIImageIndex,
+					Manifests: []v1.Descriptor{
+						{MediaType: types.OCIManifestSchema1, Size: c1Size, Digest: c1Dig},
+						{MediaType: types.OCIManifestSchema1, Size: validChildSize, Digest: oci.ToV1Hash(validChildDig)},
+					},
+				}
+				ii := staticIndex{
+					im: im,
+					images: map[v1.Hash]v1.Image{
+						c1Dig:                       c1,
+						oci.ToV1Hash(validChildDig): validChild,
+					},
+				}
+				td, _ := ii.Digest()
+				return &Index{idx: ii, digest: oci.FromV1Hash(td)}
+			}(),
+			wantKind:   ArtifactSizeMismatch,
+			wantPath:   validChildPath,
+			wantDigest: validChildDig,
+			wantLimit:  validChildSize,
+		},
+	}
+	upfrontCases[len(upfrontCases)-2].wantActual = validCfgDig
+
+	for _, uc := range upfrontCases {
+		var abuf bytes.Buffer
+		aerr := uc.idx.WriteArchive(&abuf, CompressionNone)
+		var ae *ArtifactError
+		if !errors.Is(aerr, ErrArtifactFormat) || !errors.As(aerr, &ae) || ae.Kind != uc.wantKind || abuf.Len() != 0 {
+			t.Fatalf("%s: WriteArchive = %v (%+v) len=%d, want %v with 0 bytes", uc.name, aerr, ae, abuf.Len(), uc.wantKind)
+		}
+		if uc.wantPath != "" && ae.Path != uc.wantPath {
+			t.Fatalf("%s: WriteArchive ae.Path = %q, want %q", uc.name, ae.Path, uc.wantPath)
+		}
+		if !uc.wantDigest.IsZero() && ae.Digest != uc.wantDigest {
+			t.Fatalf("%s: WriteArchive ae.Digest = %s, want %s", uc.name, ae.Digest, uc.wantDigest)
+		}
+		if !uc.wantActual.IsZero() && ae.Actual != uc.wantActual {
+			t.Fatalf("%s: WriteArchive ae.Actual = %s, want %s", uc.name, ae.Actual, uc.wantActual)
+		}
+		if uc.wantLimit != 0 && ae.Limit != uc.wantLimit {
+			t.Fatalf("%s: WriteArchive ae.Limit = %d, want %d", uc.name, ae.Limit, uc.wantLimit)
+		}
+
+		nonExistentParent := filepath.Join(scratch, "uncreated-parent-"+uc.name)
+		targetLayout := filepath.Join(nonExistentParent, "nested", "layout")
+		werr := uc.idx.WriteLayout(targetLayout)
+		if !errors.Is(werr, ErrArtifactFormat) || !errors.As(werr, &ae) || ae.Kind != uc.wantKind {
+			t.Fatalf("%s: WriteLayout = %v (%+v), want %v", uc.name, werr, ae, uc.wantKind)
+		}
+		if _, statErr := os.Lstat(nonExistentParent); !errors.Is(statErr, fs.ErrNotExist) {
+			t.Fatalf("%s: failed upfront WriteLayout created parent directory %s: %v", uc.name, nonExistentParent, statErr)
+		}
+		if uc.wantPath != "" && ae.Path != uc.wantPath {
+			t.Fatalf("%s: WriteLayout ae.Path = %q, want %q", uc.name, ae.Path, uc.wantPath)
+		}
+	}
+
+	// Verify WriteLayout reports logical "blobs/sha256/<hex>" paths (never deleted .ocifs-layout-* staging paths!)
+	// and exact ArtifactError.Kind across streaming layer open/read/size/digest failures and writeLayoutFile!
+	openErrChild := tamperedManifestImage{
+		Image:          validChild,
+		layersOverride: []v1.Layer{faultyCompressedLayer{Layer: validLayers[0], openErr: errSyntheticChild}},
+	}
+	oecDig, _ := openErrChild.Digest()
+	oecSize, _ := openErrChild.Size()
+	shortLayerChild := tamperedManifestImage{
+		Image:          validChild,
+		mutateManifest: func(m *v1.Manifest) { m.Layers[0].Size = 10 },
+		layersOverride: []v1.Layer{faultyCompressedLayer{Layer: validLayers[0], rawData: []byte("1234")}},
+	}
+	slcDig, _ := shortLayerChild.Digest()
+	slcSize, _ := shortLayerChild.Size()
+
+	layoutCoordCases := []struct {
+		name     string
+		idx      *Index
+		wantKind ArtifactErrorKind
+		wantPath string
+	}{
+		{
+			name:     "layer_open_err_coords",
+			idx:      mkCustomIndex(v1.Descriptor{MediaType: types.OCIManifestSchema1, Size: oecSize, Digest: oecDig}, openErrChild),
+			wantKind: ArtifactInvalidLayer,
+			wantPath: validLayerPath,
+		},
+		{
+			name:     "layer_read_err_coords",
+			idx:      &Index{idx: readErrII, digest: oci.FromV1Hash(readErrTop)},
+			wantKind: ArtifactInvalidLayer,
+			wantPath: validLayerPath,
+		},
+		{
+			name:     "layer_size_mismatch_coords",
+			idx:      mkCustomIndex(v1.Descriptor{MediaType: types.OCIManifestSchema1, Size: slcSize, Digest: slcDig}, shortLayerChild),
+			wantKind: ArtifactSizeMismatch,
+			wantPath: validLayerPath,
+		},
+		{
+			name:     "layer_digest_mismatch_coords",
+			idx:      &Index{idx: mismatchLayerII, digest: oci.FromV1Hash(mismatchLayerTop)},
+			wantKind: ArtifactDigestMismatch,
+			wantPath: validLayerPath,
+		},
+	}
+	for _, lc := range layoutCoordCases {
+		err := lc.idx.WriteLayout(filepath.Join(scratch, "coords-"+lc.name))
+		var ae *ArtifactError
+		if !errors.Is(err, ErrArtifactFormat) || !errors.As(err, &ae) || ae.Kind != lc.wantKind || ae.Path != lc.wantPath || strings.Contains(ae.Path, ".ocifs-layout-") {
+			t.Fatalf("%s: WriteLayout = %v (%+v), want Kind=%v Path=%q", lc.name, err, ae, lc.wantKind, lc.wantPath)
+		}
+	}
+
+	// Direct writeLayoutFile reader error preserves passed errKind and logical pathLabel!
+	for _, wfc := range []struct {
+		name      string
+		pathLabel string
+		kind      ArtifactErrorKind
+	}{
+		{"manifest_kind", validChildPath, ArtifactInvalidManifest},
+		{"config_kind", validCfgPath, ArtifactInvalidConfig},
+		{"index_kind", "index.json", ArtifactInvalidIndex},
+	} {
+		dst := filepath.Join(scratch, "wf-"+wfc.name)
+		werr := writeLayoutFile(dst, wfc.pathLabel, faultyReader{err: errSyntheticChild}, wfc.kind, &validChildDig, 16)
+		var ae *ArtifactError
+		if !errors.Is(werr, ErrArtifactFormat) || !errors.As(werr, &ae) || ae.Kind != wfc.kind || ae.Path != wfc.pathLabel {
+			t.Fatalf("%s: writeLayoutFile = %v (%+v), want Kind=%v Path=%q", wfc.name, werr, ae, wfc.kind, wfc.pathLabel)
+		}
+	}
+
+	// Direct writeLayoutFile negative size with non-nil wantHash & O_EXCL pre-existing dst failure,
+	// plus mkdirMode failure over a regular file and WriteLayout filesystem parent/Lstat refusals.
+	var negWithHashAE *ArtifactError
+	if err := writeLayoutFile(filepath.Join(scratch, "unopened-with-hash"), validChildPath, strings.NewReader(""), ArtifactInvalidManifest, &validChildDig, -5); !errors.As(err, &negWithHashAE) || negWithHashAE.Digest != validChildDig || negWithHashAE.Limit != -5 {
+		t.Fatalf("writeLayoutFile(-5, non-nil hash) = %v (%+v)", err, negWithHashAE)
+	}
+	existingWF := filepath.Join(scratch, "existing-wf")
+	if err := os.WriteFile(existingWF, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeLayoutFile(existingWF, "oci-layout", strings.NewReader("x"), ArtifactInvalidIndex, nil, 1); !errors.Is(err, fs.ErrExist) {
+		t.Fatalf("writeLayoutFile(existing) = %v, want fs.ErrExist", err)
+	}
+	if err := mkdirMode(filepath.Join(existingWF, "child"), 0o755); err == nil {
+		t.Fatal("mkdirMode under regular file succeeded unexpectedly")
+	}
+	if err := validBuilt.WriteLayout(filepath.Join(existingWF, "sub", "layout")); err == nil {
+		t.Fatal("WriteLayout under regular file ancestor succeeded unexpectedly")
+	}
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		roBase := filepath.Join(scratch, "ro-base")
+		if err := os.MkdirAll(roBase, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(roBase, 0o755) })
+		if err := validBuilt.WriteLayout(filepath.Join(roBase, "new-parent", "layout")); !errors.Is(err, fs.ErrPermission) {
+			t.Fatalf("WriteLayout(uncreatable parent) = %v, want fs.ErrPermission", err)
+		}
+		if err := validBuilt.WriteLayout(filepath.Join(roBase, "layout")); !errors.Is(err, fs.ErrPermission) {
+			t.Fatalf("WriteLayout(read-only parent MkdirTemp) = %v, want fs.ErrPermission", err)
+		}
+	}
+}
+
+type failAfterBytesWriter struct {
+	limit   int
+	written int
+	err     error
+}
+
+func (w *failAfterBytesWriter) Write(p []byte) (int, error) {
+	if w.written+len(p) > w.limit {
+		allow := max(0, w.limit-w.written)
+		w.written += allow
+		return allow, w.err
+	}
+	w.written += len(p)
+	return len(p), nil
+}
+
+type shortReportWriter struct{}
+
+func (shortReportWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	return len(p) - 1, nil
+}
+
+type errOnlyReader struct {
+	err error
+}
+
+func (r errOnlyReader) Read([]byte) (int, error) { return 0, r.err }
+
+func TestSourceKindAndDetectSourceMatrix(t *testing.T) {
+	// 1. SourceKind.String() closed symbolic projection.
+	if SourceNone.String() != "none" || SourceLayout.String() != "layout" || SourceArchive.String() != "archive" || SourceKind(42).String() != "source_kind(42)" {
+		t.Fatalf("SourceKind.String() projections wrong: %q %q %q %q",
+			SourceNone.String(), SourceLayout.String(), SourceArchive.String(), SourceKind(42).String())
+	}
+
+	scratch := scratchtest.In(t, filepath.Join(".scratch", "ocifs-detect-source"))
+	ctx := context.Background()
+
+	// 2. Empty/whitespace path and non-existent path.
+	for _, blank := range []string{"", "   ", "\t\n"} {
+		if k, err := DetectSource(blank); k != SourceNone || !errors.Is(err, ErrEmptyPath) {
+			t.Fatalf("DetectSource(%q) = (%v, %v), want (SourceNone, ErrEmptyPath)", blank, k, err)
+		}
+	}
+	if k, err := DetectSource(filepath.Join(scratch, "does-not-exist")); k != SourceNone || !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("DetectSource(missing) = (%v, %v), want fs.ErrNotExist", k, err)
+	}
+
+	// Build a real multi-platform index and emit layout + .tar / .tar.gz / .tar.zst.
+	tree := filepath.Join(scratch, "src-tree")
+	writeTree(t, tree, map[string]string{"bin/app": "hello-source"}, 0o644, time.Unix(0, 0))
+	built, err := BuildIndex(ctx, BuildSpec{
+		Platforms: map[Platform]PlatformSpec{
+			{OS: "linux", Architecture: "amd64"}: {Layers: []LayerSource{{Dir: tree}}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	layoutDir := filepath.Join(scratch, "valid-layout")
+	if err := built.WriteLayout(layoutDir); err != nil {
+		t.Fatal(err)
+	}
+	if k, err := DetectSource(layoutDir); err != nil || k != SourceLayout {
+		t.Fatalf("DetectSource(layoutDir) = (%v, %v), want SourceLayout", k, err)
+	}
+
+	// Plain empty directory and directory where oci-layout is a subdirectory -> SourceNone, nil.
+	plainDir := filepath.Join(scratch, "plain-dir")
+	if err := os.MkdirAll(plainDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if k, err := DetectSource(plainDir); err != nil || k != SourceNone {
+		t.Fatalf("DetectSource(plainDir) = (%v, %v), want (SourceNone, nil)", k, err)
+	}
+	dirMarkerDir := filepath.Join(scratch, "dir-marker")
+	if err := os.MkdirAll(filepath.Join(dirMarkerDir, "oci-layout"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if k, err := DetectSource(dirMarkerDir); err != nil || k != SourceNone {
+		t.Fatalf("DetectSource(oci-layout subdir) = (%v, %v), want (SourceNone, nil)", k, err)
+	}
+
+	// Archives: PAX .tar, classic ustar .tar, .tar.gz, .tar.zst, and zstd skippable frame.
+	for _, tc := range []struct {
+		ext  string
+		comp Compression
+	}{
+		{".tar", CompressionNone},
+		{".tar.gz", CompressionGzip},
+		{".tar.zst", CompressionZstd},
+	} {
+		archPath := filepath.Join(scratch, "index"+tc.ext)
+		var abuf bytes.Buffer
+		if err := built.WriteArchive(&abuf, tc.comp); err != nil {
+			t.Fatalf("WriteArchive(%s): %v", tc.ext, err)
+		}
+		if err := os.WriteFile(archPath, abuf.Bytes(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if k, err := DetectSource(archPath); err != nil || k != SourceArchive {
+			t.Fatalf("DetectSource(%s) = (%v, %v), want SourceArchive", tc.ext, k, err)
+		}
+	}
+
+	ustarPath := filepath.Join(scratch, "ustar.tar")
+	var ustarBuf bytes.Buffer
+	utw := tar.NewWriter(&ustarBuf)
+	if err := utw.WriteHeader(&tar.Header{Name: "a.txt", Typeflag: tar.TypeReg, Mode: 0o644, Size: 2, Format: tar.FormatUSTAR}); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = utw.Write([]byte("hi"))
+	_ = utw.Close()
+	if err := os.WriteFile(ustarPath, ustarBuf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if k, err := DetectSource(ustarPath); err != nil || k != SourceArchive {
+		t.Fatalf("DetectSource(ustar.tar) = (%v, %v), want SourceArchive", k, err)
+	}
+
+	skippableZstPath := filepath.Join(scratch, "skippable.tar.zst")
+	if err := os.WriteFile(skippableZstPath, []byte{0x50, 0x2a, 0x4d, 0x18, 0x04, 0x00, 0x00, 0x00, 'm', 'e', 't', 'a'}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if k, err := DetectSource(skippableZstPath); err != nil || k != SourceArchive {
+		t.Fatalf("DetectSource(skippable zstd) = (%v, %v), want SourceArchive", k, err)
+	}
+
+	// Non-archive regular files: empty, plain text, JSON, >=512-byte ELF, Mach-O, and PE binaries -> SourceNone, nil.
+	pad512 := bytes.Repeat([]byte{0x90}, 600)
+	nonArchives := map[string][]byte{
+		"empty.bin":   nil,
+		"notes.txt":   []byte("hello world\n"),
+		"config.json": []byte(`{"imageLayoutVersion":"1.0.0"}`),
+		"elf.bin":     append([]byte{0x7f, 'E', 'L', 'F'}, pad512...),
+		"macho.bin":   append([]byte{0xcf, 0xfa, 0xed, 0xfe}, pad512...),
+		"pe.exe":      append([]byte{'M', 'Z'}, pad512...),
+	}
+	for name, body := range nonArchives {
+		p := filepath.Join(scratch, name)
+		if err := os.WriteFile(p, body, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if k, err := DetectSource(p); err != nil || k != SourceNone {
+			t.Fatalf("DetectSource(%s) = (%v, %v), want (SourceNone, nil)", name, k, err)
+		}
+	}
+
+	// Direct detectArchiveHeader read error propagation.
+	const errDiskIO Error = "synthetic disk read fault"
+	if k, err := detectArchiveHeader(errOnlyReader{err: errDiskIO}); k != SourceNone || !errors.Is(err, errDiskIO) {
+		t.Fatalf("detectArchiveHeader(errOnlyReader) = (%v, %v), want errDiskIO", k, err)
+	}
+
+	// Deterministic TOCTOU SameFile / IsRegular guards on detectRegularArchiveSource.
+	ustarLFI, err := os.Lstat(ustarPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherRegLFI, err := os.Lstat(filepath.Join(scratch, "notes.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if k, err := detectRegularArchiveSource(ustarPath, ustarPath, ustarLFI); err != nil || k != SourceArchive {
+		t.Fatalf("detectRegularArchiveSource(matching wantLFI) = (%v, %v), want SourceArchive", k, err)
+	}
+	if k, err := detectRegularArchiveSource(filepath.Join(scratch, "no-such-file"), "missing", ustarLFI); k != SourceNone || !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("detectRegularArchiveSource(missing) = (%v, %v), want fs.ErrNotExist", k, err)
+	}
+	var swapAE *ArtifactError
+	if k, err := detectRegularArchiveSource(ustarPath, "./display-archive.tar", otherRegLFI); k != SourceNone || !errors.Is(err, ErrArtifactFormat) || !errors.As(err, &swapAE) || swapAE.Kind != ArtifactSymlink || swapAE.Path != "./display-archive.tar" {
+		t.Fatalf("detectRegularArchiveSource(mismatched wantLFI) = (%v, %v, %+v), want ArtifactSymlink(./display-archive.tar)", k, err, swapAE)
+	}
+	if runtime.GOOS != "windows" {
+		plainDirLFI, err := os.Lstat(plainDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if k, err := detectRegularArchiveSource(plainDir, "./display-dir", plainDirLFI); k != SourceNone || !errors.Is(err, ErrArtifactFormat) || !errors.As(err, &swapAE) || swapAE.Kind != ArtifactSymlink || swapAE.Path != "./display-dir" {
+			t.Fatalf("detectRegularArchiveSource(dir with matching wantLFI) = (%v, %v, %+v), want ArtifactSymlink(./display-dir)", k, err, swapAE)
+		}
+	}
+
+	// FIFO special file returns SourceNone without blocking on open, while ReadSource rejects it with ArtifactInvalidLayout.
+	fifoPath := filepath.Join(scratch, "named.fifo")
+	if makeTestFIFO(t, fifoPath) {
+		if k, err := DetectSource(fifoPath); err != nil || k != SourceNone {
+			t.Fatalf("DetectSource(FIFO) = (%v, %v), want (SourceNone, nil)", k, err)
+		}
+		var ae *ArtifactError
+		if _, err := ReadSource(ctx, fifoPath); !errors.Is(err, ErrArtifactFormat) || !errors.As(err, &ae) || ae.Kind != ArtifactInvalidLayout {
+			t.Fatalf("ReadSource(FIFO) = %v (%+v), want ArtifactInvalidLayout", err, ae)
+		}
+	}
+
+	// Symlinks at path (to dir or file) or at path/oci-layout -> ArtifactSymlink; permission errors on Unix non-root.
+	if runtime.GOOS != "windows" {
+		symLayout := filepath.Join(scratch, "sym-to-layout")
+		if err := os.Symlink(layoutDir, symLayout); err != nil {
+			t.Fatal(err)
+		}
+		var ae *ArtifactError
+		if k, err := DetectSource(symLayout); k != SourceNone || !errors.Is(err, ErrArtifactFormat) || !errors.As(err, &ae) || ae.Kind != ArtifactSymlink || ae.Path != symLayout {
+			t.Fatalf("DetectSource(symLayout) = (%v, %v, %+v), want ArtifactSymlink(%s)", k, err, ae, symLayout)
+		}
+
+		symArch := filepath.Join(scratch, "sym-to-archive")
+		if err := os.Symlink(ustarPath, symArch); err != nil {
+			t.Fatal(err)
+		}
+		if k, err := DetectSource(symArch); k != SourceNone || !errors.Is(err, ErrArtifactFormat) || !errors.As(err, &ae) || ae.Kind != ArtifactSymlink || ae.Path != symArch {
+			t.Fatalf("DetectSource(symArch) = (%v, %v, %+v), want ArtifactSymlink(%s)", k, err, ae, symArch)
+		}
+
+		symMarkerDir := filepath.Join(scratch, "sym-marker-dir")
+		if err := os.MkdirAll(symMarkerDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		wantMarkerPath := filepath.Join(symMarkerDir, "oci-layout")
+		if err := os.Symlink(filepath.Join(layoutDir, "oci-layout"), wantMarkerPath); err != nil {
+			t.Fatal(err)
+		}
+		if k, err := DetectSource(symMarkerDir); k != SourceNone || !errors.Is(err, ErrArtifactFormat) || !errors.As(err, &ae) || ae.Kind != ArtifactSymlink || ae.Path != wantMarkerPath {
+			t.Fatalf("DetectSource(symMarkerDir) = (%v, %v, %+v), want ArtifactSymlink(%s)", k, err, ae, wantMarkerPath)
+		}
+
+		if os.Geteuid() != 0 {
+			lockedDir := filepath.Join(scratch, "locked-dir")
+			if err := os.MkdirAll(lockedDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(lockedDir, 0o000); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(lockedDir, 0o755) })
+			if k, err := DetectSource(lockedDir); k != SourceNone || !errors.Is(err, fs.ErrPermission) {
+				t.Fatalf("DetectSource(0000 dir) = (%v, %v), want fs.ErrPermission", k, err)
+			}
+
+			lockedFile := filepath.Join(scratch, "locked.tar")
+			if err := os.WriteFile(lockedFile, ustarBuf.Bytes(), 0o000); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(lockedFile, 0o644) })
+			if k, err := DetectSource(lockedFile); k != SourceNone || !errors.Is(err, fs.ErrPermission) {
+				t.Fatalf("DetectSource(0000 file) = (%v, %v), want fs.ErrPermission", k, err)
+			}
+		}
+	}
+}
+
+func TestWriteArchiveDeterminismPreconditionsAndReadSource(t *testing.T) {
+	scratch := scratchtest.In(t, filepath.Join(".scratch", "ocifs-write-archive"))
+	ctx := context.Background()
+
+	treeShared := filepath.Join(scratch, "shared")
+	treeAmd := filepath.Join(scratch, "amd")
+	treeArm := filepath.Join(scratch, "arm")
+	writeTree(t, treeShared, map[string]string{"etc/common": "shared-base-layer"}, 0o644, time.Unix(0, 0))
+	writeTree(t, treeAmd, map[string]string{"bin/app": "amd64-payload"}, 0o644, time.Unix(0, 0))
+	writeTree(t, treeArm, map[string]string{"bin/app": "arm64-payload"}, 0o644, time.Unix(0, 0))
+
+	built, err := BuildIndex(ctx, BuildSpec{
+		Compression: CompressionGzip,
+		Config: ImageConfig{
+			Entrypoint:                []string{"/bin/app"},
+			RequireEntrypointInLayers: true,
+			Env:                       []string{"ARCHIVE_ALGEBRA=1"},
+		},
+		Platforms: map[Platform]PlatformSpec{
+			{OS: "linux", Architecture: "amd64"}: {Layers: []LayerSource{{Dir: treeShared}, {Dir: treeAmd}}},
+			{OS: "linux", Architecture: "arm64"}: {Layers: []LayerSource{{Dir: treeShared}, {Dir: treeArm}}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Preconditions write 0 bytes to w!
+	var zeroBuf bytes.Buffer
+	var nilIdx *Index
+	if err := nilIdx.WriteArchive(&zeroBuf, CompressionGzip); !errors.Is(err, ErrNilIndex) || zeroBuf.Len() != 0 {
+		t.Fatalf("nilIdx.WriteArchive = %v (len=%d), want ErrNilIndex with 0 bytes", err, zeroBuf.Len())
+	}
+	if err := (&Index{}).WriteArchive(&zeroBuf, CompressionGzip); !errors.Is(err, ErrNilIndex) || zeroBuf.Len() != 0 {
+		t.Fatalf("zero Index.WriteArchive = %v (len=%d), want ErrNilIndex with 0 bytes", err, zeroBuf.Len())
+	}
+	badStructIdx := &Index{idx: built.imageIndex(), digest: SHA256Bytes([]byte("mismatch"))}
+	if err := badStructIdx.WriteArchive(nil, CompressionGzip); !errors.Is(err, ErrNilWriter) {
+		t.Fatalf("WriteArchive(nil writer on invalid index) = %v, want ErrNilWriter first", err)
+	}
+	if err := badStructIdx.WriteArchive(&zeroBuf, Compression(77)); !errors.Is(err, ErrInvalidCompression) || errors.Is(err, ErrBuildSpec) || zeroBuf.Len() != 0 {
+		t.Fatalf("WriteArchive(Compression(77) on invalid index) = %v (len=%d), want ErrInvalidCompression first and 0 bytes", err, zeroBuf.Len())
+	}
+	if err := badStructIdx.WriteArchive(&zeroBuf, CompressionNone); !errors.Is(err, ErrArtifactFormat) || zeroBuf.Len() != 0 {
+		t.Fatalf("WriteArchive(structural digest mismatch) = %v (len=%d), want ErrArtifactFormat and 0 bytes", err, zeroBuf.Len())
+	}
+
+	// 2. Bit-for-bit determinism across repeated calls for None, Gzip, and Zstd + ReadSource & Load round-trips!
+	ofs, err := New(
+		WithWorkDir(filepath.Join(scratch, "store")),
+		WithPullPolicy(PullNever),
+		WithDefaultPlatform(Platform{OS: "linux", Architecture: "amd64"}),
+		WithVerifyCachedExports(),
+		WithTransport(failOnDialTransport{t: t}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ofs.Close()
+
+	for _, tc := range []struct {
+		name string
+		ext  string
+		comp Compression
+	}{
+		{"none", ".tar", CompressionNone},
+		{"gzip", ".tar.gz", CompressionGzip},
+		{"zstd", ".tar.zst", CompressionZstd},
+	} {
+		var run1, run2 bytes.Buffer
+		if err := built.WriteArchive(&run1, tc.comp); err != nil {
+			t.Fatalf("WriteArchive(%s) run1: %v", tc.name, err)
+		}
+		if err := built.WriteArchive(&run2, tc.comp); err != nil {
+			t.Fatalf("WriteArchive(%s) run2: %v", tc.name, err)
+		}
+		if !bytes.Equal(run1.Bytes(), run2.Bytes()) {
+			t.Fatalf("WriteArchive(%s) is non-deterministic across repeated calls", tc.name)
+		}
+		if tc.comp == CompressionGzip {
+			rawGz := run1.Bytes()
+			if len(rawGz) < 10 || !bytes.Equal(rawGz[4:8], []byte{0, 0, 0, 0}) || rawGz[9] != 255 {
+				t.Fatalf("WriteArchive(gzip) header = %x, want zeroed MTIME [4:8]=00000000 and OS [9]=ff", rawGz[:min(10, len(rawGz))])
+			}
+		}
+
+		if tc.comp == CompressionNone {
+			// Verify PAX tar entry order, modes, zeroed ownership, and Unix epoch 0 timestamps.
+			tr := tar.NewReader(bytes.NewReader(run1.Bytes()))
+			var entryNames []string
+			for {
+				hdr, herr := tr.Next()
+				if errors.Is(herr, io.EOF) {
+					break
+				}
+				if herr != nil {
+					t.Fatalf("tar.Next: %v", herr)
+				}
+				entryNames = append(entryNames, hdr.Name)
+				if hdr.Uid != 0 || hdr.Gid != 0 || hdr.Uname != "" || hdr.Gname != "" || !hdr.ModTime.Equal(time.Unix(0, 0)) {
+					t.Fatalf("non-canonical tar header on %s: %+v", hdr.Name, hdr)
+				}
+			}
+			if len(entryNames) < 5 || entryNames[0] != "oci-layout" || entryNames[1] != "blobs/" || entryNames[2] != "blobs/sha256/" || entryNames[len(entryNames)-1] != "index.json" {
+				t.Fatalf("unexpected PAX entry ordering: %v", entryNames)
+			}
+			blobEntries := entryNames[3 : len(entryNames)-1]
+			if !slices.IsSorted(blobEntries) {
+				t.Fatalf("blob entries not sorted: %v", blobEntries)
+			}
+		}
+
+		archPath := filepath.Join(scratch, "archive-"+tc.name+tc.ext)
+		if err := os.WriteFile(archPath, run1.Bytes(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// ReadLayout strictly rejects archive files!
+		var ae *ArtifactError
+		if _, err := ReadLayout(ctx, archPath); !errors.Is(err, ErrArtifactFormat) || !errors.As(err, &ae) || ae.Kind != ArtifactInvalidLayout {
+			t.Fatalf("ReadLayout(%s) = %v (%+v), want ArtifactInvalidLayout", tc.ext, err, ae)
+		}
+
+		// Store-free ReadSource verifies and reconstructs the exact *Index!
+		fromSource, err := ReadSource(ctx, archPath)
+		if err != nil {
+			t.Fatalf("ReadSource(%s): %v", tc.ext, err)
+		}
+		if fromSource.Digest() != built.Digest() || !slices.Equal(fromSource.Platforms(), built.Platforms()) {
+			t.Fatalf("ReadSource(%s) = (%s, %+v), want (%s, %+v)",
+				tc.ext, fromSource.Digest(), fromSource.Platforms(), built.Digest(), built.Platforms())
+		}
+		for _, pi := range built.Platforms() {
+			gotCfg, err := fromSource.ConfigFile(pi.Digest)
+			if err != nil {
+				t.Fatalf("fromSource.ConfigFile(%s): %v", pi.Digest, err)
+			}
+			wantCfg, err := built.ConfigFile(pi.Digest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(gotCfg.Config.Entrypoint, wantCfg.Config.Entrypoint) || !slices.Equal(gotCfg.RootFS.DiffIDs, wantCfg.RootFS.DiffIDs) {
+				t.Fatalf("ConfigFile mismatch on %s: got %+v, want %+v", pi.Digest, gotCfg, wantCfg)
+			}
+		}
+
+		// Store Load ingests WriteArchive output offline and exports pristine verified content!
+		loadedDig, loadedPlats, err := ofs.Load(ctx, archPath)
+		if err != nil {
+			t.Fatalf("ofs.Load(%s): %v", tc.ext, err)
+		}
+		if loadedDig != built.Digest() || len(loadedPlats) != 2 {
+			t.Fatalf("ofs.Load(%s) = (%s, %v), want %s", tc.ext, loadedDig, loadedPlats, built.Digest())
+		}
+	}
+
+	// 3. ReadSource also reads OCI layout directories (including nil ctx) AND docker save tarballs!
+	layoutDir := filepath.Join(scratch, "layout-dir")
+	if err := built.WriteLayout(layoutDir); err != nil {
+		t.Fatal(err)
+	}
+	var nilCtx context.Context
+	fromLayoutSource, err := ReadSource(nilCtx, layoutDir)
+	if err != nil || fromLayoutSource.Digest() != built.Digest() {
+		t.Fatalf("ReadSource(layoutDir) = %v (%v), want %s", fromLayoutSource, err, built.Digest())
+	}
+
+	pulledLocal, err := ofs.Pull(ctx, LocalRef(built.Digest()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dockerSavePath := filepath.Join(scratch, "docker-save.tar")
+	dsFile, err := os.Create(dockerSavePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pulledLocal.Archive(ctx, dsFile, DockerArchive); err != nil {
+		_ = dsFile.Close()
+		t.Fatal(err)
+	}
+	if err := dsFile.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if k, err := DetectSource(dockerSavePath); err != nil || k != SourceArchive {
+		t.Fatalf("DetectSource(dockerSavePath) = (%v, %v), want SourceArchive", k, err)
+	}
+	fromDockerSave, err := ReadSource(ctx, dockerSavePath)
+	if err != nil || len(fromDockerSave.Platforms()) != 1 || fromDockerSave.Platforms()[0].Platform != (Platform{OS: "linux", Architecture: "amd64"}) {
+		t.Fatalf("ReadSource(dockerSave) = %v (%v)", fromDockerSave, err)
+	}
+
+	// ReadSource error paths: empty path, canceled ctx, symlink, corrupt archive.
+	if _, err := ReadSource(ctx, "  "); !errors.Is(err, ErrEmptyPath) {
+		t.Fatalf("ReadSource(empty) = %v, want ErrEmptyPath", err)
+	}
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := ReadSource(canceledCtx, layoutDir); !errors.Is(err, context.Canceled) {
+		t.Fatalf("ReadSource(canceledCtx) = %v, want context.Canceled", err)
+	}
+	corruptTar := filepath.Join(scratch, "corrupt.tar.gz")
+	if err := os.WriteFile(corruptTar, []byte{0x1f, 0x8b, 0x08, 0x00, 0xff}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var ae *ArtifactError
+	if _, err := ReadSource(ctx, corruptTar); !errors.Is(err, ErrArtifactFormat) || !errors.As(err, &ae) || ae.Kind != ArtifactInvalidArchive {
+		t.Fatalf("ReadSource(corrupt.tar.gz) = %v (%+v), want ArtifactInvalidArchive", err, ae)
+	}
+	if runtime.GOOS != "windows" {
+		symSource := filepath.Join(scratch, "sym-source")
+		if err := os.Symlink(layoutDir, symSource); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ReadSource(ctx, symSource); !errors.Is(err, ErrArtifactFormat) || !errors.As(err, &ae) || ae.Kind != ArtifactSymlink {
+			t.Fatalf("ReadSource(symlink) = %v (%+v), want ArtifactSymlink", err, ae)
+		}
+	}
+
+	// 4. WriteArchive streaming verification & writer failure paths:
+	//    short blob, oversized blob, digest mismatch, open error, read error, short writer, and writer failure at every offset!
+	validChildDig := built.Platforms()[0].Digest
+	validChild, err := built.imageIndex().Image(oci.ToV1Hash(validChildDig))
+	if err != nil {
+		t.Fatal(err)
+	}
+	validLayers, err := validChild.Layers()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mkSingleChildIdx := func(child v1.Image) *Index {
+		cd, _ := child.Digest()
+		cs, _ := child.Size()
+		ii := staticIndex{
+			im: &v1.IndexManifest{
+				SchemaVersion: 2,
+				MediaType:     types.OCIImageIndex,
+				Manifests:     []v1.Descriptor{{MediaType: types.OCIManifestSchema1, Size: cs, Digest: cd}},
+			},
+			images: map[v1.Hash]v1.Image{cd: child},
+		}
+		td, _ := ii.Digest()
+		return &Index{idx: ii, digest: oci.FromV1Hash(td)}
+	}
+
+	const errStreamFault Error = "synthetic stream fault"
+	streamFaults := []struct {
+		name     string
+		child    v1.Image
+		wantKind ArtifactErrorKind
+	}{
+		{
+			name: "layer_open_error",
+			child: tamperedManifestImage{
+				Image:          validChild,
+				layersOverride: []v1.Layer{faultyCompressedLayer{Layer: validLayers[0], openErr: errStreamFault}, validLayers[1]},
+			},
+			wantKind: ArtifactInvalidLayer,
+		},
+		{
+			name: "layer_read_error",
+			child: tamperedManifestImage{
+				Image:          validChild,
+				layersOverride: []v1.Layer{faultyCompressedLayer{Layer: validLayers[0], readErr: errStreamFault}, validLayers[1]},
+			},
+			wantKind: ArtifactInvalidLayer,
+		},
+		{
+			name: "layer_short_size",
+			child: tamperedManifestImage{
+				Image:          validChild,
+				mutateManifest: func(m *v1.Manifest) { m.Layers[0].Size = 10 },
+				layersOverride: []v1.Layer{faultyCompressedLayer{Layer: validLayers[0], rawData: []byte("1234")}, validLayers[1]},
+			},
+			wantKind: ArtifactSizeMismatch,
+		},
+		{
+			name: "layer_oversized_stream",
+			child: tamperedManifestImage{
+				Image:          validChild,
+				mutateManifest: func(m *v1.Manifest) { m.Layers[0].Size = 4 },
+				layersOverride: []v1.Layer{faultyCompressedLayer{Layer: validLayers[0], rawData: []byte("12345678")}, validLayers[1]},
+			},
+			wantKind: ArtifactSizeMismatch,
+		},
+		{
+			name: "layer_digest_mismatch",
+			child: tamperedManifestImage{
+				Image:          validChild,
+				mutateManifest: func(m *v1.Manifest) { m.Layers[0].Size = 4 },
+				layersOverride: []v1.Layer{faultyCompressedLayer{Layer: validLayers[0], rawData: []byte("1234")}, validLayers[1]},
+			},
+			wantKind: ArtifactDigestMismatch,
+		},
+	}
+	for _, sf := range streamFaults {
+		badIdx := mkSingleChildIdx(sf.child)
+		err := badIdx.WriteArchive(io.Discard, CompressionNone)
+		if !errors.Is(err, ErrArtifactFormat) || !errors.As(err, &ae) || ae.Kind != sf.wantKind {
+			t.Fatalf("%s: WriteArchive = %v (%+v), want ArtifactError(%v)", sf.name, err, ae, sf.wantKind)
+		}
+	}
+
+	if err := built.WriteArchive(shortReportWriter{}, CompressionNone); !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("WriteArchive(shortReportWriter) = %v, want io.ErrShortWrite", err)
+	}
+	if err := copyVerifiedStream(shortReportWriter{}, "blobs/sha256/x", strings.NewReader("abcd"), ArtifactInvalidLayer, nil, 4); !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("copyVerifiedStream(shortReportWriter) = %v, want io.ErrShortWrite", err)
+	}
+	var fullPlain bytes.Buffer
+	if err := built.WriteArchive(&fullPlain, CompressionNone); err != nil {
+		t.Fatal(err)
+	}
+	const errSinkBroken Error = "sink writer broken"
+	for limit := 0; limit < fullPlain.Len(); limit += 512 {
+		fw := &failAfterBytesWriter{limit: limit, err: errSinkBroken}
+		if err := built.WriteArchive(fw, CompressionNone); !errors.Is(err, errSinkBroken) {
+			t.Fatalf("WriteArchive(failAfter %d) = %v, want errSinkBroken", limit, err)
+		}
+	}
+	for _, limit := range []int{10, fullPlain.Len() - 10} {
+		if limit < 0 {
+			continue
+		}
+		fw := &failAfterBytesWriter{limit: limit, err: errSinkBroken}
+		if err := built.WriteArchive(fw, CompressionNone); !errors.Is(err, errSinkBroken) {
+			t.Fatalf("WriteArchive(failAfter %d) = %v, want errSinkBroken", limit, err)
+		}
+	}
+	// Failing writer during gzip/zstd Close flush!
+	for _, comp := range []Compression{CompressionGzip, CompressionZstd} {
+		fw := &failAfterBytesWriter{limit: 0, err: errSinkBroken}
+		if err := built.WriteArchive(fw, comp); !errors.Is(err, errSinkBroken) {
+			t.Fatalf("WriteArchive(comp=%v, limit=0) = %v, want errSinkBroken", comp, err)
+		}
+	}
+}
+
+func TestPropertySourceAlgebraRoundTripAndDeterminism(t *testing.T) {
+	scratch := scratchtest.In(t, filepath.Join(".scratch", "ocifs-prop-source"))
+	allPlats := []Platform{
+		{OS: "linux", Architecture: "amd64"},
+		{OS: "linux", Architecture: "arm64"},
+		{OS: "linux", Architecture: "arm", Variant: "v7"},
+	}
+	shortPayloadGen := rapid.SliceOfN(rapid.Byte(), 0, 128)
+	// Pair short payloads with >32 KiB crossover payloads across copyVerifiedStream's 32 KiB buffer!
+	crossoverPayloadGen := rapid.Map(rapid.IntRange(33<<10, 40<<10), func(n int) []byte {
+		out := make([]byte, n)
+		for i := range out {
+			out[i] = byte((i*31 + 7) & 0xff)
+		}
+		return out
+	})
+	payloadGen := rapid.OneOf(shortPayloadGen, crossoverPayloadGen)
+
+	rapid.Check(t, func(rt *rapid.T) {
+		comp := rapid.SampledFrom([]Compression{CompressionNone, CompressionGzip, CompressionZstd}).Draw(rt, "comp")
+		archiveComp := rapid.SampledFrom([]Compression{CompressionNone, CompressionGzip, CompressionZstd}).Draw(rt, "archiveComp")
+		plats := rapid.SliceOfNDistinct(rapid.SampledFrom(allPlats), 1, 2, func(p Platform) string {
+			return p.String()
+		}).Draw(rt, "plats")
+		body := payloadGen.Draw(rt, "body")
+
+		runRoot, err := os.MkdirTemp(scratch, "prop-*")
+		if err != nil {
+			rt.Fatal(err)
+		}
+		defer os.RemoveAll(runRoot)
+
+		spec := BuildSpec{
+			Compression: comp,
+			Platforms:   make(map[Platform]PlatformSpec, len(plats)),
+		}
+		for idx, pl := range plats {
+			pdir := filepath.Join(runRoot, "src", pl.OS+"-"+pl.Architecture+"-"+pl.Variant)
+			if err := os.MkdirAll(filepath.Join(pdir, "data"), 0o755); err != nil {
+				rt.Fatal(err)
+			}
+			fileBytes := append(bytes.Clone(body), byte(idx))
+			if err := os.WriteFile(filepath.Join(pdir, "data", "payload.bin"), fileBytes, 0o644); err != nil {
+				rt.Fatal(err)
+			}
+			spec.Platforms[pl] = PlatformSpec{
+				Layers: []LayerSource{{Dir: pdir}},
+			}
+		}
+
+		built, err := BuildIndex(context.Background(), spec)
+		if err != nil {
+			rt.Fatalf("BuildIndex: %v", err)
+		}
+
+		var a1, a2 bytes.Buffer
+		if err := built.WriteArchive(&a1, archiveComp); err != nil {
+			rt.Fatalf("WriteArchive a1: %v", err)
+		}
+		if err := built.WriteArchive(&a2, archiveComp); err != nil {
+			rt.Fatalf("WriteArchive a2: %v", err)
+		}
+		if !bytes.Equal(a1.Bytes(), a2.Bytes()) {
+			rt.Fatalf("WriteArchive non-deterministic for comp=%v archiveComp=%v", comp, archiveComp)
+		}
+
+		archFile := filepath.Join(runRoot, "out.archive")
+		if err := os.WriteFile(archFile, a1.Bytes(), 0o644); err != nil {
+			rt.Fatal(err)
+		}
+		if kind, err := DetectSource(archFile); err != nil || kind != SourceArchive {
+			rt.Fatalf("DetectSource(archive) = (%v, %v), want SourceArchive", kind, err)
+		}
+		readArch, err := ReadSource(context.Background(), archFile)
+		if err != nil {
+			rt.Fatalf("ReadSource(archive): %v", err)
+		}
+		if readArch.Digest() != built.Digest() || !slices.Equal(readArch.Platforms(), built.Platforms()) {
+			rt.Fatalf("ReadSource(archive) mismatch: got (%s, %+v), want (%s, %+v)",
+				readArch.Digest(), readArch.Platforms(), built.Digest(), built.Platforms())
+		}
+
+		layoutDir := filepath.Join(runRoot, "out-layout")
+		if err := built.WriteLayout(layoutDir); err != nil {
+			rt.Fatalf("WriteLayout: %v", err)
+		}
+		if kind, err := DetectSource(layoutDir); err != nil || kind != SourceLayout {
+			rt.Fatalf("DetectSource(layout) = (%v, %v), want SourceLayout", kind, err)
+		}
+		readLay, err := ReadSource(context.Background(), layoutDir)
+		if err != nil {
+			rt.Fatalf("ReadSource(layout): %v", err)
+		}
+		if readLay.Digest() != built.Digest() || !slices.Equal(readLay.Platforms(), built.Platforms()) {
+			rt.Fatalf("ReadSource(layout) mismatch: got (%s, %+v), want (%s, %+v)",
+				readLay.Digest(), readLay.Platforms(), built.Digest(), built.Platforms())
+		}
+	})
 }

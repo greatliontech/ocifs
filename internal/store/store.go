@@ -440,6 +440,9 @@ type request struct {
 	// policy is the pull policy this request resolves and fetches
 	// under: the store's, or one the request states for itself.
 	policy PullPolicy
+	// verifier is an optional per-call verification hook executed
+	// monotonically after s.verifier.
+	verifier Verifier
 }
 
 // newRequest parses imageRef — tag or digest form, a digest-form
@@ -481,113 +484,172 @@ func (s *Store) newFetcher(req request, top oci.Digest) *fetcher {
 	}
 }
 
+func (s *Store) resolveEffectivePolicy(imageRef string, override *PullPolicy) (PullPolicy, error) {
+	policy := s.pullPolicy
+	if override != nil {
+		policy = *override
+	}
+	if err := checkPolicy(policy); err != nil {
+		return 0, err
+	}
+	if s.pullPolicy == PullNever && policy != PullNever {
+		return 0, &PolicyError{Kind: PolicyHeldAtNever, Policy: policy, Reference: imageRef}
+	}
+	return policy, nil
+}
+
+func (s *Store) prepareRequest(imageRef string, opts RequestOptions) (request, error) {
+	policy, err := s.resolveEffectivePolicy(imageRef, opts.Policy)
+	if err != nil {
+		return request{}, err
+	}
+	req, err := s.newRequest(imageRef, opts.Platform)
+	if err != nil {
+		return request{}, err
+	}
+	req.policy = policy
+	req.verifier = opts.Verifier
+	return req, nil
+}
+
+func runLeasedAttempt[T any](
+	ctx context.Context,
+	s *Store,
+	attempt func(ctx context.Context, lg *leaseGuard) (T, bool, error),
+) (T, error) {
+	var zero T
+	// The lease guard spans this request: acquired at the first
+	// content-tier write or before verifying an uncached/updated refs
+	// root, and released — after the root row — at exit
+	// (REQ-store-single-writer, REQ-store-gc-safe).
+	lg := &leaseGuard{s: s}
+	defer lg.release(context.WithoutCancel(ctx))
+	res, moved, err := attempt(ctx, lg)
+	if errors.Is(err, ErrCondemned) {
+		// A live sweep condemned what this request would root: hold
+		// the ingest lease and re-run from acquisition so presence
+		// re-verifies and re-ingest completes under the lease
+		// (REQ-store-gc-safe).
+		if lerr := lg.ensure(ctx); lerr != nil {
+			return zero, lerr
+		}
+		res, moved, err = attempt(ctx, lg)
+	}
+	if err == nil && moved {
+		// A re-resolution overwrote the refs row: release the lease
+		// first so automatic collection can acquire it without
+		// deadlocking on the in-process slot (REQ-store-gc-collect).
+		lg.release(context.WithoutCancel(ctx))
+		s.AutoCollect(ctx)
+	}
+	return res, err
+}
+
 // Image materializes imageRef for the requested platform (nil: the
-// store's default) and returns the platform-selected image.
+// store's default) under the store's pull policy and verifier, and
+// returns the platform-selected image.
 func (s *Store) Image(ctx context.Context, imageRef string, platform *oci.Platform) (*Image, error) {
+	return s.ImageWithOptions(ctx, imageRef, RequestOptions{Platform: platform})
+}
+
+// ImageWithOptions materializes imageRef with optional per-call
+// platform, pull-policy override (bounded by a store held at
+// PullNever), and monotonic per-call Verifier.
+func (s *Store) ImageWithOptions(ctx context.Context, imageRef string, opts RequestOptions) (*Image, error) {
 	if s == nil || s.bk == nil {
 		return nil, ErrNilStore
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	req, err := s.newRequest(imageRef, platform)
+	req, err := s.prepareRequest(imageRef, opts)
 	if err != nil {
 		return nil, err
 	}
-
-	// The lease guard spans this request: acquired at the first
-	// content-tier write (a remote retention in resolveTop, a heal
-	// in verify, materialization in assemble), released — after the
-	// root row — at exit (REQ-store-single-writer).
-	lg := &leaseGuard{s: s}
-	defer lg.release(context.WithoutCancel(ctx))
-	img, moved, err := s.imageAttempt(ctx, req, lg)
-	if errors.Is(err, ErrCondemned) {
-		// The condemned set said a live sweep is deleting what this
-		// request would root: back out to acquisition and re-run —
-		// presence re-verifies and re-ingest happens under the
-		// lease (REQ-store-gc-safe).
-		img, moved, err = s.imageAttempt(ctx, req, lg)
-	}
-	if err == nil && moved {
-		// A re-resolution overwrote the row: the old digest just
-		// became garbage — a collection transition
-		// (REQ-store-gc-collect). The lease releases FIRST: the
-		// sweep acquires it itself, and collecting while holding it
-		// deadlocks on the in-process slot.
-		lg.release(context.WithoutCancel(ctx))
-		s.AutoCollect(ctx)
-	}
-	return img, err
+	return runLeasedAttempt(ctx, s, func(ctx context.Context, lg *leaseGuard) (*Image, bool, error) {
+		return s.imageAttempt(ctx, req, lg)
+	})
 }
 
-// Resolve resolves imageRef to its top-level digest per the store's
-// pull policy — ResolveUnder per one the call states — and runs the
-// verification seam on it, materializing nothing
-// and recording no reference-cache entry: the entry is ingest's
-// completion barrier (REQ-store-ingest-order), and nothing was
-// ingested. A resolution retains the top-level artifact it fetched —
-// a tag's, or the seam's heal of an absent digest-form artifact — as
-// any resolution does, but roots nothing: with no refs row the
-// artifact is unrooted (REQ-store-gc-roots) and stands only until a
-// sweep past the retention grace collects it. The platform
-// is irrelevant to resolution — the seam judges the top-level
-// artifact, before any platform selection — so none is requested.
+// Resolve resolves imageRef to its verified top-level digest under the
+// store's pull policy and verifier, recording the refs cache row on
+// admission without materializing child manifests, configs, or layers.
 func (s *Store) Resolve(ctx context.Context, imageRef string) (oci.Digest, error) {
-	if s == nil || s.bk == nil {
-		return oci.Digest{}, ErrNilStore
+	res, err := s.ResolveWithOptions(ctx, imageRef, RequestOptions{})
+	if err != nil {
+		return oci.Digest{}, err
 	}
-	return s.ResolveUnder(ctx, imageRef, s.pullPolicy)
+	return res.Digest, nil
 }
 
-// ResolveUnder is Resolve under the pull policy the call states for
-// itself alone (REQ-api-resolve): a consumer re-resolving a reference
-// it holds cached asks Always of the one call. A store held at Never
-// is its consumer's word that it dials for nothing, so a call asks
-// nothing past it. A value that is none of the three is refused.
-func (s *Store) ResolveUnder(ctx context.Context, imageRef string, policy PullPolicy) (oci.Digest, error) {
+// ResolveWithOptions resolves imageRef to its verified top-level
+// metadata with optional per-call pull-policy override (bounded by a
+// store held at PullNever) and monotonic per-call Verifier, recording
+// the refs cache row on admission under the ingest lease while
+// materializing no child manifests, configs, or layers and appending
+// nothing to oci/index.json (REQ-api-resolve, REQ-store-ingest-order).
+func (s *Store) ResolveWithOptions(ctx context.Context, imageRef string, opts RequestOptions) (ResolvedTop, error) {
 	if s == nil || s.bk == nil {
-		return oci.Digest{}, ErrNilStore
+		return ResolvedTop{}, ErrNilStore
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := checkPolicy(policy); err != nil {
-		return oci.Digest{}, err
-	}
-	if s.pullPolicy == PullNever && policy != PullNever {
-		return oci.Digest{}, &PolicyError{Kind: PolicyHeldAtNever, Policy: policy, Reference: imageRef}
-	}
-	req, err := s.newRequest(imageRef, nil)
+	opts.Platform = nil
+	req, err := s.prepareRequest(imageRef, opts)
 	if err != nil {
-		return oci.Digest{}, err
+		return ResolvedTop{}, err
 	}
-	req.policy = policy
-	lg := &leaseGuard{s: s}
-	defer lg.release(context.WithoutCancel(ctx))
-	top, _, _, err := s.resolveTop(ctx, req, lg)
+	return runLeasedAttempt(ctx, s, func(ctx context.Context, lg *leaseGuard) (ResolvedTop, bool, error) {
+		return s.resolveAttempt(ctx, req, lg)
+	})
+}
+
+func (s *Store) resolveAndVerifyTop(ctx context.Context, req request, lg *leaseGuard) (ResolvedTop, bool, bool, error) {
+	top, needRecord, prevMoved, err := s.resolveTop(ctx, req, lg)
 	if err != nil {
-		return oci.Digest{}, err
+		return ResolvedTop{}, false, false, err
 	}
-	if err := s.verify(ctx, req, top, lg); err != nil {
-		return oci.Digest{}, err
+	// Acquire the ingest lease outside ingestMu BEFORE verifying local
+	// retention whenever this request will record or update a refs
+	// root: otherwise a concurrent GC sweep could unlink an
+	// already-present unrooted top-level blob in oci/blobs/ between
+	// verify and RefPut. Cached hits (needRecord == false) remain
+	// lock-free.
+	if needRecord {
+		if lerr := lg.ensure(ctx); lerr != nil {
+			return ResolvedTop{}, false, false, lerr
+		}
 	}
-	return top, nil
+	// The verification seam sits between top-level resolution and any
+	// materialization or refs-row publication (REQ-seam-position,
+	// REQ-seam-abort).
+	meta, err := s.verify(ctx, req, top, lg)
+	if err != nil {
+		return ResolvedTop{}, false, false, err
+	}
+	return meta, needRecord, prevMoved, nil
+}
+
+func (s *Store) resolveAttempt(ctx context.Context, req request, lg *leaseGuard) (ResolvedTop, bool, error) {
+	meta, needRecord, prevMoved, err := s.resolveAndVerifyTop(ctx, req, lg)
+	if err != nil {
+		return ResolvedTop{}, false, err
+	}
+	if needRecord {
+		if err := s.bk.RefPut(ctx, req.ref, meta.Digest); err != nil {
+			return ResolvedTop{}, false, err
+		}
+	}
+	return meta, needRecord && prevMoved, nil
 }
 
 func (s *Store) imageAttempt(ctx context.Context, req request, lg *leaseGuard) (*Image, bool, error) {
-	top, needRecord, prevMoved, err := s.resolveTop(ctx, req, lg)
+	meta, needRecord, prevMoved, err := s.resolveAndVerifyTop(ctx, req, lg)
 	if err != nil {
 		return nil, false, err
 	}
-
-	// The verification seam sits between top-level resolution and any
-	// materialization for this request (REQ-seam-position). A
-	// rejection returns before assemble touches layer content and
-	// before the reference-cache record below (REQ-seam-abort).
-	if err := s.verify(ctx, req, top, lg); err != nil {
-		return nil, false, err
-	}
+	top := meta.Digest
 
 	img, err := s.assemble(ctx, req, top, nil)
 	if errors.Is(err, errIncomplete) {
@@ -774,12 +836,12 @@ func (s *Store) assemble(ctx context.Context, req request, top oci.Digest, f *fe
 		if err != nil {
 			return nil, err
 		}
-		// Same hazard as the config/layer check below: a digest-less
-		// descriptor would resolve to the blob tier's directory.
-		if desc.Digest.Algorithm == "" || desc.Digest.Hex == "" {
-			return nil, &ArtifactError{Kind: ArtifactMissingDigest, Digest: top, detail: "selected child descriptor has no digest"}
-		}
+		// Same hazard as the config/layer check below: an invalid or
+		// missing digest must never address the blob tier.
 		child = oci.FromV1Hash(desc.Digest)
+		if !child.Valid() {
+			return nil, &ArtifactError{Kind: ArtifactMissingDigest, Digest: top, detail: "selected child descriptor has invalid or missing digest"}
+		}
 		childRaw, err = s.ensureManifest(ctx, f, child)
 		if err != nil {
 			return nil, err
@@ -793,19 +855,9 @@ func (s *Store) assemble(ctx context.Context, req request, top oci.Digest, f *fe
 		}
 	}
 
-	m, err := v1.ParseManifest(bytes.NewReader(childRaw))
+	m, err := parseVerifiedManifestStructure(childRaw, child)
 	if err != nil {
-		return nil, &ArtifactError{Kind: ArtifactInvalidManifest, Digest: child, detail: err.Error()}
-	}
-	// A descriptor without a digest would resolve to the blob tier's
-	// directory itself. Reject the malformed manifest outright.
-	if m.Config.Digest.Algorithm == "" || m.Config.Digest.Hex == "" {
-		return nil, &ArtifactError{Kind: ArtifactMissingDigest, Digest: child, detail: "config descriptor has no digest"}
-	}
-	for _, ld := range m.Layers {
-		if ld.Digest.Algorithm == "" || ld.Digest.Hex == "" {
-			return nil, &ArtifactError{Kind: ArtifactMissingDigest, Digest: child, detail: "layer descriptor has no digest"}
-		}
+		return nil, err
 	}
 
 	cfgDigest := oci.FromV1Hash(m.Config.Digest)

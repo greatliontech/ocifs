@@ -5,6 +5,7 @@ package mount
 import (
 	"archive/tar"
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"log"
@@ -550,5 +551,32 @@ func TestMountXattrPresentation(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("recorded xattr missing from listing: %v", names)
+	}
+}
+
+func TestMountWithPullPolicyAndVerifierLive(t *testing.T) {
+	ofs, refStr := writableFixtureEnv(t, "policy-verifier-live")
+	var seen ocifs.ResolvedIdentity
+	im1, err := Mount(ofs, refStr, WithVerifier(func(_ context.Context, id ocifs.ResolvedIdentity) error {
+		seen = id
+		return nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = im1.Unmount() })
+	if seen.Reference != refStr || seen.Digest.IsZero() || len(seen.Artifact) == 0 {
+		t.Fatalf("live Mount WithVerifier saw incomplete identity: %+v", seen)
+	}
+	if err := im1.Unmount(); err != nil {
+		t.Fatal(err)
+	}
+
+	im2, err := Mount(ofs, refStr, WithPullPolicy(ocifs.PullNever))
+	if err != nil {
+		t.Fatalf("Mount(WithPullPolicy(PullNever)) on cached image failed: %v", err)
+	}
+	if err := im2.Unmount(); err != nil {
+		t.Fatal(err)
 	}
 }

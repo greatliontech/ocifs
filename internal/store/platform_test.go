@@ -844,3 +844,35 @@ func TestARMVariantDetection(t *testing.T) {
 		t.Fatalf("darwin arm default = %+v", p)
 	}
 }
+
+func TestConfigMatchesPlatformAndAttestationExclusion(t *testing.T) {
+	if configMatchesPlatform(oci.Platform{}, nil) {
+		t.Fatal("configMatchesPlatform accepted nil ConfigFile")
+	}
+	attCfg := &v1.ConfigFile{OS: "unknown", Architecture: "unknown"}
+	for _, req := range []oci.Platform{
+		{},
+		{OS: "unknown"},
+		{Architecture: "unknown"},
+		{OS: "unknown", Architecture: "unknown"},
+	} {
+		if configMatchesPlatform(req, attCfg) {
+			t.Fatalf("configMatchesPlatform(%+v, unknown/unknown) = true, want false", req)
+		}
+	}
+	partialOSCfg := &v1.ConfigFile{OS: "linux"}
+	if !configMatchesPlatform(oci.Platform{OS: "linux"}, partialOSCfg) {
+		t.Fatal("configMatchesPlatform rejected matching partial OS config")
+	}
+	if configMatchesPlatform(oci.Platform{OS: "linux", Architecture: "amd64"}, partialOSCfg) {
+		t.Fatal("configMatchesPlatform matched missing Architecture against explicit amd64")
+	}
+	halfUnknownOS := &v1.ConfigFile{OS: "unknown", Architecture: "amd64"}
+	if !configMatchesPlatform(oci.Platform{OS: "unknown", Architecture: "amd64"}, halfUnknownOS) {
+		t.Fatal("configMatchesPlatform rejected os=unknown with runnable arch=amd64")
+	}
+	halfUnknownArch := &v1.ConfigFile{OS: "linux", Architecture: "unknown"}
+	if !configMatchesPlatform(oci.Platform{OS: "linux", Architecture: "unknown"}, halfUnknownArch) {
+		t.Fatal("configMatchesPlatform rejected os=linux with arch=unknown")
+	}
+}

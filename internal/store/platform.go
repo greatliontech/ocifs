@@ -78,20 +78,32 @@ func parseARMVariant(cpuinfo []byte) string {
 	return ""
 }
 
+func isUnknownAttestationPlatform(p *v1.Platform) bool {
+	return p != nil && p.OS == "unknown" && p.Architecture == "unknown"
+}
+
+func hasRunnablePlatform(p *v1.Platform) bool {
+	return p != nil && p.OS != "" && p.Architecture != "" && !isUnknownAttestationPlatform(p)
+}
+
+func matchPlatformFields(req oci.Platform, osName, arch, variant, osVersion string) bool {
+	match := func(want, got string) bool { return want == "" || want == got }
+	return match(req.OS, osName) &&
+		match(req.Architecture, arch) &&
+		match(req.Variant, variant) &&
+		match(req.OSVersion, osVersion)
+}
+
 // platformMatches reports whether cand satisfies the requested
 // platform: every field the request specifies (os, architecture,
 // variant, os.version) equals cand's, an unspecified field
-// constrains nothing, and a candidate carrying no platform never
-// matches (REQ-store-platform-strict).
+// constrains nothing, and a candidate without a runnable os/arch
+// platform never matches (REQ-store-platform-strict).
 func platformMatches(req oci.Platform, cand *v1.Platform) bool {
-	if cand == nil {
+	if !hasRunnablePlatform(cand) {
 		return false
 	}
-	match := func(want, got string) bool { return want == "" || want == got }
-	return match(req.OS, cand.OS) &&
-		match(req.Architecture, cand.Architecture) &&
-		match(req.Variant, cand.Variant) &&
-		match(req.OSVersion, cand.OSVersion)
+	return matchPlatformFields(req, cand.OS, cand.Architecture, cand.Variant, cand.OSVersion)
 }
 
 // selectChild picks the one index child matching the requested
@@ -132,7 +144,7 @@ func selectChild(top oci.Digest, idx *v1.IndexManifest, req oci.Platform) (v1.De
 func indexPlatformList(idx *v1.IndexManifest) []string {
 	var ps []string
 	for _, d := range idx.Manifests {
-		if d.Platform != nil {
+		if hasRunnablePlatform(d.Platform) {
 			ps = append(ps, d.Platform.String())
 		}
 	}
@@ -143,13 +155,8 @@ func indexPlatformList(idx *v1.IndexManifest) []string {
 // direct manifest's config platform (REQ-store-platform-strict's
 // manifest clause, only explicit requests are checked).
 func configMatchesPlatform(req oci.Platform, cfg *v1.ConfigFile) bool {
-	if cfg == nil {
+	if cfg == nil || (cfg.OS == "unknown" && cfg.Architecture == "unknown") {
 		return false
 	}
-	return platformMatches(req, &v1.Platform{
-		OS:           cfg.OS,
-		Architecture: cfg.Architecture,
-		Variant:      cfg.Variant,
-		OSVersion:    cfg.OSVersion,
-	})
+	return matchPlatformFields(req, cfg.OS, cfg.Architecture, cfg.Variant, cfg.OSVersion)
 }

@@ -269,7 +269,7 @@ func (s *Store) inspectLocalImagePlatforms(ctx context.Context, topDigest oci.Di
 		}
 		childDigest := oci.FromV1Hash(desc.Digest)
 		var osName, arch, variant string
-		if desc.Platform != nil && desc.Platform.OS != "" && desc.Platform.Architecture != "" {
+		if hasRunnablePlatform(desc.Platform) {
 			osName, arch, variant = desc.Platform.OS, desc.Platform.Architecture, desc.Platform.Variant
 		} else {
 			var ok bool
@@ -278,7 +278,7 @@ func (s *Store) inspectLocalImagePlatforms(ctx context.Context, topDigest oci.Di
 			if cerr != nil {
 				return nil, cerr
 			}
-			if !ok || (osName == "unknown" && arch == "unknown") {
+			if !ok {
 				continue
 			}
 		}
@@ -317,7 +317,7 @@ func (s *Store) parseManifestConfigPlatform(ctx context.Context, manRaw []byte) 
 		return "", "", "", false, err
 	}
 	cfg, cerr := v1.ParseConfigFile(bytes.NewReader(cfgRaw))
-	if cerr != nil || cfg.OS == "" || cfg.Architecture == "" {
+	if cerr != nil || !hasRunnablePlatform(&v1.Platform{OS: cfg.OS, Architecture: cfg.Architecture}) {
 		return "", "", "", false, nil
 	}
 	return cfg.OS, cfg.Architecture, cfg.Variant, true, nil

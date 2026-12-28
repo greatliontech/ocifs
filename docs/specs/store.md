@@ -235,14 +235,20 @@ wrong file content to every image sharing the blob.
 
 ## Ingest
 
-**REQ-store-ingest-order** (behavior): Ingest MUST proceed: resolve
-the reference per pull policy; fetch and retain the top-level
-artifact in `oci/` (for an index: the index itself alongside the
-platform-selected child); append manifest(s), config, and compressed
-layers to `oci/`; unpack every layer of the selected manifest
-(regular-file bytes into the content CAS, then the layer index); and
-record the `refs` row **last**. A crash at any earlier point
-leaves no ref row, and the next pull re-runs ingest.
+**REQ-store-ingest-order** (behavior): Materializing ingest MUST
+proceed: resolve the reference per pull policy; ensure the top-level
+artifact is retained and verified in `oci/` (for an index: the index
+itself alongside the platform-selected child); append manifest(s),
+config, and compressed layers to `oci/` and list the top-level
+descriptor in `oci/index.json` only once every transitive blob for
+the materialized platform is durable; unpack every layer of the
+selected manifest (regular-file bytes into the content CAS, then the
+layer index); and record the `refs` row **last** under the ingest
+lease. A resolution-only request (`api.md` REQ-api-resolve) retains
+and verifies only the top-level artifact in `oci/blobs/` and records
+the `refs` row last under the ingest lease without appending to
+`oci/index.json` or fetching child or layer blobs; a failure or crash
+at any earlier point leaves no new `refs` row.
 
 **REQ-store-ingest-idempotent** (behavior): Re-running ingest for
 already-present content MUST be a no-op: appending retained OCI
@@ -250,12 +256,16 @@ content never duplicates `index.json` descriptors, and rewriting
 CAS or layer-index entries with identical content is harmless.
 
 **REQ-store-ref-complete** (invariant): A reference-cache entry MUST
-name a top-level digest whose artifact is retained in `oci/`, with
-every platform served through the entry fully materialized: child
-manifest, config, and compressed layers present in `oci/`, and layer
-indexes and content blobs derivable locally (possibly via
-self-heal). A ref written before unpack completes would serve a
-mount that hits a missing blob mid-read.
+name a top-level digest whose top-level artifact is retained and
+structurally valid in `oci/` and for which every acquisition served
+through the entry fully materializes its selected platform before
+returning — child manifest, config, and compressed layers present in
+`oci/`, top-level descriptor listed in `oci/index.json`, and layer
+indexes and content blobs derivable locally (fetching any
+unmaterialized child or layer blobs by digest when pull policy
+permits, or failing under `Never`). An unmaterialized resolution or
+interrupted pull never lists a dangling `oci/index.json` descriptor
+and never serves a mount or export with missing blobs.
 
 **REQ-store-self-heal** (behavior): A missing or unreadable layer
 index (or missing content blob) for an image whose compressed layers
@@ -281,19 +291,23 @@ filesystem. The store performs no signature verification
 ## Pull policies
 
 **REQ-store-pull-policy** (behavior): The store MUST implement three
-pull policies. `IfNotPresent`: a cached ref resolution is used
-without re-resolving the reference; a requested platform whose child
-is not yet materialized is pulled by digest through the cached index
-(no tag re-resolution); an uncached reference is pulled. `Always`: a
-HEAD request revalidates the cached resolution; cached content is
-used iff the remote digest matches the cached **top-level** digest
-(top-level to top-level — a HEAD on a multi-platform reference
-returns the index digest); otherwise pull. `Never`: cached content
-only, no network access; a reference with no cached resolution, or a
-platform not materialized locally, is an error; a store held at
-`Never` grants no call a policy past it (`api.md` REQ-api-resolve). A
-value that is none of the three is refused, at construction and by a
-call stating one.
+pull policies, configurable as the store's default at construction
+and overridable per resolution or acquisition call (`api.md`
+REQ-api-acquire, REQ-api-resolve). `IfNotPresent`: a cached ref
+resolution is used without re-resolving the reference; any child
+manifest, config, or layer not yet materialized (including after a
+resolution-only cache fill or for another platform of a cached index)
+is pulled by digest through the cached top-level artifact with no tag
+re-resolution; an uncached reference is pulled. `Always`: a HEAD
+request revalidates the cached resolution; cached content is used iff
+the remote digest matches the cached **top-level** digest (top-level
+to top-level — a HEAD on a multi-platform reference returns the index
+digest); otherwise pull. `Never`: cached content only, no network
+access; a reference with no cached resolution, or an image whose
+manifest or blobs are not materialized locally, is an error; a store
+configured with `Never` is a hard offline ceiling that refuses any
+per-call policy stronger than `Never`. A value that is none of the
+three is refused, at construction and on any per-call override.
 
 ## Digest-addressed entry
 

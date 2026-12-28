@@ -5,6 +5,10 @@ import "github.com/greatliontech/ocifs/internal/oci"
 // Error is an immutable sentinel error returned by package store.
 type Error = oci.Error
 
+// PullPolicy controls when resolution and acquisition consult a remote
+// registry (store.md REQ-store-pull-policy). A store configured with
+// PullNever refuses any per-call pull policy stronger than PullNever
+// with PolicyHeldAtNever.
 type PullPolicy int
 
 func (s PullPolicy) String() string {

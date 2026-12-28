@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -145,77 +146,111 @@ func TestPropertyRefImpliesOfflineComplete(t *testing.T) {
 
 // TestPropertySelectChildExactlyOneMatch pins the
 // REQ-store-platform-strict match rule as a for-all over index
-// platform sets and requests: selection succeeds exactly when one
-// child satisfies every request-specified field, and then returns
-// that child — zero and several matches always fail.
+// platform sets (including unknown/unknown attestations and
+// nil/empty/partial non-runnable descriptors) and requests: selection
+// succeeds iff exactly one runnable child satisfies every
+// request-specified field, and zero or several matches fail with
+// exact PlatformError coordinates listing only runnable entries.
 func TestPropertySelectChildExactlyOneMatch(t *testing.T) {
 	osGen := rapid.SampledFrom([]string{"linux", "windows", "plan9"})
 	archGen := rapid.SampledFrom([]string{"amd64", "arm64", "arm"})
 	variantGen := rapid.SampledFrom([]string{"", "v7", "v8"})
 	osvGen := rapid.SampledFrom([]string{"", "10.0.20348"})
-	platGen := rapid.Custom(func(rt *rapid.T) v1.Platform {
-		return v1.Platform{
+	runnablePlatGen := rapid.Custom(func(rt *rapid.T) *v1.Platform {
+		return &v1.Platform{
 			OS:           osGen.Draw(rt, "os"),
 			Architecture: archGen.Draw(rt, "arch"),
 			Variant:      variantGen.Draw(rt, "variant"),
 			OSVersion:    osvGen.Draw(rt, "osversion"),
 		}
 	})
-	reqGen := rapid.Custom(func(rt *rapid.T) oci.Platform {
-		p := oci.FromV1Platform(platGen.Draw(rt, "base"))
-		// A request may leave any field unspecified.
-		if rapid.Bool().Draw(rt, "dropOS") {
-			p.OS = ""
-		}
-		if rapid.Bool().Draw(rt, "dropArch") {
-			p.Architecture = ""
-		}
-		if rapid.Bool().Draw(rt, "dropVariant") {
-			p.Variant = ""
-		}
-		if rapid.Bool().Draw(rt, "dropOSV") {
-			p.OSVersion = ""
-		}
-		return p
+	nonRunnablePlatGen := rapid.SampledFrom([]*v1.Platform{
+		nil,
+		{},
+		{OS: "linux"},
+		{Architecture: "amd64"},
+		{Variant: "v8"},
+		{OSVersion: "10.0.20348"},
+		{OS: "unknown"},
+		{Architecture: "unknown"},
+		{OS: "unknown", Architecture: "unknown"},
+		{OS: "unknown", Architecture: "unknown", Variant: "v8"},
 	})
+	candPlatGen := rapid.OneOf(runnablePlatGen, nonRunnablePlatGen)
+	reqOSGen := rapid.SampledFrom([]string{"", "linux", "windows", "plan9", "unknown"})
+	reqArchGen := rapid.SampledFrom([]string{"", "amd64", "arm64", "arm", "unknown"})
+	reqGen := rapid.Custom(func(rt *rapid.T) oci.Platform {
+		return oci.Platform{
+			OS:           reqOSGen.Draw(rt, "reqOS"),
+			Architecture: reqArchGen.Draw(rt, "reqArch"),
+			Variant:      variantGen.Draw(rt, "reqVariant"),
+			OSVersion:    osvGen.Draw(rt, "reqOSV"),
+		}
+	})
+	topDigest := oci.Digest{Algorithm: "sha256", Hex: strings.Repeat("a", 64)}
 
 	rapid.Check(t, func(rt *rapid.T) {
-		n := rapid.IntRange(0, 5).Draw(rt, "children")
-		idx := &v1.IndexManifest{}
-		for i := 0; i < n; i++ {
-			d := v1.Descriptor{Digest: v1.Hash{Algorithm: "sha256", Hex: strings.Repeat(strconv.Itoa(i%10), 64)}}
-			if !rapid.Bool().Draw(rt, "platformless"+strconv.Itoa(i)) {
-				p := platGen.Draw(rt, "plat"+strconv.Itoa(i))
-				d.Platform = &p
+		candPlats := rapid.SliceOfN(candPlatGen, 0, 6).Draw(rt, "children")
+		idx := &v1.IndexManifest{
+			Manifests: make([]v1.Descriptor, len(candPlats)),
+		}
+		for i, p := range candPlats {
+			var pCopy *v1.Platform
+			if p != nil {
+				cp := *p
+				pCopy = &cp
 			}
-			idx.Manifests = append(idx.Manifests, d)
+			idx.Manifests[i] = v1.Descriptor{
+				Digest:   v1.Hash{Algorithm: "sha256", Hex: strings.Repeat(strconv.Itoa(i%10), 64)},
+				Platform: pCopy,
+			}
 		}
 		req := reqGen.Draw(rt, "request")
 
-		// Independent statement of the rule: every specified request
-		// field equals the child's; platform-less children never match.
+		// Independent ground-truth oracle: only runnable children
+		// (non-nil, non-empty os and arch, not unknown/unknown) are
+		// eligible for either matching or PlatformNotFound.Available.
 		var want []v1.Descriptor
+		var wantAvailable []string
+		var wantAmbiguous []string
+		eq := func(wantField, gotField string) bool { return wantField == "" || wantField == gotField }
 		for _, d := range idx.Manifests {
-			if d.Platform == nil {
+			p := d.Platform
+			if p == nil || p.OS == "" || p.Architecture == "" || (p.OS == "unknown" && p.Architecture == "unknown") {
 				continue
 			}
-			eq := func(want, got string) bool { return want == "" || want == got }
-			if eq(req.OS, d.Platform.OS) && eq(req.Architecture, d.Platform.Architecture) &&
-				eq(req.Variant, d.Platform.Variant) && eq(req.OSVersion, d.Platform.OSVersion) {
+			pStr := p.String()
+			wantAvailable = append(wantAvailable, pStr)
+			if eq(req.OS, p.OS) && eq(req.Architecture, p.Architecture) &&
+				eq(req.Variant, p.Variant) && eq(req.OSVersion, p.OSVersion) {
 				want = append(want, d)
+				wantAmbiguous = append(wantAmbiguous, pStr)
 			}
 		}
 
-		got, err := selectChild(oci.Digest{}, idx, req)
-		if len(want) == 1 {
+		got, err := selectChild(topDigest, idx, req)
+		switch len(want) {
+		case 1:
 			if err != nil {
 				rt.Fatalf("unique match rejected: %v", err)
 			}
 			if got.Digest != want[0].Digest {
 				rt.Fatalf("selected %s, want %s", got.Digest, want[0].Digest)
 			}
-		} else if err == nil {
-			rt.Fatalf("%d matches but selection succeeded with %s", len(want), got.Digest)
+		case 0:
+			var pe *oci.PlatformError
+			if !errors.Is(err, oci.ErrPlatformMismatch) || !errors.As(err, &pe) ||
+				pe.Kind != oci.PlatformNotFound || pe.Digest != topDigest ||
+				pe.Requested != req.String() || !slices.Equal(pe.Available, wantAvailable) {
+				rt.Fatalf("0 matches returned (%v, %+v), want PlatformNotFound(avail=%v)", err, pe, wantAvailable)
+			}
+		default:
+			var pe *oci.PlatformError
+			if !errors.Is(err, oci.ErrPlatformMismatch) || !errors.As(err, &pe) ||
+				pe.Kind != oci.PlatformAmbiguous || pe.Digest != topDigest ||
+				pe.Requested != req.String() || !slices.Equal(pe.Available, wantAmbiguous) {
+				rt.Fatalf("%d matches returned (%v, %+v), want PlatformAmbiguous(avail=%v)", len(want), err, pe, wantAmbiguous)
+			}
 		}
 	})
 }

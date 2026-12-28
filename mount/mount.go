@@ -172,6 +172,8 @@ type mountSettings struct {
 	id         string
 	ctx        context.Context
 	platform   *ocifs.Platform
+	policy     *ocifs.PullPolicy
+	verifier   ocifs.Verifier
 	upperDir   string
 	upperName  string
 }
@@ -202,6 +204,28 @@ func WithContext(ctx context.Context) Option {
 func WithPlatform(p ocifs.Platform) Option {
 	return func(s *mountSettings) {
 		s.platform = &p
+	}
+}
+
+// WithPullPolicy overrides the store's pull policy when acquiring
+// imgRef for this mount call alone (api.md REQ-api-acquire, store.md
+// REQ-store-pull-policy). A store configured with ocifs.PullNever
+// refuses any stronger per-call policy with
+// *ocifs.PolicyError{Kind: ocifs.PolicyHeldAtNever}.
+func WithPullPolicy(p ocifs.PullPolicy) Option {
+	return func(s *mountSettings) {
+		s.policy = &p
+	}
+}
+
+// WithVerifier supplies an additional per-call ocifs.Verifier executed
+// monotonically after any store-configured Verifier when acquiring
+// imgRef for this mount call alone (verification-seam.md
+// REQ-seam-optional). A nil Verifier leaves any store-configured
+// Verifier in effect.
+func WithVerifier(v ocifs.Verifier) Option {
+	return func(s *mountSettings) {
+		s.verifier = v
 	}
 }
 
@@ -261,7 +285,11 @@ func Mount(ofs *ocifs.OCIFS, imgRef string, opts ...Option) (*ImageMount, error)
 
 	// Acquire the image before creating any per-mount state, so a
 	// failed pull leaves no orphan under mounts/.
-	img, err := st.Image(im.ctx, imgRef, im.platform)
+	img, err := st.ImageWithOptions(im.ctx, imgRef, store.RequestOptions{
+		Platform: im.platform,
+		Policy:   cfg.policy,
+		Verifier: cfg.verifier,
+	})
 	if err != nil {
 		return nil, err
 	}

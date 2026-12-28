@@ -55,7 +55,7 @@ const (
 	ErrInvalidPullPolicy            Error = store.ErrInvalidPullPolicy
 	ErrPolicyNever                  Error = store.ErrPolicyNever
 	ErrInvalidArchiveForm           Error = store.ErrInvalidArchiveForm
-	ErrInvalidCompression           Error = "ocifs: unsupported compression"
+	ErrInvalidCompression           Error = "ocifs: invalid compression"
 	ErrInUse                        Error = store.ErrInUse
 	ErrGone                         Error = store.ErrGone
 	ErrDamagedLocalImage            Error = store.ErrDamagedLocalImage

@@ -94,7 +94,7 @@ func TestRemoveAllPublicSurface(t *testing.T) {
 	if _, err := Mount(ofs, ocifs.LocalRef(committed.Digest())); err == nil {
 		t.Fatal("the committed image still mounts after emptying")
 	}
-	if _, err := ofs.Resolve(t.Context(), refStr, ocifs.ResolveUnder(ocifs.PullNever)); err == nil {
+	if _, err := ofs.Resolve(t.Context(), refStr, ocifs.ResolveWithPolicy(ocifs.PullNever)); err == nil {
 		t.Fatal("the pulled reference still resolves from the store after emptying")
 	}
 }

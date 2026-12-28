@@ -767,10 +767,6 @@ func isEmptyPlatform(p *v1.Platform) bool {
 	return p == nil || (p.OS == "" && p.Architecture == "" && p.Variant == "" && p.OSVersion == "" && len(p.OSFeatures) == 0 && len(p.Features) == 0)
 }
 
-func isUnknownAttestationPlatform(p *v1.Platform) bool {
-	return p != nil && p.OS == "unknown" && p.Architecture == "unknown"
-}
-
 func verifyOrNormalizePlatform(descPl *v1.Platform, cfg *v1.ConfigFile, normalize bool) (v1.Platform, bool, error) {
 	if isEmptyPlatform(descPl) {
 		if !normalize {
@@ -902,12 +898,19 @@ func (c *ctxLimitedReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func extractBoundedArchive(ctx context.Context, archivePath string, dstRoot *os.Root) error {
+func extractBoundedArchive(ctx context.Context, archivePath string, wantLFI fs.FileInfo, dstRoot *os.Root) error {
 	f, err := os.Open(archivePath)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !st.Mode().IsRegular() || (wantLFI != nil && !os.SameFile(wantLFI, st)) {
+		return &ArtifactError{Kind: ArtifactSymlink, Path: archivePath}
+	}
 	return ExtractBoundedArchiveStream(ctx, f, dstRoot, maxLoadTotalBytes, maxLoadHeaderBytes)
 }
 
@@ -1609,6 +1612,21 @@ func (s *Store) LoadIndex(ctx context.Context, ii v1.ImageIndex) (oci.Digest, er
 	return topDigest, nil
 }
 
+// ReadVerifiedSource reads and cryptographically verifies an on-disk
+// OCI Image Layout directory, an OCI Image Layout tar, tar.gz, or
+// tar.zst archive, or a docker save archive into a self-contained
+// in-memory VerifiedIndex without opening a store on disk.
+func ReadVerifiedSource(ctx context.Context, srcPath string) (*VerifiedIndex, error) {
+	return readVerifiedSourceWithArchiveFn(ctx, srcPath, func(ctx context.Context, cleanPath, displayPath string, wantLFI fs.FileInfo) (*VerifiedIndex, error) {
+		tmpDir, err := os.MkdirTemp("", "ocifs-source-*")
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = os.RemoveAll(tmpDir) }()
+		return extractAndVerifyArchiveDir(ctx, cleanPath, displayPath, wantLFI, tmpDir)
+	})
+}
+
 // Load ingests an on-disk OCI Image Layout directory, an OCI Image
 // Layout tar/tar.gz/tar.zst archive, or a docker save archive into
 // localimages and returns the local top-level digest and available
@@ -1617,39 +1635,10 @@ func (s *Store) Load(ctx context.Context, srcPath string) (oci.Digest, []oci.Pla
 	if s == nil || s.bk == nil {
 		return oci.Digest{}, nil, ErrNilStore
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return oci.Digest{}, nil, err
-	}
-	if strings.TrimSpace(srcPath) == "" {
-		return oci.Digest{}, nil, ErrEmptyPath
-	}
-	cleanPath := filepath.Clean(srcPath)
-	lfi, err := os.Lstat(cleanPath)
+	vIdx, err := readVerifiedSourceWithArchiveFn(ctx, srcPath, s.readVerifiedArchive)
 	if err != nil {
 		return oci.Digest{}, nil, err
 	}
-	if lfi.Mode()&fs.ModeSymlink != 0 {
-		return oci.Digest{}, nil, &ArtifactError{Kind: ArtifactSymlink, Path: srcPath}
-	}
-
-	var vIdx *VerifiedIndex
-	if lfi.IsDir() {
-		vIdx, err = ReadVerifiedLayoutDir(ctx, cleanPath, true)
-		if err != nil {
-			return oci.Digest{}, nil, err
-		}
-	} else if lfi.Mode().IsRegular() {
-		vIdx, err = s.readVerifiedArchive(ctx, cleanPath, srcPath)
-		if err != nil {
-			return oci.Digest{}, nil, err
-		}
-	} else {
-		return oci.Digest{}, nil, &ArtifactError{Kind: ArtifactInvalidLayout, Path: srcPath, detail: "neither a directory nor a regular file"}
-	}
-
 	topDigest, err := s.LoadIndex(ctx, vIdx)
 	if err != nil {
 		return oci.Digest{}, nil, err
@@ -1657,7 +1646,38 @@ func (s *Store) Load(ctx context.Context, srcPath string) (oci.Digest, []oci.Pla
 	return topDigest, vIdx.Platforms(), nil
 }
 
-func (s *Store) readVerifiedArchive(ctx context.Context, cleanPath, displayPath string) (*VerifiedIndex, error) {
+func readVerifiedSourceWithArchiveFn(
+	ctx context.Context,
+	srcPath string,
+	readArchive func(ctx context.Context, cleanPath, displayPath string, wantLFI fs.FileInfo) (*VerifiedIndex, error),
+) (*VerifiedIndex, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(srcPath) == "" {
+		return nil, ErrEmptyPath
+	}
+	cleanPath := filepath.Clean(srcPath)
+	lfi, err := os.Lstat(cleanPath)
+	if err != nil {
+		return nil, err
+	}
+	if lfi.Mode()&fs.ModeSymlink != 0 {
+		return nil, &ArtifactError{Kind: ArtifactSymlink, Path: srcPath}
+	}
+	if lfi.IsDir() {
+		return ReadVerifiedLayoutDir(ctx, cleanPath, true)
+	}
+	if lfi.Mode().IsRegular() {
+		return readArchive(ctx, cleanPath, srcPath, lfi)
+	}
+	return nil, &ArtifactError{Kind: ArtifactInvalidLayout, Path: srcPath, detail: "neither a directory nor a regular file"}
+}
+
+func (s *Store) readVerifiedArchive(ctx context.Context, cleanPath, displayPath string, wantLFI fs.FileInfo) (*VerifiedIndex, error) {
 	uid, err := uuid.NewRandom()
 	if err != nil {
 		return nil, err
@@ -1671,25 +1691,30 @@ func (s *Store) readVerifiedArchive(ctx context.Context, cleanPath, displayPath 
 	if err := os.Mkdir(tmpDir, 0o755); err != nil {
 		return nil, err
 	}
+	return extractAndVerifyArchiveDir(ctx, cleanPath, displayPath, wantLFI, tmpDir)
+}
+
+func extractAndVerifyArchiveDir(ctx context.Context, cleanPath, displayPath string, wantLFI fs.FileInfo, tmpDir string) (*VerifiedIndex, error) {
 	tmpRoot, err := os.OpenRoot(tmpDir)
 	if err != nil {
 		return nil, err
 	}
 	defer tmpRoot.Close()
 
-	if err := extractBoundedArchive(ctx, cleanPath, tmpRoot); err != nil {
+	if err := extractBoundedArchive(ctx, cleanPath, wantLFI, tmpRoot); err != nil {
 		return nil, WrapArtifactCauseContext(ctx, ArtifactInvalidArchive, displayPath, oci.Digest{}, err)
 	}
 	var vIdx *VerifiedIndex
+	var errVerify error
 	if _, statErr := tmpRoot.Lstat("oci-layout"); statErr == nil {
-		vIdx, err = readVerifiedLayoutRoot(ctx, tmpRoot, true)
+		vIdx, errVerify = readVerifiedLayoutRoot(ctx, tmpRoot, true)
 	} else if errors.Is(statErr, fs.ErrNotExist) {
-		vIdx, err = readVerifiedDockerSaveRoot(ctx, tmpRoot)
+		vIdx, errVerify = readVerifiedDockerSaveRoot(ctx, tmpRoot)
 	} else {
-		err = statErr
+		errVerify = statErr
 	}
-	if err != nil {
-		return nil, WrapArtifactCauseContext(ctx, ArtifactInvalidArchive, displayPath, oci.Digest{}, err)
+	if errVerify != nil {
+		return nil, WrapArtifactCauseContext(ctx, ArtifactInvalidArchive, displayPath, oci.Digest{}, errVerify)
 	}
 	return vIdx, nil
 }

@@ -11,10 +11,18 @@ image identity against the consumer's trust policy.
 ## Contract
 
 **REQ-seam-optional** (behavior): A consumer MAY configure a
-verifier at construction. Without one, no verification occurs and
-every resolvable image is served — ocifs is a trust-neutral
-transport (digest integrity per `store.md` REQ-store-ingest-verified
-holds unconditionally).
+store-wide verifier at construction and an additional per-call
+verifier on any resolution or by-reference acquisition request
+(`api.md` REQ-api-acquire, REQ-api-resolve, REQ-api-export,
+REQ-api-commit). Per-call verification is monotonic and
+concurrency-safe across shared store handles: when both a store
+verifier and a per-call verifier are present, the store verifier runs
+first (short-circuiting on rejection) and the per-call verifier runs
+second, while an absent or nil per-call verifier never disables a
+configured store verifier. Without either verifier, no policy
+callback runs and every structurally valid resolvable image is served
+— ocifs is a trust-neutral transport (digest integrity per `store.md`
+REQ-store-ingest-verified holds unconditionally).
 
 **REQ-seam-position** (invariant): The verifier MUST run after
 manifest resolution and before content materialization: at the
@@ -34,18 +42,22 @@ darwin app extension), and an export made from the image an admitted
 acquisition returned (`api.md` REQ-api-export), which materializes
 that acquisition's content and resolves nothing.
 
-**REQ-seam-input** (behavior): The verifier MUST receive the
-resolved identity: the reference as requested, the resolved
-top-level digest, and the top-level artifact's bytes. For a
-multi-platform image this is the **image index** — the digest
-signatures are made over; platform selection happens only after the
-seam passes. A verifier whose policy targets per-platform child
-manifests derives the child digests from the index bytes it is
-given. The bytes are served from the store's retained copy under the
-store's integrity boundary (`store.md` REQ-store-ingest-verified:
-network arrivals are digest-verified, local reads are not
-re-verified); a verifier whose policy requires digest–byte
-correspondence hashes the bytes itself.
+**REQ-seam-input** (behavior): Each verifier invocation MUST receive
+an isolated copy of the resolved identity: the reference as requested,
+the resolved top-level digest, the top-level artifact's canonical
+media type, whether the top-level artifact is an image index, its
+deterministically sorted per-platform child manifest descriptors
+(omitting `unknown/unknown` attestations and platformless
+descriptors, and empty for a standalone manifest), and the top-level
+artifact's raw bytes, cloned per callback so mutating slices inside a
+verifier cannot corrupt a subsequent verifier or the returned
+resolution metadata. For a multi-platform image the artifact is the
+**image index** — the digest signatures are made over; platform
+selection happens only after the seam passes. The bytes are served
+from the store's retained copy under the store's integrity boundary
+(`store.md` REQ-store-ingest-verified: network arrivals are
+digest-verified, local reads are not re-verified); a verifier whose
+policy requires digest–byte correspondence hashes the bytes itself.
 
 **REQ-seam-abort** (behavior): A verifier failure MUST abort the
 request: no content is served and the reference cache records

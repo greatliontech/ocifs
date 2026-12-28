@@ -1383,6 +1383,8 @@ func TestInspectLocalImagesBlobEdgeCases(t *testing.T) {
 	dMissingCfg := writeRawOCIBlob(t, s, []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","size":2,"digest":"sha256:`+strings.Repeat("99", 32)+`"}}`))
 	// 5. kindManifest with platformless config `{}` -> empty Platforms.
 	dEmptyCfg := writeManifestWithConfig([]byte(`{"os":"linux"}`), "no-arch")
+	// 5b. kindManifest with unknown/unknown attestation config -> empty Platforms.
+	dUnknownCfg := writeManifestWithConfig([]byte(`{"os":"unknown","architecture":"unknown"}`), "single-att")
 	// 6. kindManifest with malformed config JSON `[1]` -> empty Platforms.
 	dMalformedCfg := writeManifestWithConfig([]byte(`[1]`), "bad-cfg")
 	// 7. Valid single manifest (`linux/arm64/v8`) -> 1-element Platforms.
@@ -1452,6 +1454,7 @@ func TestInspectLocalImagesBlobEdgeCases(t *testing.T) {
 		dBadManifest,
 		dMissingCfg,
 		dEmptyCfg,
+		dUnknownCfg,
 		dMalformedCfg,
 		dSingleArm,
 		dBadIndex,
@@ -1482,7 +1485,7 @@ func TestInspectLocalImagesBlobEdgeCases(t *testing.T) {
 		byDigest[rec.Digest] = rec
 	}
 
-	for _, emptyDigest := range []oci.Digest{dMissing, dUnrecognized, dBadManifest, dMissingCfg, dEmptyCfg, dMalformedCfg, dBadIndex} {
+	for _, emptyDigest := range []oci.Digest{dMissing, dUnrecognized, dBadManifest, dMissingCfg, dEmptyCfg, dUnknownCfg, dMalformedCfg, dBadIndex} {
 		if got := byDigest[emptyDigest].Platforms; len(got) != 0 {
 			t.Fatalf("Platforms for %s = %+v, want empty", emptyDigest, got)
 		}

@@ -20,6 +20,10 @@
 //     control bytes and path separators and arbitrated for uniqueness across
 //     live mounts.
 //   - [WithPlatform] selects an explicit target platform.
+//   - [WithPullPolicy] overrides the store's pull policy for this mount call
+//     (bounded by a store configured with [ocifs.PullNever]).
+//   - [WithVerifier] layers a monotonic per-call [ocifs.Verifier] after any
+//     store-configured verifier for this mount call.
 //   - [WithContext] bounds acquisition and mount setup.
 //   - [WithUpperDir] and [WithNamedUpper] enable writable mounts on Linux over
 //     either a caller-managed directory or a store-managed upper bound to the

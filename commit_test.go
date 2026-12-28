@@ -127,4 +127,50 @@ func TestCommitSurface(t *testing.T) {
 	if _, err := guarded.Commit(context.Background(), refStr, CommitWithUpperDir(upDir)); !errors.As(err, &verr) {
 		t.Fatalf("rejected commit returned %v, want VerificationError", err)
 	}
+
+	// CommitWithVerifier applies monotonically to baseRef acquisition ONLY —
+	// a per-call verifier that rejects ocifs.local references still admits
+	// Commit because post-commit LocalRef re-acquisition runs only the
+	// store-configured verifier!
+	const errLocalDisallowedByCall Error = "per-call verifier forbids ocifs.local"
+	var callSeenRefs []string
+	committedWithBaseVerifier, err := ofs.Commit(
+		context.Background(),
+		refStr,
+		CommitWithUpperDir(upDir),
+		CommitWithVerifier(func(_ context.Context, id ResolvedIdentity) error {
+			callSeenRefs = append(callSeenRefs, id.Reference)
+			if IsLocalRegistry("ocifs.local") && strings.HasPrefix(id.Reference, LocalRegistry+"/") {
+				return errLocalDisallowedByCall
+			}
+			return nil
+		}),
+	)
+	if err != nil || committedWithBaseVerifier == nil {
+		t.Fatalf("CommitWithVerifier(base-only) failed on post-commit LocalRef: %v", err)
+	}
+	if len(callSeenRefs) != 1 || callSeenRefs[0] != refStr {
+		t.Fatalf("CommitWithVerifier saw %v, want [%s] only", callSeenRefs, refStr)
+	}
+
+	// CommitWithPolicy overrides store policy for baseRef acquisition and respects PullNever ceiling.
+	if err := remote.Write(ref, testPlatformImage(t, v1.Platform{OS: "linux", Architecture: "amd64"}, "hello", "base-v2")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ofs.Commit(context.Background(), u.Host+"/test/uncached-base:v1", CommitWithUpperDir(upDir), CommitWithPolicy(PullNever)); !errors.Is(err, ErrPolicyNever) {
+		t.Fatalf("CommitWithPolicy(PullNever) on uncached base = %v, want ErrPolicyNever", err)
+	}
+	if _, err := offline.Commit(context.Background(), refStr, CommitWithUpperDir(upDir), CommitWithPolicy(PullAlways)); !errors.Is(err, ErrPolicyNever) {
+		t.Fatalf("CommitWithPolicy(PullAlways) on PullNever store = %v, want ErrPolicyNever", err)
+	}
+	committedV2, err := ofs.Commit(
+		context.Background(),
+		refStr,
+		CommitWithUpperDir(upDir),
+		CommitWithPlatform(Platform{OS: "linux", Architecture: "amd64"}),
+		CommitWithPolicy(PullAlways),
+	)
+	if err != nil || committedV2 == nil {
+		t.Fatalf("CommitWithPolicy(PullAlways) failed: %v", err)
+	}
 }

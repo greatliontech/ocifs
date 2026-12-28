@@ -12,6 +12,8 @@ type ExportOption func(*exportReq)
 type exportReq struct {
 	target   string
 	platform *Platform
+	policy   *PullPolicy
+	verifier Verifier
 	verify   bool
 }
 
@@ -29,6 +31,28 @@ func ExportWithTargetPath(dir string) ExportOption {
 func ExportWithPlatform(p Platform) ExportOption {
 	return func(r *exportReq) {
 		r.platform = &p
+	}
+}
+
+// ExportWithPolicy overrides the store's pull policy when acquiring
+// imageRef for this export call alone (api.md REQ-api-export,
+// store.md REQ-store-pull-policy). A store configured with PullNever
+// refuses any stronger per-call policy with
+// *PolicyError{Kind: PolicyHeldAtNever}.
+func ExportWithPolicy(p PullPolicy) ExportOption {
+	return func(r *exportReq) {
+		r.policy = &p
+	}
+}
+
+// ExportWithVerifier supplies an additional per-call Verifier executed
+// monotonically after any store-configured Verifier when acquiring
+// imageRef for this export call alone (verification-seam.md
+// REQ-seam-optional). A nil Verifier leaves any store-configured
+// Verifier in effect.
+func ExportWithVerifier(v Verifier) ExportOption {
+	return func(r *exportReq) {
+		r.verifier = v
 	}
 }
 
@@ -63,7 +87,11 @@ func (o *OCIFS) Export(ctx context.Context, imageRef string, opts ...ExportOptio
 			opt(&r)
 		}
 	}
-	img, err := o.store.Image(ctx, imageRef, r.platform)
+	img, err := o.store.ImageWithOptions(ctx, imageRef, store.RequestOptions{
+		Platform: r.platform,
+		Policy:   r.policy,
+		Verifier: r.verifier,
+	})
 	if err != nil {
 		return "", err
 	}
