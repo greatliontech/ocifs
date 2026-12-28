@@ -239,7 +239,7 @@ func (s *Store) inspectLocalImagePlatforms(ctx context.Context, topDigest oci.Di
 		return []PlatformImage{}, nil
 	}
 	if kind == kindManifest {
-		osName, arch, variant, ok, cerr := s.parseManifestConfigPlatform(ctx, topRaw)
+		pl, ok, cerr := s.parseManifestConfigPlatform(ctx, topRaw)
 		if cerr != nil {
 			return nil, cerr
 		}
@@ -247,12 +247,8 @@ func (s *Store) inspectLocalImagePlatforms(ctx context.Context, topDigest oci.Di
 			return []PlatformImage{}, nil
 		}
 		return []PlatformImage{{
-			Platform: oci.Platform{
-				OS:           osName,
-				Architecture: arch,
-				Variant:      variant,
-			},
-			Digest: topDigest,
+			Platform: pl,
+			Digest:   topDigest,
 		}}, nil
 	}
 	im, perr := v1.ParseIndexManifest(bytes.NewReader(topRaw))
@@ -268,13 +264,27 @@ func (s *Store) inspectLocalImagePlatforms(ctx context.Context, topDigest oci.Di
 			continue
 		}
 		childDigest := oci.FromV1Hash(desc.Digest)
-		var osName, arch, variant string
+		var pl oci.Platform
 		if hasRunnablePlatform(desc.Platform) {
-			osName, arch, variant = desc.Platform.OS, desc.Platform.Architecture, desc.Platform.Variant
+			pl = oci.FromV1Platform(*desc.Platform)
+			if pl.Variant == "" || pl.OSVersion == "" {
+				cfgPl, ok, cerr := s.readChildConfigPlatform(ctx, childDigest)
+				if cerr != nil {
+					return nil, cerr
+				}
+				if ok && cfgPl.OS == pl.OS && cfgPl.Architecture == pl.Architecture {
+					if pl.Variant == "" {
+						pl.Variant = cfgPl.Variant
+					}
+					if pl.OSVersion == "" {
+						pl.OSVersion = cfgPl.OSVersion
+					}
+				}
+			}
 		} else {
 			var ok bool
 			var cerr error
-			osName, arch, variant, ok, cerr = s.readChildConfigPlatform(ctx, childDigest)
+			pl, ok, cerr = s.readChildConfigPlatform(ctx, childDigest)
 			if cerr != nil {
 				return nil, cerr
 			}
@@ -283,44 +293,45 @@ func (s *Store) inspectLocalImagePlatforms(ctx context.Context, topDigest oci.Di
 			}
 		}
 		platforms = append(platforms, PlatformImage{
-			Platform: oci.Platform{
-				OS:           osName,
-				Architecture: arch,
-				Variant:      variant,
-			},
-			Digest: childDigest,
+			Platform: pl,
+			Digest:   childDigest,
 		})
 	}
 	slices.SortFunc(platforms, comparePlatformImage)
 	return platforms, nil
 }
 
-func (s *Store) readChildConfigPlatform(ctx context.Context, digest oci.Digest) (osName, arch, variant string, ok bool, err error) {
+func (s *Store) readChildConfigPlatform(ctx context.Context, digest oci.Digest) (oci.Platform, bool, error) {
 	raw, found, err := s.readInspectedBlob(ctx, digest)
 	if err != nil || !found {
-		return "", "", "", false, err
+		return oci.Platform{}, false, err
 	}
 	kind, _, kerr := manifestKind(raw)
 	if kerr != nil || kind != kindManifest {
-		return "", "", "", false, nil
+		return oci.Platform{}, false, nil
 	}
 	return s.parseManifestConfigPlatform(ctx, raw)
 }
 
-func (s *Store) parseManifestConfigPlatform(ctx context.Context, manRaw []byte) (osName, arch, variant string, ok bool, err error) {
+func (s *Store) parseManifestConfigPlatform(ctx context.Context, manRaw []byte) (oci.Platform, bool, error) {
 	m, perr := v1.ParseManifest(bytes.NewReader(manRaw))
 	if perr != nil {
-		return "", "", "", false, nil
+		return oci.Platform{}, false, nil
 	}
 	cfgRaw, found, err := s.readInspectedBlob(ctx, oci.FromV1Hash(m.Config.Digest))
 	if err != nil || !found {
-		return "", "", "", false, err
+		return oci.Platform{}, false, err
 	}
 	cfg, cerr := v1.ParseConfigFile(bytes.NewReader(cfgRaw))
 	if cerr != nil || !hasRunnablePlatform(&v1.Platform{OS: cfg.OS, Architecture: cfg.Architecture}) {
-		return "", "", "", false, nil
+		return oci.Platform{}, false, nil
 	}
-	return cfg.OS, cfg.Architecture, cfg.Variant, true, nil
+	return oci.Platform{
+		OS:           cfg.OS,
+		Architecture: cfg.Architecture,
+		Variant:      cfg.Variant,
+		OSVersion:    cfg.OSVersion,
+	}, true, nil
 }
 
 // Uppers enumerates every store-managed named upper in deterministic Name

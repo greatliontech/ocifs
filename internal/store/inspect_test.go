@@ -1043,7 +1043,7 @@ func TestInspectBookkeepingFaultAndForeignVersionMatrix(t *testing.T) {
 	if err := sCancelIdx.bk.LocalImagePut(ctx, idxCancelHash, 1700000002); err != nil {
 		t.Fatal(err)
 	}
-	for allow := int32(1); allow <= 8; allow++ {
+	for allow := int32(1); allow <= 12; allow++ {
 		pctx, pstop := newCancelAfterPollsContext(allow)
 		_, perr := sCancelIdx.LocalImages(pctx)
 		pstop()
@@ -1389,6 +1389,8 @@ func TestInspectLocalImagesBlobEdgeCases(t *testing.T) {
 	dMalformedCfg := writeManifestWithConfig([]byte(`[1]`), "bad-cfg")
 	// 7. Valid single manifest (`linux/arm64/v8`) -> 1-element Platforms.
 	dSingleArm := writeManifestWithConfig([]byte(`{"os":"linux","architecture":"arm64","variant":"v8"}`), "single-arm")
+	// 7b. Valid single manifest carrying OSVersion (`windows/amd64`, `10.0.20348.1`) -> preserves OSVersion.
+	dSingleWin := writeManifestWithConfig([]byte(`{"os":"windows","architecture":"amd64","os.version":"10.0.20348.1"}`), "single-win")
 	// 8. Malformed kindIndex JSON (manifests is number, failing ParseIndexManifest) -> empty Platforms.
 	dBadIndex := writeRawOCIBlob(t, s, []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":123}`))
 
@@ -1448,6 +1450,128 @@ func TestInspectLocalImagesBlobEdgeCases(t *testing.T) {
 	}
 	dRichIndex := writeRawOCIBlob(t, s, idxRaw)
 
+	// 10. Multi-platform OSVersion index exercising:
+	//     - two same-os/arch (`windows/amd64`) descriptors differing by OSVersion in reverse OSVersion order
+	//       (exercising cmp.Compare(a.Platform.OSVersion, b.Platform.OSVersion) in comparePlatformImage),
+	//     - best-effort Variant / OSVersion fill from retained child config without overwriting non-empty descriptor fields,
+	//     - OS / Architecture mismatch refusal during best-effort child config fill,
+	//     - missing child config blob preservation of descriptor Platform, and
+	//     - omitted descriptor platform preserving child config OSVersion.
+	childWin20348 := writeManifestWithConfig([]byte(`{"os":"windows","architecture":"amd64","os.version":"10.0.20348.1"}`), "win-20348")
+	childWin17763 := writeManifestWithConfig([]byte(`{"os":"windows","architecture":"amd64","os.version":"10.0.17763.1"}`), "win-17763")
+	childWin22621 := writeManifestWithConfig([]byte(`{"os":"windows","architecture":"amd64","os.version":"10.0.22621.1"}`), "win-22621")
+	childWin26100 := writeManifestWithConfig([]byte(`{"os":"windows","architecture":"amd64","os.version":"10.0.26100.1"}`), "win-26100")
+	childArmV7OSV := writeManifestWithConfig([]byte(`{"os":"linux","architecture":"arm","variant":"v7","os.version":"5.15"}`), "arm-v7-515")
+	childArmV6OSV := writeManifestWithConfig([]byte(`{"os":"linux","architecture":"arm","variant":"v6","os.version":"6.1"}`), "arm-v6-61")
+	childMismatchTarget := writeManifestWithConfig([]byte(`{"os":"linux","architecture":"arm64","variant":"v8","os.version":"9.9"}`), "mismatch-target")
+
+	osvIdxManifest := v1.IndexManifest{
+		SchemaVersion: 2,
+		MediaType:     types.OCIImageIndex,
+		Manifests: []v1.Descriptor{
+			// Listed in reverse OSVersion order to exercise comparePlatformImage OSVersion tie-breaker.
+			{
+				MediaType: types.OCIManifestSchema1,
+				Digest:    oci.ToV1Hash(childWin20348),
+				Platform:  &v1.Platform{OS: "windows", Architecture: "amd64", OSVersion: "10.0.20348.1"},
+			},
+			{
+				MediaType: types.OCIManifestSchema1,
+				Digest:    oci.ToV1Hash(childWin17763),
+				Platform:  &v1.Platform{OS: "windows", Architecture: "amd64", OSVersion: "10.0.17763.1"},
+			},
+			// Runnable descriptor omitting OSVersion -> filled from retained matching child config.
+			{
+				MediaType: types.OCIManifestSchema1,
+				Digest:    oci.ToV1Hash(childWin22621),
+				Platform:  &v1.Platform{OS: "windows", Architecture: "amd64"},
+			},
+			// Omitted descriptor platform -> full Platform (including OSVersion) filled from child config.
+			{
+				MediaType: types.OCIManifestSchema1,
+				Digest:    oci.ToV1Hash(childWin26100),
+			},
+			// Runnable descriptor with OSVersion="6.1" and empty Variant -> fills Variant="v7" without overwriting OSVersion="6.1".
+			{
+				MediaType: types.OCIManifestSchema1,
+				Digest:    oci.ToV1Hash(childArmV7OSV),
+				Platform:  &v1.Platform{OS: "linux", Architecture: "arm", OSVersion: "6.1"},
+			},
+			// Runnable descriptor with Variant="v7" and empty OSVersion -> fills OSVersion="6.1" without overwriting Variant="v7".
+			{
+				MediaType: types.OCIManifestSchema1,
+				Digest:    oci.ToV1Hash(childArmV6OSV),
+				Platform:  &v1.Platform{OS: "linux", Architecture: "arm", Variant: "v7"},
+			},
+			// Runnable descriptor with both Variant and OSVersion non-empty -> skips missing child read and preserves both.
+			{
+				MediaType: types.OCIManifestSchema1,
+				Digest:    oci.ToV1Hash(dMissing),
+				Platform:  &v1.Platform{OS: "linux", Architecture: "arm", Variant: "v8", OSVersion: "6.6"},
+			},
+			// Runnable descriptor with missing child blob and empty Variant -> keeps descriptor OSVersion untouched.
+			{
+				MediaType: types.OCIManifestSchema1,
+				Digest:    oci.ToV1Hash(dMissing),
+				Platform:  &v1.Platform{OS: "windows", Architecture: "arm64", OSVersion: "10.0.19041.1"},
+			},
+			// OS mismatch against retained child config -> does not copy child Variant or OSVersion.
+			{
+				MediaType: types.OCIManifestSchema1,
+				Digest:    oci.ToV1Hash(childMismatchTarget),
+				Platform:  &v1.Platform{OS: "freebsd", Architecture: "arm64"},
+			},
+			// Same OS, Architecture mismatch against retained child config -> does not copy child Variant or OSVersion.
+			{
+				MediaType: types.OCIManifestSchema1,
+				Digest:    oci.ToV1Hash(childMismatchTarget),
+				Platform:  &v1.Platform{OS: "linux", Architecture: "riscv64"},
+			},
+		},
+	}
+	osvIdxRaw, err := json.Marshal(osvIdxManifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dOSVIndex := writeRawOCIBlob(t, s, osvIdxRaw)
+
+	// Pure two-Windows-OSVersion index also verified against s.ResolveWithOptions(LocalRef(d)).
+	twoWinRaw, err := json.Marshal(v1.IndexManifest{
+		SchemaVersion: 2,
+		MediaType:     types.OCIImageIndex,
+		Manifests: []v1.Descriptor{
+			{
+				MediaType: types.OCIManifestSchema1,
+				Size:      1,
+				Digest:    oci.ToV1Hash(childWin20348),
+				Platform:  &v1.Platform{OS: "windows", Architecture: "amd64", OSVersion: "10.0.20348.1"},
+			},
+			{
+				MediaType: types.OCIManifestSchema1,
+				Size:      1,
+				Digest:    oci.ToV1Hash(childWin17763),
+				Platform:  &v1.Platform{OS: "windows", Architecture: "amd64", OSVersion: "10.0.17763.1"},
+			},
+			{
+				MediaType: types.OCIManifestSchema1,
+				Size:      1,
+				Digest:    oci.ToV1Hash(childAmdA),
+				Platform:  &v1.Platform{OS: "linux", Architecture: "amd64"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dTwoWinIndex := writeRawOCIBlob(t, s, twoWinRaw)
+	if err := s.appendDescriptor(v1.Descriptor{
+		MediaType: types.OCIImageIndex,
+		Size:      int64(len(twoWinRaw)),
+		Digest:    oci.ToV1Hash(dTwoWinIndex),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
 	allDigests := []oci.Digest{
 		dMissing,
 		dUnrecognized,
@@ -1457,8 +1581,11 @@ func TestInspectLocalImagesBlobEdgeCases(t *testing.T) {
 		dUnknownCfg,
 		dMalformedCfg,
 		dSingleArm,
+		dSingleWin,
 		dBadIndex,
 		dRichIndex,
+		dOSVIndex,
+		dTwoWinIndex,
 	}
 	for idx, h := range allDigests {
 		if err := s.bk.LocalImagePut(ctx, h, int64(1700001000+idx)); err != nil {
@@ -1499,6 +1626,14 @@ func TestInspectLocalImagesBlobEdgeCases(t *testing.T) {
 		t.Fatalf("single manifest Platforms = %+v, want %+v", byDigest[dSingleArm].Platforms, wantSingle)
 	}
 
+	wantSingleWin := []PlatformImage{{
+		Platform: oci.Platform{OS: "windows", Architecture: "amd64", OSVersion: "10.0.20348.1"},
+		Digest:   dSingleWin,
+	}}
+	if !slices.Equal(byDigest[dSingleWin].Platforms, wantSingleWin) {
+		t.Fatalf("single windows manifest Platforms = %+v, want %+v", byDigest[dSingleWin].Platforms, wantSingleWin)
+	}
+
 	loAmd, hiAmd := minHash(childAmdA, childAmdB), maxHash(childAmdA, childAmdB)
 	wantRich := []PlatformImage{
 		{Platform: oci.Platform{OS: "linux", Architecture: "amd64"}, Digest: loAmd},
@@ -1507,6 +1642,39 @@ func TestInspectLocalImagesBlobEdgeCases(t *testing.T) {
 	}
 	if !slices.Equal(byDigest[dRichIndex].Platforms, wantRich) {
 		t.Fatalf("rich index Platforms = %+v, want %+v", byDigest[dRichIndex].Platforms, wantRich)
+	}
+
+	loArmV7, hiArmV7 := minHash(childArmV7OSV, childArmV6OSV), maxHash(childArmV7OSV, childArmV6OSV)
+	wantOSVIndex := []PlatformImage{
+		{Platform: oci.Platform{OS: "freebsd", Architecture: "arm64"}, Digest: childMismatchTarget},
+		{Platform: oci.Platform{OS: "linux", Architecture: "arm", Variant: "v7", OSVersion: "6.1"}, Digest: loArmV7},
+		{Platform: oci.Platform{OS: "linux", Architecture: "arm", Variant: "v7", OSVersion: "6.1"}, Digest: hiArmV7},
+		{Platform: oci.Platform{OS: "linux", Architecture: "arm", Variant: "v8", OSVersion: "6.6"}, Digest: dMissing},
+		{Platform: oci.Platform{OS: "linux", Architecture: "riscv64"}, Digest: childMismatchTarget},
+		{Platform: oci.Platform{OS: "windows", Architecture: "amd64", OSVersion: "10.0.17763.1"}, Digest: childWin17763},
+		{Platform: oci.Platform{OS: "windows", Architecture: "amd64", OSVersion: "10.0.20348.1"}, Digest: childWin20348},
+		{Platform: oci.Platform{OS: "windows", Architecture: "amd64", OSVersion: "10.0.22621.1"}, Digest: childWin22621},
+		{Platform: oci.Platform{OS: "windows", Architecture: "amd64", OSVersion: "10.0.26100.1"}, Digest: childWin26100},
+		{Platform: oci.Platform{OS: "windows", Architecture: "arm64", OSVersion: "10.0.19041.1"}, Digest: dMissing},
+	}
+	if !slices.Equal(byDigest[dOSVIndex].Platforms, wantOSVIndex) {
+		t.Fatalf("OSVersion index Platforms = %+v, want %+v", byDigest[dOSVIndex].Platforms, wantOSVIndex)
+	}
+
+	wantTwoWin := []PlatformImage{
+		{Platform: oci.Platform{OS: "linux", Architecture: "amd64"}, Digest: childAmdA},
+		{Platform: oci.Platform{OS: "windows", Architecture: "amd64", OSVersion: "10.0.17763.1"}, Digest: childWin17763},
+		{Platform: oci.Platform{OS: "windows", Architecture: "amd64", OSVersion: "10.0.20348.1"}, Digest: childWin20348},
+	}
+	if !slices.Equal(byDigest[dTwoWinIndex].Platforms, wantTwoWin) {
+		t.Fatalf("two-Windows index Platforms = %+v, want %+v", byDigest[dTwoWinIndex].Platforms, wantTwoWin)
+	}
+	resolvedTwoWin, err := s.ResolveWithOptions(ctx, oci.LocalRef(dTwoWinIndex), RequestOptions{})
+	if err != nil {
+		t.Fatalf("ResolveWithOptions(LocalRef(dTwoWinIndex)): %v", err)
+	}
+	if !slices.Equal(resolvedTwoWin.Platforms, wantTwoWin) {
+		t.Fatalf("ResolveWithOptions Platforms = %+v, want %+v", resolvedTwoWin.Platforms, wantTwoWin)
 	}
 
 	// Direct unit check on compareRefRecord tie-breaking across all 3 tuple positions.

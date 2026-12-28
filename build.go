@@ -449,10 +449,11 @@ func BuildIndex(ctx context.Context, spec BuildSpec, opts ...BuildOption) (*Inde
 	})
 
 	idx := mutate.IndexMediaType(v1.ImageIndex(empty.Index), types.OCIImageIndex)
+	addenda := make([]mutate.IndexAddendum, 0, len(assembled))
 	platforms := make([]PlatformImage, 0, len(assembled))
 	for _, item := range assembled {
 		pCopy := item.platform
-		idx = mutate.AppendManifests(idx, mutate.IndexAddendum{
+		addenda = append(addenda, mutate.IndexAddendum{
 			Add:        item.img,
 			Descriptor: v1.Descriptor{Platform: &pCopy},
 		})
@@ -461,6 +462,7 @@ func BuildIndex(ctx context.Context, spec BuildSpec, opts ...BuildOption) (*Inde
 			Digest:   item.digest,
 		})
 	}
+	idx = mutate.AppendManifests(idx, addenda...)
 	if len(spec.Annotations) > 0 {
 		idx = mutate.Annotations(idx, maps.Clone(spec.Annotations)).(v1.ImageIndex)
 	}

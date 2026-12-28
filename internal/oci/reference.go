@@ -21,9 +21,14 @@ func LocalRef(d Digest) string {
 // surrounding whitespace, and trailing DNS dots.
 func IsLocalRegistry(reg string) bool {
 	host := strings.TrimSpace(reg)
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		host = h
-	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+	split := false
+	if strings.IndexByte(host, ':') >= 0 {
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+			split = true
+		}
+	}
+	if !split && strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
 		host = host[1 : len(host)-1]
 	}
 	host = strings.TrimRight(host, ".")

@@ -217,15 +217,36 @@ func TestZeroNilAndBoundaryContracts(t *testing.T) {
 		t.Fatalf("GGCRKeychain(non-nil, nil resource) = (%v, %v)", auth, err)
 	}
 
-	// 6. IsLocalRegistry bracketed without port & single-colon non-numeric port.
-	for _, localReg := range []string{"[ocifs.local]", "[OCIFS.LOCAL.]", "ocifs.local:http"} {
+	// 6. IsLocalRegistry bracketed without port, single-colon non-numeric port, boundary rejections, and zero-alloc fast path.
+	for _, localReg := range []string{"ocifs.local", " ocifs.local. ", "[ocifs.local]", "[OCIFS.LOCAL.]", "ocifs.local:http", "[ocifs.local]:5000", "OCIFS.LOCAL.:5000"} {
 		if !IsLocalRegistry(localReg) {
 			t.Fatalf("IsLocalRegistry(%q) = false, want true", localReg)
 		}
 	}
-	for _, nonLocal := range []string{"", "[:]", "ocifs.local:1:2", "ghcr.io"} {
+	for _, nonLocal := range []string{"", "   ", "[", "]", "[]", "[:]", "[::1]", ":5000", ".ocifs.local", "[ocifs.local", "ocifs.local]", "[ocifs.localx", "xocifs.local]", "ocifs.local:1:2", "ghcr.io", "index.docker.io"} {
 		if IsLocalRegistry(nonLocal) {
 			t.Fatalf("IsLocalRegistry(%q) = true, want false", nonLocal)
+		}
+	}
+	for _, tc := range []struct {
+		reg  string
+		want bool
+	}{
+		{reg: "ghcr.io", want: false},
+		{reg: "index.docker.io", want: false},
+		{reg: "ocifs.local", want: true},
+		{reg: "[ocifs.local]", want: true},
+		{reg: "OCIFS.LOCAL.:5000", want: true},
+	} {
+		var got bool
+		allocs := testing.AllocsPerRun(100, func() {
+			got = IsLocalRegistry(tc.reg)
+		})
+		if got != tc.want {
+			t.Fatalf("IsLocalRegistry(%q) = %v, want %v", tc.reg, got, tc.want)
+		}
+		if allocs != 0 {
+			t.Fatalf("IsLocalRegistry(%q) allocs = %v, want 0", tc.reg, allocs)
 		}
 	}
 
@@ -432,12 +453,25 @@ func BenchmarkParsePlatform(b *testing.B) {
 }
 
 func BenchmarkIsLocalRegistry(b *testing.B) {
-	raw := "OCIFS.LOCAL.:5000"
-	b.ReportAllocs()
-	for b.Loop() {
-		if !IsLocalRegistry(raw) {
-			b.Fatal("expected true")
-		}
+	cases := []struct {
+		name string
+		raw  string
+		want bool
+	}{
+		{name: "portless_remote", raw: "ghcr.io", want: false},
+		{name: "portless_local", raw: "ocifs.local", want: true},
+		{name: "bracketed_portless", raw: "[ocifs.local]", want: true},
+		{name: "port_bearing", raw: "OCIFS.LOCAL.:5000", want: true},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if got := IsLocalRegistry(tc.raw); got != tc.want {
+					b.Fatalf("IsLocalRegistry(%q) = %v, want %v", tc.raw, got, tc.want)
+				}
+			}
+		})
 	}
 }
 

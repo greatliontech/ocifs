@@ -17,7 +17,10 @@ import (
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/registry"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/google/go-containerregistry/pkg/v1/empty"
+	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/greatliontech/oslock"
 	"github.com/greatliontech/pando"
 	"pgregory.net/rapid"
@@ -1073,5 +1076,280 @@ func TestOCIFSCanonicalDockerHubAndLocalRefsRoundTrip(t *testing.T) {
 	emptyRefs, err := offline.Refs(ctx)
 	if err != nil || len(emptyRefs) != 0 {
 		t.Fatalf("Refs() after RemoveRef = (%+v, %v), want empty", emptyRefs, err)
+	}
+}
+
+func testPlatformImageWithOSVersion(t *testing.T, p v1.Platform, file, content string) v1.Image {
+	t.Helper()
+	img := testPlatformImage(t, p, file, content)
+	cf, err := img.ConfigFile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cf = cf.DeepCopy()
+	cf.OSVersion = p.OSVersion
+	img, err = mutate.ConfigFile(img, cf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return mutate.MediaType(img, types.OCIManifestSchema1)
+}
+
+func TestOCIFSLocalImagesPreservesOSVersion(t *testing.T) {
+	ctx := context.Background()
+	scratch := scratchtest.In(t, filepath.Join(".scratch", "ocifs-inspect-osversion"))
+
+	win20348Pl := v1.Platform{OS: "windows", Architecture: "amd64", OSVersion: "10.0.20348.1"}
+	win17763Pl := v1.Platform{OS: "windows", Architecture: "amd64", OSVersion: "10.0.17763.1"}
+	linuxAmd64Pl := v1.Platform{OS: "linux", Architecture: "amd64"}
+
+	win20348Img := testPlatformImageWithOSVersion(t, win20348Pl, "bin/app.exe", "win-20348")
+	win17763Img := testPlatformImageWithOSVersion(t, win17763Pl, "bin/app.exe", "win-17763")
+	linuxAmd64Img := testPlatformImageWithOSVersion(t, linuxAmd64Pl, "bin/app", "linux-amd64")
+
+	win20348Hash, err := win20348Img.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	win17763Hash, err := win17763Img.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	linuxAmd64Hash, err := linuxAmd64Img.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	win20348Dig := oci.FromV1Hash(win20348Hash)
+	win17763Dig := oci.FromV1Hash(win17763Hash)
+	linuxAmd64Dig := oci.FromV1Hash(linuxAmd64Hash)
+
+	regHandler := registry.New(registry.Logger(log.New(io.Discard, "", 0)))
+	regRT := handlerRoundTripper{h: regHandler}
+
+	// 1. Push standalone windows/amd64 (OSVersion 10.0.20348.1) manifest,
+	//    a multi-platform index (linux/amd64 + windows/amd64:10.0.20348.1),
+	//    and an index with two windows/amd64 entries differing by OSVersion in reverse order.
+	soloRef, err := name.ParseReference("osv.test.invalid/team/solo-win:v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.Write(soloRef, win20348Img, remote.WithTransport(regRT)); err != nil {
+		t.Fatal(err)
+	}
+
+	pLinux := linuxAmd64Pl
+	pWin20348 := win20348Pl
+	pWin17763 := win17763Pl
+	multiII := mutate.AppendManifests(
+		mutate.IndexMediaType(v1.ImageIndex(empty.Index), types.OCIImageIndex),
+		mutate.IndexAddendum{Add: win20348Img, Descriptor: v1.Descriptor{Platform: &pWin20348}},
+		mutate.IndexAddendum{Add: linuxAmd64Img, Descriptor: v1.Descriptor{Platform: &pLinux}},
+	)
+	twoWinII := mutate.AppendManifests(
+		mutate.IndexMediaType(v1.ImageIndex(empty.Index), types.OCIImageIndex),
+		mutate.IndexAddendum{Add: win20348Img, Descriptor: v1.Descriptor{Platform: &pWin20348}},
+		mutate.IndexAddendum{Add: win17763Img, Descriptor: v1.Descriptor{Platform: &pWin17763}},
+		mutate.IndexAddendum{Add: linuxAmd64Img, Descriptor: v1.Descriptor{Platform: &pLinux}},
+	)
+	twoWinHash, err := twoWinII.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	twoWinDig := oci.FromV1Hash(twoWinHash)
+
+	twoWinRef, err := name.ParseReference("osv.test.invalid/team/two-win:v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.WriteIndex(twoWinRef, twoWinII, remote.WithTransport(regRT)); err != nil {
+		t.Fatal(err)
+	}
+
+	workDir := filepath.Join(scratch, "work")
+	ofs, err := New(
+		WithWorkDir(workDir),
+		WithTransport(regRT),
+		WithDefaultPlatform(Platform{OS: "windows", Architecture: "amd64"}),
+		WithAutoGC(false),
+		WithGetenv(func(string) string { return "" }),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Load multi-platform index (linux/amd64 + windows/amd64:10.0.20348.1) via store.LoadIndex -> OCIFS.Index -> OCIFS.LoadIndex.
+	st, _, _ := ofs.MountState(store.Internal{})
+	multiDig, err := st.LoadIndex(ctx, multiII)
+	if err != nil {
+		_ = ofs.Close()
+		t.Fatal(err)
+	}
+	multiIdx, err := ofs.Index(ctx, multiDig)
+	if err != nil {
+		_ = ofs.Close()
+		t.Fatal(err)
+	}
+	if gotMulti, err := ofs.LoadIndex(ctx, multiIdx); err != nil || gotMulti != multiDig {
+		_ = ofs.Close()
+		t.Fatalf("LoadIndex(multiIdx) = (%s, %v), want %s", gotMulti, err, multiDig)
+	}
+
+	// Pull standalone windows/amd64:10.0.20348.1 manifest and both windows variants of twoWinRef so all blobs reside in store CAS.
+	pulledSolo, err := ofs.Pull(ctx, soloRef.Name(), PullWithPlatform(Platform{OS: "windows", Architecture: "amd64", OSVersion: "10.0.20348.1"}))
+	if err != nil {
+		_ = ofs.Close()
+		t.Fatal(err)
+	}
+	if pulledSolo.Digest() != win20348Dig {
+		_ = ofs.Close()
+		t.Fatalf("pulledSolo.Digest() = %s, want %s", pulledSolo.Digest(), win20348Dig)
+	}
+	for _, osv := range []string{"10.0.20348.1", "10.0.17763.1"} {
+		if _, err := ofs.Pull(ctx, twoWinRef.Name(), PullWithPlatform(Platform{OS: "windows", Architecture: "amd64", OSVersion: osv})); err != nil {
+			_ = ofs.Close()
+			t.Fatalf("Pull(twoWinRef, %s): %v", osv, err)
+		}
+	}
+
+	// On Unix hosts where Commit is supported, commit an upper over the standalone windows/amd64:10.0.20348.1 image
+	// so a live public-API committed standalone manifest root is also verified.
+	var committedWinDig Digest
+	upperDir := filepath.Join(scratch, "win-upper")
+	if err := os.MkdirAll(upperDir, 0o755); err != nil {
+		_ = ofs.Close()
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(upperDir, "patch.txt"), []byte("win-commit"), 0o644); err != nil {
+		_ = ofs.Close()
+		t.Fatal(err)
+	}
+	committedImg, commitErr := ofs.Commit(
+		ctx,
+		soloRef.Name(),
+		CommitWithPlatform(Platform{OS: "windows", Architecture: "amd64", OSVersion: "10.0.20348.1"}),
+		CommitWithUpperDir(upperDir),
+	)
+	if commitErr != nil && !errors.Is(commitErr, ErrCommitUnsupported) {
+		_ = ofs.Close()
+		t.Fatalf("Commit(windows/amd64:10.0.20348.1): %v", commitErr)
+	}
+	if commitErr == nil {
+		committedWinDig = committedImg.Digest()
+	}
+
+	if err := ofs.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Register standalone win20348Dig and twoWinDig in localimages portably across all OSes.
+	pdb, err := pando.Open(filepath.Join(workDir, "bookkeeping", "db"), pando.Options{
+		CrossProcess: &pando.CrossProcessOptions{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Version 1 localimages value: version byte 1 + varint-encoded unix timestamp 0 (0x01, 0x00).
+	err = pdb.Update(ctx, func(tx *pando.Tx) error {
+		tr, err := tx.Tree("localimages")
+		if err != nil {
+			return err
+		}
+		for _, d := range []Digest{win20348Dig, twoWinDig} {
+			k := []byte(d.Algorithm + "\x00" + d.Hex)
+			if err := tr.Put(k, []byte{1, 0}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	_ = pdb.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ofsCheck, err := New(
+		WithWorkDir(workDir),
+		WithPullPolicy(PullNever),
+		WithDefaultPlatform(Platform{OS: "windows", Architecture: "amd64"}),
+		WithAutoGC(false),
+		WithGetenv(func(string) string { return "" }),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ofsCheck.Close() }()
+
+	locals, err := ofsCheck.LocalImages(ctx)
+	if err != nil {
+		t.Fatalf("ofsCheck.LocalImages: %v", err)
+	}
+	byDigest := make(map[Digest]LocalImageRecord, len(locals))
+	for _, rec := range locals {
+		byDigest[rec.Digest] = rec
+	}
+
+	// A. Standalone manifest preserves OSVersion and matches ofs.Index(ctx, d).Platforms().
+	wantSoloPlats := []PlatformImage{{
+		Platform: Platform{OS: "windows", Architecture: "amd64", OSVersion: "10.0.20348.1"},
+		Digest:   win20348Dig,
+	}}
+	soloIdx, err := ofsCheck.Index(ctx, win20348Dig)
+	if err != nil {
+		t.Fatalf("ofsCheck.Index(win20348Dig): %v", err)
+	}
+	if !slices.Equal(byDigest[win20348Dig].Platforms, wantSoloPlats) || !slices.Equal(soloIdx.Platforms(), wantSoloPlats) {
+		t.Fatalf("standalone windows LocalImages=%+v Index.Platforms=%+v, want %+v",
+			byDigest[win20348Dig].Platforms, soloIdx.Platforms(), wantSoloPlats)
+	}
+
+	if !committedWinDig.IsZero() {
+		wantCommittedPlats := []PlatformImage{{
+			Platform: Platform{OS: "windows", Architecture: "amd64", OSVersion: "10.0.20348.1"},
+			Digest:   committedWinDig,
+		}}
+		committedIdx, err := ofsCheck.Index(ctx, committedWinDig)
+		if err != nil {
+			t.Fatalf("ofsCheck.Index(committedWinDig): %v", err)
+		}
+		if !slices.Equal(byDigest[committedWinDig].Platforms, wantCommittedPlats) || !slices.Equal(committedIdx.Platforms(), wantCommittedPlats) {
+			t.Fatalf("committed standalone windows LocalImages=%+v Index.Platforms=%+v, want %+v",
+				byDigest[committedWinDig].Platforms, committedIdx.Platforms(), wantCommittedPlats)
+		}
+	}
+
+	// B. Multi-platform index preserves OSVersion and matches both ofs.Index(ctx, d).Platforms() and ofs.Resolve(ctx, LocalRef(d)).Platforms.
+	wantMultiPlats := []PlatformImage{
+		{Platform: Platform{OS: "linux", Architecture: "amd64"}, Digest: linuxAmd64Dig},
+		{Platform: Platform{OS: "windows", Architecture: "amd64", OSVersion: "10.0.20348.1"}, Digest: win20348Dig},
+	}
+	reloadedMultiIdx, err := ofsCheck.Index(ctx, multiDig)
+	if err != nil {
+		t.Fatalf("ofsCheck.Index(multiDig): %v", err)
+	}
+	resolvedMulti, err := ofsCheck.Resolve(ctx, LocalRef(multiDig))
+	if err != nil {
+		t.Fatalf("ofsCheck.Resolve(LocalRef(multiDig)): %v", err)
+	}
+	if !slices.Equal(byDigest[multiDig].Platforms, wantMultiPlats) ||
+		!slices.Equal(reloadedMultiIdx.Platforms(), wantMultiPlats) ||
+		!slices.Equal(resolvedMulti.Platforms, wantMultiPlats) {
+		t.Fatalf("multi-platform LocalImages=%+v Index=%+v Resolve=%+v, want %+v",
+			byDigest[multiDig].Platforms, reloadedMultiIdx.Platforms(), resolvedMulti.Platforms, wantMultiPlats)
+	}
+
+	// C. Same-os/arch multi-OSVersion index preserves both OSVersions in OSVersion tie-break order, matching ofs.Resolve(ctx, LocalRef(d)).Platforms.
+	wantTwoWinPlats := []PlatformImage{
+		{Platform: Platform{OS: "linux", Architecture: "amd64"}, Digest: linuxAmd64Dig},
+		{Platform: Platform{OS: "windows", Architecture: "amd64", OSVersion: "10.0.17763.1"}, Digest: win17763Dig},
+		{Platform: Platform{OS: "windows", Architecture: "amd64", OSVersion: "10.0.20348.1"}, Digest: win20348Dig},
+	}
+	resolvedTwoWin, err := ofsCheck.Resolve(ctx, LocalRef(twoWinDig))
+	if err != nil {
+		t.Fatalf("ofsCheck.Resolve(LocalRef(twoWinDig)): %v", err)
+	}
+	if !slices.Equal(byDigest[twoWinDig].Platforms, wantTwoWinPlats) ||
+		!slices.Equal(resolvedTwoWin.Platforms, wantTwoWinPlats) {
+		t.Fatalf("two-win LocalImages=%+v Resolve=%+v, want %+v",
+			byDigest[twoWinDig].Platforms, resolvedTwoWin.Platforms, wantTwoWinPlats)
 	}
 }
