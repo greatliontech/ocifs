@@ -454,8 +454,10 @@ missing index-descriptor platforms from child configurations,
 skipping `unknown/unknown` attestation descriptors, and verifying
 index, child manifest, configuration, platform uniqueness, layer
 SHA-256 digests, and uncompressed layer `diff_ids`), with
-per-platform child manifest descriptors and deep-copied child image
-configurations inspectable by child manifest digest.
+per-platform child manifest descriptors exposed in both canonical
+sorted platform order and wire index-manifest declaration order and
+deep-copied child image configurations inspectable by child manifest
+digest.
 
 **REQ-api-load** (behavior): The store MUST offer symmetric local
 image-index ingestion and export: ingesting a verified image index or
@@ -467,12 +469,17 @@ from child configurations, skipping `unknown/unknown` attestation
 descriptors, and returning the ingested top-level digest and available
 platforms for immediate offline acquisition under the store's local
 namespace (`store.md` REQ-store-local-images), and exporting any
-store-resident image or index by digest — or from an acquired image
-handle, pinned for the call's span and failing as gone (`store.md`
-REQ-store-gc-collect) if collected beforehand — back as a verified
-image index (wrapping a single manifest in a single-entry OCI image
-index carrying its configuration platform) usable for layout writing,
-registry pushing, or local base inheritance.
+store-resident image or index by digest — optionally accepting an
+explicit strict target platform (`store.md` REQ-store-platform-strict)
+to verify a standalone manifest's platform or select and wrap only the
+matching platform child of a multi-platform index without requiring
+unmaterialized sibling platform blobs or recording a reference-cache
+root — or from an acquired image handle, pinned for the call's span
+and failing as gone (`store.md` REQ-store-gc-collect) if collected
+beforehand, back as a verified image index (wrapping a single manifest
+in a single-entry OCI image index carrying its configuration platform)
+usable for layout writing, registry pushing, or local base
+inheritance.
 
 ## CLI
 

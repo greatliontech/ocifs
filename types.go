@@ -52,6 +52,8 @@ const (
 	ErrPrePandoStore                Error = store.ErrPrePandoStore
 	ErrIncompatibleBookkeepingStore Error = store.ErrIncompatibleBookkeepingStore
 	ErrLockingUnsound               Error = store.ErrLockingUnsound
+	ErrLockProbeIO                  Error = store.ErrLockProbeIO
+	ErrBookkeepingIO                Error = store.ErrBookkeepingIO
 	ErrInvalidPullPolicy            Error = store.ErrInvalidPullPolicy
 	ErrPolicyNever                  Error = store.ErrPolicyNever
 	ErrInvalidArchiveForm           Error = store.ErrInvalidArchiveForm

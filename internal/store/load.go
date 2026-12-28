@@ -168,6 +168,7 @@ type VerifiedIndex struct {
 	mediaType types.MediaType
 	images    map[v1.Hash]v1.Image
 	entries   []PlatformEntry
+	manifests []PlatformEntry
 }
 
 func (idx *VerifiedIndex) MediaType() (types.MediaType, error) { return idx.mediaType, nil }
@@ -194,6 +195,12 @@ func (idx *VerifiedIndex) ImageIndex(h v1.Hash) (v1.ImageIndex, error) {
 // `<os>/<arch>[/<variant>]` order.
 func (idx *VerifiedIndex) Entries() []PlatformEntry {
 	return slices.Clone(idx.entries)
+}
+
+// Manifests returns the index's platform entries in wire index-manifest
+// declaration order.
+func (idx *VerifiedIndex) Manifests() []PlatformEntry {
+	return slices.Clone(idx.manifests)
 }
 
 // Platforms returns the index's platforms in canonical sorted order.
@@ -747,6 +754,7 @@ func verifyIndexManifest(
 		topMT = types.OCIImageIndex
 	}
 
+	manifests := slices.Clone(entries)
 	sort.Slice(entries, func(i, j int) bool {
 		pi := oci.FormatPlatform(entries[i].Platform.OS, entries[i].Platform.Architecture, entries[i].Platform.Variant)
 		pj := oci.FormatPlatform(entries[j].Platform.OS, entries[j].Platform.Architecture, entries[j].Platform.Variant)
@@ -760,6 +768,7 @@ func verifyIndexManifest(
 		mediaType: topMT,
 		images:    images,
 		entries:   entries,
+		manifests: manifests,
 	}, nil
 }
 
@@ -1306,6 +1315,7 @@ func readVerifiedDockerSaveRoot(ctx context.Context, root *os.Root) (*VerifiedIn
 		mediaType: types.OCIImageIndex,
 		images:    images,
 		entries:   platEntries,
+		manifests: slices.Clone(platEntries),
 	}, nil
 }
 
@@ -1719,12 +1729,62 @@ func extractAndVerifyArchiveDir(ctx context.Context, cleanPath, displayPath stri
 	return vIdx, nil
 }
 
+func wrapSingleChildVerifiedIndex(digest oci.Digest, rawMan []byte, vImg *VerifiedImage, pl oci.Platform) (*VerifiedIndex, error) {
+	childMT := vImg.mediaType
+	if childMT == "" {
+		childMT = types.OCIManifestSchema1
+	}
+	vpl := oci.ToV1Platform(pl)
+	vDigest := oci.ToV1Hash(digest)
+	im := &v1.IndexManifest{
+		SchemaVersion: 2,
+		MediaType:     types.OCIImageIndex,
+		Manifests: []v1.Descriptor{{
+			MediaType: childMT,
+			Size:      int64(len(rawMan)),
+			Digest:    vDigest,
+			Platform:  &vpl,
+		}},
+	}
+	rawIdx, err := json.Marshal(im)
+	if err != nil {
+		return nil, err
+	}
+	return &VerifiedIndex{
+		rawIndex:  rawIdx,
+		index:     im,
+		digest:    oci.ToV1Hash(oci.SHA256Bytes(rawIdx)),
+		mediaType: types.OCIImageIndex,
+		images:    map[v1.Hash]v1.Image{vDigest: vImg},
+		entries: []PlatformEntry{{
+			Platform: pl,
+			Digest:   digest,
+		}},
+		manifests: []PlatformEntry{{
+			Platform: pl,
+			Digest:   digest,
+		}},
+	}, nil
+}
+
 // ReadIndex pins digest for the call's span (failing with ErrGone if
 // collected or condemned) and reconstructs a cryptographically verified
 // in-memory VerifiedIndex from the store's retained OCI blobs, wrapping
 // a single manifest in a single-entry OCI Image Index carrying its
 // configuration platform.
 func (s *Store) ReadIndex(ctx context.Context, digest oci.Digest) (*VerifiedIndex, error) {
+	return s.ReadIndexForPlatform(ctx, digest, nil)
+}
+
+// ReadIndexForPlatform pins digest for the call's span (failing with
+// ErrGone if collected or condemned) and reconstructs a
+// cryptographically verified in-memory VerifiedIndex from the store's
+// retained OCI blobs without mutating reference-cache or content-CAS
+// state. When plat is non-nil, a standalone manifest's configuration
+// platform must match *plat and an index selects and verifies only its
+// single matching platform child manifest without requiring unpulled
+// sibling platform blobs.
+func (s *Store) ReadIndexForPlatform(ctx context.Context, digest oci.Digest, plat *oci.Platform) (*VerifiedIndex, error) {
 	if s == nil || s.bk == nil {
 		return nil, ErrNilStore
 	}
@@ -1775,50 +1835,63 @@ func (s *Store) ReadIndex(ctx context.Context, digest oci.Digest) (*VerifiedInde
 		if err != nil {
 			return nil, WrapArtifactCauseContext(ctx, ArtifactInvalidManifest, "", digest, err)
 		}
-		childMT := vImg.mediaType
-		if childMT == "" {
-			childMT = types.OCIManifestSchema1
-		}
-		pl := oci.Platform{
+		cfgPlat := oci.Platform{
 			OS:           vImg.config.OS,
 			Architecture: vImg.config.Architecture,
 			Variant:      vImg.config.Variant,
 			OSVersion:    vImg.config.OSVersion,
 		}
-		vpl := oci.ToV1Platform(pl)
-		vDigest := oci.ToV1Hash(digest)
-		im := &v1.IndexManifest{
-			SchemaVersion: 2,
-			MediaType:     types.OCIImageIndex,
-			Manifests: []v1.Descriptor{{
-				MediaType: childMT,
-				Size:      int64(len(topRaw)),
-				Digest:    vDigest,
-				Platform:  &vpl,
-			}},
+		if plat != nil && !configMatchesPlatform(*plat, vImg.config) {
+			have := cfgPlat.String()
+			var avail []string
+			if have != "" {
+				avail = []string{have}
+			}
+			return nil, &oci.PlatformError{
+				Kind:      oci.PlatformMismatch,
+				Digest:    digest,
+				Requested: plat.String(),
+				Available: avail,
+			}
 		}
-		rawIdx, err := json.Marshal(im)
-		if err != nil {
-			return nil, err
-		}
-		return &VerifiedIndex{
-			rawIndex:  rawIdx,
-			index:     im,
-			digest:    oci.ToV1Hash(oci.SHA256Bytes(rawIdx)),
-			mediaType: types.OCIImageIndex,
-			images:    map[v1.Hash]v1.Image{vDigest: vImg},
-			entries: []PlatformEntry{{
-				Platform: pl,
-				Digest:   digest,
-			}},
-		}, nil
+		return wrapSingleChildVerifiedIndex(digest, topRaw, vImg, cfgPlat)
 	}
 
 	im, err := v1.ParseIndexManifest(bytes.NewReader(topRaw))
 	if err != nil {
 		return nil, &ArtifactError{Kind: ArtifactInvalidIndex, Digest: digest, detail: err.Error()}
 	}
-	return verifyIndexManifest(ctx, topRaw, im, topMT, true, readStoreBlob)
+	if plat == nil {
+		return verifyIndexManifest(ctx, topRaw, im, topMT, true, readStoreBlob)
+	}
+
+	desc, err := selectChild(digest, im, *plat)
+	if err != nil {
+		return nil, err
+	}
+	child := oci.FromV1Hash(desc.Digest)
+	if !child.Valid() {
+		return nil, &ArtifactError{Kind: ArtifactMissingDigest, Digest: child}
+	}
+	if desc.MediaType.IsIndex() {
+		return nil, &ArtifactError{Kind: ArtifactNestedIndex, Digest: child}
+	}
+	if desc.Size < 0 {
+		return nil, &ArtifactError{Kind: ArtifactSizeMismatch, Digest: child, Limit: desc.Size, detail: "negative child descriptor size"}
+	}
+	childRaw, err := readStoreBlob(ctx, child, desc.Size, maxLayoutMetadataBytes)
+	if err != nil {
+		return nil, WrapArtifactCauseContext(ctx, ArtifactInvalidManifest, "", child, err)
+	}
+	vImg, _, err := verifyChildImage(ctx, readStoreBlob, child, childRaw, desc.MediaType, false, make(map[oci.Digest]*VerifiedLayer))
+	if err != nil {
+		return nil, WrapArtifactCauseContext(ctx, ArtifactInvalidManifest, "", child, err)
+	}
+	resolvedPl, _, err := verifyOrNormalizePlatform(desc.Platform, vImg.config, true)
+	if err != nil {
+		return nil, WrapArtifactCauseContext(ctx, ArtifactInvalidConfig, "", child, err)
+	}
+	return wrapSingleChildVerifiedIndex(child, childRaw, vImg, oci.FromV1Platform(resolvedPl))
 }
 
 func (s *Store) readRetainedVerifiedBlob(ctx context.Context, want oci.Digest, wantSize, maxBytes int64) ([]byte, error) {

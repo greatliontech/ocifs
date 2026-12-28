@@ -82,11 +82,13 @@
 // reads and cryptographically verifies a strict OCI Image Layout directory
 // offline, while [ReadSource] reads and cryptographically verifies an OCI Image
 // Layout directory, an OCI Image Layout archive, or a docker save archive into
-// a verified [*Index] without opening a store on disk. [Index.ConfigFile]
-// returns a deep copy of any platform child manifest's [*ConfigFile] by child
-// digest. [Registry.Push] publishes any verified [*Index] to an explicit tag
-// reference, refusing to overwrite another digest unless [PushWithForce] is
-// supplied.
+// a verified [*Index] without opening a store on disk. [Index.Platforms] and
+// [Index.Manifests] return the index's platform child descriptors in canonical
+// sorted platform order and wire index-manifest declaration order, and
+// [Index.ConfigFile] returns a deep copy of any platform child manifest's
+// [*ConfigFile] by child digest. [Registry.Push] publishes any verified [*Index]
+// to an explicit tag reference, refusing to overwrite another digest unless
+// [PushWithForce] is supplied.
 //
 // [OCIFS.LoadIndex] and [OCIFS.Load] ingest a verified [*Index], an OCI Image
 // Layout directory or archive, or a docker save tarball into the store's local
@@ -114,7 +116,8 @@
 // [ErrInvalidMountID], [ErrMountNotFound], [ErrInvalidUpperName],
 // [ErrCorruptBookkeeping], [ErrCommitUnsupported], [ErrPreLayoutStore],
 // [ErrPreDatabaseStore], [ErrPrePandoStore], [ErrIncompatibleBookkeepingStore],
-// [ErrLockingUnsound], [ErrInvalidPullPolicy], [ErrPolicyNever],
+// [ErrLockingUnsound], [ErrLockProbeIO], [ErrBookkeepingIO],
+// [ErrInvalidPullPolicy], [ErrPolicyNever],
 // [ErrInvalidArchiveForm], [ErrInvalidCompression], [ErrInUse], [ErrGone],
 // [ErrDamagedLocalImage], [ErrCondemned], [ErrRegistry], [ErrNotFound],
 // [ErrUnexpectedHTTPStatus], [ErrIntegrity], [ErrArtifactFormat],

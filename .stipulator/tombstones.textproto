@@ -1,4 +1,5 @@
 # proto-file: proto/stipulator/v1/records.proto
 # proto-message: stipulator.v1.Tombstones
 
+retired: "REQ-api-cli"
 retired: "REQ-api-mount-attrs"

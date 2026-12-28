@@ -1187,7 +1187,7 @@ func TestReadVerifiedSourceStoreKernel(t *testing.T) {
 	_ = fOci.Close()
 
 	vFromOCI, err := ReadVerifiedSource(ctx, ociTar)
-	if err != nil || len(vFromOCI.Platforms()) != 1 {
+	if err != nil || len(vFromOCI.Platforms()) != 1 || !slices.Equal(vFromOCI.Manifests(), vFromOCI.Entries()) {
 		t.Fatalf("ReadVerifiedSource(oci-layout.tar) = %v (%v)", vFromOCI, err)
 	}
 
@@ -1203,13 +1203,48 @@ func TestReadVerifiedSourceStoreKernel(t *testing.T) {
 	_ = fDocker.Close()
 
 	vFromDocker, err := ReadVerifiedSource(ctx, dockerTar)
-	if err != nil || len(vFromDocker.Platforms()) != 1 {
+	if err != nil || len(vFromDocker.Platforms()) != 1 || !slices.Equal(vFromDocker.Manifests(), vFromDocker.Entries()) {
 		t.Fatalf("ReadVerifiedSource(docker-save.tar) = %v (%v)", vFromDocker, err)
 	}
 
 	vFromStoreOCIDir, err := ReadVerifiedSource(ctx, filepath.Join(dir, "store", "oci"))
-	if err != nil || len(vFromStoreOCIDir.Platforms()) != 1 {
+	if err != nil || len(vFromStoreOCIDir.Platforms()) != 1 || !slices.Equal(vFromStoreOCIDir.Manifests(), vFromStoreOCIDir.Entries()) {
 		t.Fatalf("ReadVerifiedSource(store/oci layout dir) = %v (%v)", vFromStoreOCIDir, err)
+	}
+
+	// Verify wire-order Manifests() vs canonical sorted Entries() inside package store.
+	darwinARM64 := oci.Platform{OS: "darwin", Architecture: "arm64"}
+	darwinImg := imageWithPlatform(t, darwinARM64, newRawLayer(t, tarBytes(t, tfile("hello.txt", "darwin"))))
+	linuxDescPl := oci.ToV1Platform(linuxAMD64)
+	darwinDescPl := oci.ToV1Platform(darwinARM64)
+	outOfOrderII := mutate.AppendManifests(
+		mutate.IndexMediaType(v1.ImageIndex(empty.Index), types.OCIImageIndex),
+		mutate.IndexAddendum{Add: img, Descriptor: v1.Descriptor{Platform: &linuxDescPl}},
+		mutate.IndexAddendum{Add: darwinImg, Descriptor: v1.Descriptor{Platform: &darwinDescPl}},
+	)
+	outOfOrderTop, err := s.LoadIndex(ctx, outOfOrderII)
+	if err != nil {
+		t.Fatalf("s.LoadIndex(outOfOrderII): %v", err)
+	}
+	vReadIdx, err := s.ReadIndex(ctx, outOfOrderTop)
+	if err != nil {
+		t.Fatalf("s.ReadIndex(outOfOrderTop): %v", err)
+	}
+	gotEntries := vReadIdx.Entries()
+	gotMans := vReadIdx.Manifests()
+	if len(gotEntries) != 2 || gotEntries[0].Platform != darwinARM64 || gotEntries[1].Platform != linuxAMD64 {
+		t.Fatalf("vReadIdx.Entries() = %+v, want [darwin/arm64 linux/amd64]", gotEntries)
+	}
+	if len(gotMans) != 2 || gotMans[0].Platform != linuxAMD64 || gotMans[1].Platform != darwinARM64 {
+		t.Fatalf("vReadIdx.Manifests() = %+v, want [linux/amd64 darwin/arm64]", gotMans)
+	}
+	gotMans[0] = PlatformEntry{}
+	if vReadIdx.Manifests()[0].Platform != linuxAMD64 {
+		t.Fatal("mutating returned VerifiedIndex.Manifests() slice mutated VerifiedIndex state")
+	}
+	vSingleWrapped, err := s.ReadIndexForPlatform(ctx, outOfOrderTop, &darwinARM64)
+	if err != nil || len(vSingleWrapped.Manifests()) != 1 || vSingleWrapped.Manifests()[0].Platform != darwinARM64 {
+		t.Fatalf("s.ReadIndexForPlatform(darwin/arm64) = %+v (%v)", vSingleWrapped, err)
 	}
 
 	// Direct (*Store).Load coverage inside package store: nil store, archive load, and layout dir load.

@@ -485,7 +485,7 @@ func (o *OCIFS) LoadIndex(ctx context.Context, idx *Index) (Digest, error) {
 		return Digest{}, ErrNilIndex
 	}
 	for _, p := range idx.platforms {
-		if p.Platform.OSVersion != "" || !oci.ValidPlatformToken(p.Platform.OS) || !oci.ValidPlatformToken(p.Platform.Architecture) || (p.Platform.Variant != "" && !oci.ValidPlatformToken(p.Platform.Variant)) {
+		if !oci.ValidPlatformToken(p.Platform.OS) || !oci.ValidPlatformToken(p.Platform.Architecture) || (p.Platform.Variant != "" && !oci.ValidPlatformToken(p.Platform.Variant)) {
 			return Digest{}, &PlatformError{Kind: PlatformInvalid, Requested: p.Platform.String()}
 		}
 	}
@@ -509,19 +509,44 @@ func (o *OCIFS) Load(ctx context.Context, path string) (Digest, []Platform, erro
 	return o.store.Load(ctx, path)
 }
 
+// IndexOption configures a single OCIFS.Index export call.
+type IndexOption func(*indexReq)
+
+type indexReq struct {
+	platform *Platform
+}
+
+// IndexWithPlatform selects and wraps only the single child manifest
+// matching p (or verifies that a standalone manifest's configuration
+// matches p) under strict platform selection without requiring
+// unmaterialized sibling platform blobs or mutating reference-cache
+// state (api.md REQ-api-load).
+func IndexWithPlatform(p Platform) IndexOption {
+	return func(r *indexReq) {
+		r.platform = &p
+	}
+}
+
 // Index pins digest for the call's span (failing with ErrGone if
 // collected) and exports the store-resident image or index back as a
-// verified in-memory *Index, wrapping a single manifest in a
-// single-entry OCI Image Index carrying its configuration platform
-// (api.md REQ-api-load).
-func (o *OCIFS) Index(ctx context.Context, digest Digest) (*Index, error) {
+// verified in-memory *Index, wrapping a single manifest (or the single
+// platform child selected by IndexWithPlatform) in a single-entry OCI
+// Image Index carrying its configuration platform without mutating
+// reference-cache state (api.md REQ-api-load).
+func (o *OCIFS) Index(ctx context.Context, digest Digest, opts ...IndexOption) (*Index, error) {
 	if o == nil || o.store == nil {
 		return nil, ErrNilStore
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	vIdx, err := o.store.ReadIndex(ctx, digest)
+	var r indexReq
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&r)
+		}
+	}
+	vIdx, err := o.store.ReadIndexForPlatform(ctx, digest, r.platform)
 	if err != nil {
 		return nil, err
 	}

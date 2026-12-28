@@ -2,6 +2,19 @@
 # proto-message: stipulator.v1.TestPolicy
 
 invocations {
+  name: "cli-race"
+  timeout {
+    seconds: 3600
+  }
+  go {
+    module_root: "cmd/ocifs"
+    packages: "./..."
+    race: true
+    args: "-test.timeout=30m"
+  }
+}
+
+invocations {
   name: "core-race"
   timeout {
     seconds: 3600

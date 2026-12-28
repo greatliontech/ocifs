@@ -40,7 +40,9 @@ func TestStoreStructuredErrorTypes(t *testing.T) {
 		ErrPrePandoStore,
 		ErrIncompatibleBookkeepingStore,
 		ErrLockingUnsound,
+		ErrLockProbeIO,
 		ErrCorruptBookkeeping,
+		ErrBookkeepingIO,
 	}
 	storeCases := []struct {
 		err          *StoreError
@@ -82,7 +84,13 @@ func TestStoreStructuredErrorTypes(t *testing.T) {
 			err:          &StoreError{Kind: StoreLockProbeIO, Path: "/work", detail: "acquiring the probe lock", Err: errStoreTestCause},
 			kindStr:      "lock_probe_io",
 			wantStr:      "/work: locking-soundness probe: acquiring the probe lock: underlying store test cause",
-			wantSentinel: nil,
+			wantSentinel: ErrLockProbeIO,
+		},
+		{
+			err:          &StoreError{Kind: StoreLockProbeIO, Path: "/work", detail: "undecided probe"},
+			kindStr:      "lock_probe_io",
+			wantStr:      "/work: locking-soundness probe: undecided probe",
+			wantSentinel: ErrLockProbeIO,
 		},
 		{
 			err:          &StoreError{Kind: StoreCorruptBookkeeping, Path: "/work", Err: errStoreTestCause},
@@ -94,7 +102,13 @@ func TestStoreStructuredErrorTypes(t *testing.T) {
 			err:          &StoreError{Kind: StoreBookkeepingIO, Path: "/work", Err: errStoreTestCause},
 			kindStr:      "bookkeeping_io",
 			wantStr:      "/work: bookkeeping database: underlying store test cause",
-			wantSentinel: nil,
+			wantSentinel: ErrBookkeepingIO,
+		},
+		{
+			err:          &StoreError{Kind: StoreBookkeepingIO, Path: "/work", detail: "pando: max database size reached"},
+			kindStr:      "bookkeeping_io",
+			wantStr:      "/work: bookkeeping database: pando: max database size reached",
+			wantSentinel: ErrBookkeepingIO,
 		},
 		{
 			err:          &StoreError{Kind: StoreErrorKind(99)},
@@ -592,14 +606,16 @@ func TestPropertyStorePolicyAndGoneErrorPartition(t *testing.T) {
 			ErrPrePandoStore,
 			ErrIncompatibleBookkeepingStore,
 			ErrLockingUnsound,
+			ErrLockProbeIO,
 			ErrCorruptBookkeeping,
+			ErrBookkeepingIO,
 		} {
 			if errors.Is(se, sent) {
 				matches++
 			}
 		}
 		wantMatches := 0
-		if storeKind <= StoreLockingUnsound || storeKind == StoreCorruptBookkeeping {
+		if storeKind <= StoreBookkeepingIO {
 			wantMatches = 1
 		}
 		if matches != wantMatches {
@@ -855,7 +871,7 @@ func TestWrapBookkeepingErrAndOSLockBoundary(t *testing.T) {
 	for _, bkOpErr := range []error{pando.ErrMaxSize, pando.ErrLocked, pando.ErrFaulted, pando.ErrReadersFull} {
 		got := wrapBookkeepingErr("/work", bkOpErr)
 		assertNoThirdPartyOrMultiErrInStore(t, "bk-op", got)
-		if !errors.As(got, &se) || se.Kind != StoreBookkeepingIO || se.Path != "/work" || se.Unwrap() != nil {
+		if !errors.Is(got, ErrBookkeepingIO) || !errors.As(got, &se) || se.Kind != StoreBookkeepingIO || se.Path != "/work" || se.Unwrap() != nil {
 			t.Fatalf("wrapBookkeepingErr(%v) = %+v", bkOpErr, se)
 		}
 	}
@@ -863,7 +879,7 @@ func TestWrapBookkeepingErrAndOSLockBoundary(t *testing.T) {
 	// Bare oslock error without OS cause -> *StoreError{Kind: StoreLockProbeIO, Err: nil}.
 	gotBareLock := unwrapOSLockErr(nil, oslock.ErrUndecided)
 	assertNoThirdPartyOrMultiErrInStore(t, "bare-oslock", gotBareLock)
-	if !errors.As(gotBareLock, &se) || se.Kind != StoreLockProbeIO || se.Unwrap() != nil {
+	if !errors.Is(gotBareLock, ErrLockProbeIO) || !errors.As(gotBareLock, &se) || se.Kind != StoreLockProbeIO || se.Unwrap() != nil {
 		t.Fatalf("unwrapOSLockErr(ErrUndecided) = %+v", se)
 	}
 

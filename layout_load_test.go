@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1118,8 +1119,9 @@ func TestStoreIndexNormalizesAttestationsConfigVariantAndSingleManifest(t *testi
 	if err != nil {
 		t.Fatalf("ofs.Index(store index with attestation) failed: %v", err)
 	}
-	if len(exportedIdx.Platforms()) != 1 || exportedIdx.Platforms()[0].Platform != (Platform{OS: "linux", Architecture: "arm64", Variant: "v8"}) {
-		t.Fatalf("exportedIdx.Platforms() = %+v, want [linux/arm64/v8]", exportedIdx.Platforms())
+	wantArmPlat := Platform{OS: "linux", Architecture: "arm64", Variant: "v8", OSVersion: "6.1"}
+	if len(exportedIdx.Platforms()) != 1 || exportedIdx.Platforms()[0].Platform != wantArmPlat || !slices.Equal(exportedIdx.Manifests(), exportedIdx.Platforms()) {
+		t.Fatalf("exportedIdx Platforms=%+v Manifests=%+v, want [%+v]", exportedIdx.Platforms(), exportedIdx.Manifests(), wantArmPlat)
 	}
 
 	// Usable directly as BaseSource{Index: exportedIdx} for linux/arm64/v8!
@@ -1130,6 +1132,9 @@ func TestStoreIndexNormalizesAttestationsConfigVariantAndSingleManifest(t *testi
 	})
 	if err != nil {
 		t.Fatalf("BuildIndex over normalized store Index failed: %v", err)
+	}
+	if len(derivedFromIdx.Platforms()) != 1 || derivedFromIdx.Platforms()[0].Platform != wantArmPlat || !slices.Equal(derivedFromIdx.Manifests(), derivedFromIdx.Platforms()) {
+		t.Fatalf("derivedFromIdx Platforms=%+v Manifests=%+v, want [%+v]", derivedFromIdx.Platforms(), derivedFromIdx.Manifests(), wantArmPlat)
 	}
 	derivedCF, err := derivedFromIdx.ConfigFile(derivedFromIdx.Platforms()[0].Digest)
 	if err != nil {
@@ -1148,8 +1153,8 @@ func TestStoreIndexNormalizesAttestationsConfigVariantAndSingleManifest(t *testi
 	if err != nil {
 		t.Fatalf("strict ReadLayout on normalized store Index layout failed: %v", err)
 	}
-	if strictReadA.Digest() != exportedIdx.Digest() || !slices.Equal(strictReadA.Platforms(), exportedIdx.Platforms()) {
-		t.Fatalf("strictReadA = (%s, %+v), want (%s, %+v)", strictReadA.Digest(), strictReadA.Platforms(), exportedIdx.Digest(), exportedIdx.Platforms())
+	if strictReadA.Digest() != exportedIdx.Digest() || !slices.Equal(strictReadA.Platforms(), exportedIdx.Platforms()) || !slices.Equal(strictReadA.Manifests(), exportedIdx.Manifests()) {
+		t.Fatalf("strictReadA = (%s, %+v, %+v), want (%s, %+v, %+v)", strictReadA.Digest(), strictReadA.Platforms(), strictReadA.Manifests(), exportedIdx.Digest(), exportedIdx.Platforms(), exportedIdx.Manifests())
 	}
 
 	// Usable directly with Registry.Push!
@@ -1164,8 +1169,8 @@ func TestStoreIndexNormalizesAttestationsConfigVariantAndSingleManifest(t *testi
 	if err != nil {
 		t.Fatalf("ofs.Index(single manifest) failed: %v", err)
 	}
-	if len(singleIdx.Platforms()) != 1 || singleIdx.Platforms()[0].Platform != (Platform{OS: "linux", Architecture: "arm64", Variant: "v8"}) || singleIdx.Platforms()[0].Digest != armDocDigest {
-		t.Fatalf("singleIdx.Platforms() = %+v, want [linux/arm64/v8 %s]", singleIdx.Platforms(), armDocDigest)
+	if len(singleIdx.Platforms()) != 1 || singleIdx.Platforms()[0].Platform != wantArmPlat || singleIdx.Platforms()[0].Digest != armDocDigest || !slices.Equal(singleIdx.Manifests(), singleIdx.Platforms()) {
+		t.Fatalf("singleIdx Platforms=%+v Manifests=%+v, want [%+v %s]", singleIdx.Platforms(), singleIdx.Manifests(), wantArmPlat, armDocDigest)
 	}
 	if _, err := BuildIndex(ctx, BuildSpec{
 		Platforms: map[Platform]PlatformSpec{
@@ -3068,6 +3073,10 @@ func TestPropertySourceAlgebraRoundTripAndDeterminism(t *testing.T) {
 			rt.Fatalf("BuildIndex: %v", err)
 		}
 
+		if !slices.Equal(built.Manifests(), built.Platforms()) {
+			rt.Fatalf("BuildIndex Manifests=%+v != Platforms=%+v", built.Manifests(), built.Platforms())
+		}
+
 		var a1, a2 bytes.Buffer
 		if err := built.WriteArchive(&a1, archiveComp); err != nil {
 			rt.Fatalf("WriteArchive a1: %v", err)
@@ -3090,9 +3099,9 @@ func TestPropertySourceAlgebraRoundTripAndDeterminism(t *testing.T) {
 		if err != nil {
 			rt.Fatalf("ReadSource(archive): %v", err)
 		}
-		if readArch.Digest() != built.Digest() || !slices.Equal(readArch.Platforms(), built.Platforms()) {
-			rt.Fatalf("ReadSource(archive) mismatch: got (%s, %+v), want (%s, %+v)",
-				readArch.Digest(), readArch.Platforms(), built.Digest(), built.Platforms())
+		if readArch.Digest() != built.Digest() || !slices.Equal(readArch.Platforms(), built.Platforms()) || !slices.Equal(readArch.Manifests(), built.Manifests()) {
+			rt.Fatalf("ReadSource(archive) mismatch: got (%s, %+v, %+v), want (%s, %+v, %+v)",
+				readArch.Digest(), readArch.Platforms(), readArch.Manifests(), built.Digest(), built.Platforms(), built.Manifests())
 		}
 
 		layoutDir := filepath.Join(runRoot, "out-layout")
@@ -3106,9 +3115,640 @@ func TestPropertySourceAlgebraRoundTripAndDeterminism(t *testing.T) {
 		if err != nil {
 			rt.Fatalf("ReadSource(layout): %v", err)
 		}
-		if readLay.Digest() != built.Digest() || !slices.Equal(readLay.Platforms(), built.Platforms()) {
-			rt.Fatalf("ReadSource(layout) mismatch: got (%s, %+v), want (%s, %+v)",
-				readLay.Digest(), readLay.Platforms(), built.Digest(), built.Platforms())
+		if readLay.Digest() != built.Digest() || !slices.Equal(readLay.Platforms(), built.Platforms()) || !slices.Equal(readLay.Manifests(), built.Manifests()) {
+			rt.Fatalf("ReadSource(layout) mismatch: got (%s, %+v, %+v), want (%s, %+v, %+v)",
+				readLay.Digest(), readLay.Platforms(), readLay.Manifests(), built.Digest(), built.Platforms(), built.Manifests())
 		}
 	})
+}
+
+func TestStoreIndexWithPlatformPartialPullAndStrictPlatformErrors(t *testing.T) {
+	srv := httptest.NewServer(registry.New(registry.Logger(log.New(io.Discard, "", 0))))
+	t.Cleanup(srv.Close)
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	scratch := scratchtest.In(t, filepath.Join(".scratch", "ocifs-index-with-platform"))
+	ctx := context.Background()
+
+	treeAmd := filepath.Join(scratch, "amd64")
+	treeArmV6 := filepath.Join(scratch, "armv6")
+	treeArmV7 := filepath.Join(scratch, "armv7")
+	treeSingle := filepath.Join(scratch, "single")
+	writeTree(t, treeAmd, map[string]string{"bin/app": "amd64-body"}, 0o644, time.Unix(0, 0))
+	writeTree(t, treeArmV6, map[string]string{"bin/app": "armv6-body"}, 0o644, time.Unix(0, 0))
+	writeTree(t, treeArmV7, map[string]string{"bin/app": "armv7-body"}, 0o644, time.Unix(0, 0))
+	writeTree(t, treeSingle, map[string]string{"bin/app": "single-body"}, 0o644, time.Unix(0, 0))
+
+	multiBuilt, err := BuildIndex(ctx, BuildSpec{
+		Platforms: map[Platform]PlatformSpec{
+			{OS: "linux", Architecture: "amd64"}:              {Layers: []LayerSource{{Dir: treeAmd}}},
+			{OS: "linux", Architecture: "arm", Variant: "v6"}: {Layers: []LayerSource{{Dir: treeArmV6}}},
+			{OS: "linux", Architecture: "arm", Variant: "v7"}: {Layers: []LayerSource{{Dir: treeArmV7}}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := NewRegistry(WithGetenv(func(string) string { return "" }))
+	multiTag := u.Host + "/team/partial-multi:v1"
+	if _, err := reg.Push(ctx, multiTag, multiBuilt); err != nil {
+		t.Fatal(err)
+	}
+
+	singleImg := testPlatformImage(t, v1.Platform{OS: "linux", Architecture: "amd64"}, "bin/single", "single-body")
+	singleRef, err := name.ParseReference(u.Host + "/team/single:v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.Write(singleRef, singleImg); err != nil {
+		t.Fatal(err)
+	}
+	singleHash, err := singleImg.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	singleDigest := oci.FromV1Hash(singleHash)
+
+	ofs, err := New(
+		WithWorkDir(filepath.Join(scratch, "store")),
+		WithDefaultPlatform(Platform{OS: "linux", Architecture: "amd64"}),
+		WithGetenv(func(string) string { return "" }),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ofs.Close()
+
+	// Pull ONLY linux/amd64 from the 3-platform remote index so arm/v6 and arm/v7 blobs remain unpulled.
+	pulledAmd, err := ofs.Pull(ctx, multiTag, PullWithPlatform(Platform{OS: "linux", Architecture: "amd64"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolvedMulti, err := ofs.Resolve(ctx, multiTag)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resolvedMulti.Digest != multiBuilt.Digest() {
+		t.Fatalf("resolvedMulti.Digest = %s, want %s", resolvedMulti.Digest, multiBuilt.Digest())
+	}
+	if _, err := ofs.Pull(ctx, u.Host+"/team/single:v1"); err != nil {
+		t.Fatal(err)
+	}
+
+	refsBefore, err := ofs.Refs(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Exporting the full multi-platform index without IndexWithPlatform fails with ErrGone
+	// because arm/v6 and arm/v7 child manifests were never pulled.
+	if _, err := ofs.Index(ctx, resolvedMulti.Digest); !errors.Is(err, ErrGone) {
+		t.Fatalf("ofs.Index(partially pulled multi-platform index) = %v, want ErrGone", err)
+	}
+
+	// Exporting with IndexWithPlatform(linux/amd64) verifies and wraps ONLY linux/amd64
+	// with zero new refs rows!
+	amdWrapped, err := ofs.Index(ctx, resolvedMulti.Digest, nil, IndexWithPlatform(Platform{OS: "linux", Architecture: "amd64"}))
+	if err != nil {
+		t.Fatalf("ofs.Index(resolvedMulti, IndexWithPlatform(linux/amd64)) failed: %v", err)
+	}
+	if len(amdWrapped.Platforms()) != 1 ||
+		amdWrapped.Platforms()[0].Platform != (Platform{OS: "linux", Architecture: "amd64"}) ||
+		amdWrapped.Platforms()[0].Digest != pulledAmd.Digest() {
+		t.Fatalf("amdWrapped.Platforms() = %+v, want [{linux/amd64 %s}]", amdWrapped.Platforms(), pulledAmd.Digest())
+	}
+
+	refsAfter, err := ofs.Refs(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(refsBefore, refsAfter) {
+		t.Fatalf("IndexWithPlatform mutated refs: before=%+v after=%+v", refsBefore, refsAfter)
+	}
+
+	// Wrapped single-platform Index works with WriteLayout -> ReadLayout, Registry.Push, and BaseSource.
+	outLayout := filepath.Join(scratch, "partial-exported-layout")
+	if err := amdWrapped.WriteLayout(outLayout); err != nil {
+		t.Fatalf("amdWrapped.WriteLayout: %v", err)
+	}
+	if _, err := ReadLayout(ctx, outLayout); err != nil {
+		t.Fatalf("ReadLayout(partial-exported-layout): %v", err)
+	}
+	if _, err := ofs.Registry().Push(ctx, u.Host+"/team/republished-partial:v1", amdWrapped); err != nil {
+		t.Fatalf("Push(amdWrapped): %v", err)
+	}
+	if _, err := BuildIndex(ctx, BuildSpec{
+		Platforms: map[Platform]PlatformSpec{
+			{OS: "linux", Architecture: "amd64"}: {Base: BaseSource{Index: amdWrapped}},
+		},
+	}); err != nil {
+		t.Fatalf("BuildIndex over amdWrapped: %v", err)
+	}
+
+	// Strict platform refusals on multi-platform index: PlatformNotFound and PlatformAmbiguous.
+	_, notFoundErr := ofs.Index(ctx, resolvedMulti.Digest, IndexWithPlatform(Platform{OS: "linux", Architecture: "riscv64"}))
+	var nfPE *PlatformError
+	if !errors.Is(notFoundErr, ErrPlatformMismatch) || !errors.As(notFoundErr, &nfPE) || nfPE.Kind != PlatformNotFound || nfPE.Digest != resolvedMulti.Digest {
+		t.Fatalf("IndexWithPlatform(riscv64) = %v (%+v), want PlatformNotFound", notFoundErr, nfPE)
+	}
+
+	_, ambigErr := ofs.Index(ctx, resolvedMulti.Digest, IndexWithPlatform(Platform{OS: "linux", Architecture: "arm"}))
+	var ambPE *PlatformError
+	if !errors.Is(ambigErr, ErrPlatformMismatch) || !errors.As(ambigErr, &ambPE) || ambPE.Kind != PlatformAmbiguous || ambPE.Digest != resolvedMulti.Digest {
+		t.Fatalf("IndexWithPlatform(linux/arm) = %v (%+v), want PlatformAmbiguous", ambigErr, ambPE)
+	}
+
+	// Unpulled matching platform fails as ErrGone (never hits network).
+	if _, err := ofs.Index(ctx, resolvedMulti.Digest, IndexWithPlatform(Platform{OS: "linux", Architecture: "arm", Variant: "v7"})); !errors.Is(err, ErrGone) {
+		t.Fatalf("IndexWithPlatform(unpulled arm/v7) = %v, want ErrGone", err)
+	}
+
+	// Standalone manifest with matching vs mismatching IndexWithPlatform.
+	singleOK, err := ofs.Index(ctx, singleDigest, IndexWithPlatform(Platform{OS: "linux", Architecture: "amd64"}))
+	if err != nil || len(singleOK.Platforms()) != 1 || singleOK.Platforms()[0].Digest != singleDigest {
+		t.Fatalf("IndexWithPlatform(single matching) = (%+v, %v)", singleOK, err)
+	}
+	_, mismatchErr := ofs.Index(ctx, singleDigest, IndexWithPlatform(Platform{OS: "linux", Architecture: "arm64"}))
+	var mmPE *PlatformError
+	if !errors.Is(mismatchErr, ErrPlatformMismatch) || !errors.As(mismatchErr, &mmPE) ||
+		mmPE.Kind != PlatformMismatch || mmPE.Digest != singleDigest ||
+		mmPE.Requested != "linux/arm64" || !slices.Equal(mmPE.Available, []string{"linux/amd64"}) {
+		t.Fatalf("IndexWithPlatform(single mismatch) = %v (%+v), want PlatformMismatch", mismatchErr, mmPE)
+	}
+
+	// Corrupt child descriptor guards inside ReadIndexForPlatform (missing digest, nested index mediaType,
+	// negative child size, and disguised nested index blob).
+	writeRawOCI := func(raw []byte) Digest {
+		t.Helper()
+		d := SHA256Bytes(raw)
+		p := filepath.Join(scratch, "store", "oci", "blobs", d.Algorithm, d.Hex)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, raw, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	innerIdxRaw := []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[]}`)
+	innerIdxDig := writeRawOCI(innerIdxRaw)
+	singleRawMan, err := singleImg.RawManifest()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a retained linux/arm64 child manifest (with layer + config blobs stored in oci/blobs)
+	// and a retained windows/amd64 child manifest whose ConfigFile leaves OSVersion == "".
+	storeImageBlobs := func(img v1.Image) (Digest, []byte) {
+		t.Helper()
+		layers, err := img.Layers()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, l := range layers {
+			rc, err := l.Compressed()
+			if err != nil {
+				t.Fatal(err)
+			}
+			comp, err := io.ReadAll(rc)
+			_ = rc.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = writeRawOCI(comp)
+		}
+		rawCfg, err := img.RawConfigFile()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = writeRawOCI(rawCfg)
+		rawMan, err := img.RawManifest()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return writeRawOCI(rawMan), rawMan
+	}
+
+	arm64ChildImg := mutate.MediaType(testPlatformImage(t, v1.Platform{OS: "linux", Architecture: "arm64"}, "bin/arm", "arm64-body"), types.OCIManifestSchema1)
+	arm64ChildDig, arm64ChildRaw := storeImageBlobs(arm64ChildImg)
+
+	winChildImg := mutate.MediaType(testPlatformImage(t, v1.Platform{OS: "windows", Architecture: "amd64"}, "bin/win.exe", "win-body"), types.OCIManifestSchema1)
+	winChildDig, winChildRaw := storeImageBlobs(winChildImg)
+
+	badIndexCases := []struct {
+		name       string
+		rawIdx     []byte
+		wantKind   ArtifactErrorKind
+		wantDigest Digest
+	}{
+		{
+			name:     "missing-child-digest",
+			rawIdx:   []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json","size":10,"platform":{"os":"linux","architecture":"amd64"}}]}`),
+			wantKind: ArtifactMissingDigest,
+		},
+		{
+			name:     "nested-index-descriptor-mediatype",
+			rawIdx:   []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{"mediaType":"application/vnd.oci.image.index.v1+json","size":` + strconv.Itoa(len(innerIdxRaw)) + `,"digest":"` + innerIdxDig.String() + `","platform":{"os":"linux","architecture":"amd64"}}]}`),
+			wantKind: ArtifactNestedIndex,
+		},
+		{
+			name:     "negative-child-descriptor-size",
+			rawIdx:   []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json","size":-1,"digest":"` + singleDigest.String() + `","platform":{"os":"linux","architecture":"amd64"}}]}`),
+			wantKind: ArtifactSizeMismatch,
+		},
+		{
+			name:       "disguised-nested-index-payload",
+			rawIdx:     []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json","size":` + strconv.Itoa(len(innerIdxRaw)) + `,"digest":"` + innerIdxDig.String() + `","platform":{"os":"linux","architecture":"amd64"}}]}`),
+			wantKind:   ArtifactNestedIndex,
+			wantDigest: innerIdxDig,
+		},
+		{
+			name:       "descriptor-platform-mismatches-child-config",
+			rawIdx:     []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json","size":` + strconv.Itoa(len(arm64ChildRaw)) + `,"digest":"` + arm64ChildDig.String() + `","platform":{"os":"linux","architecture":"amd64"}}]}`),
+			wantKind:   ArtifactInvalidConfig,
+			wantDigest: arm64ChildDig,
+		},
+		{
+			name:       "descriptor-mediatype-mismatches-child-manifest-mediatype",
+			rawIdx:     []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json","size":` + strconv.Itoa(len(singleRawMan)) + `,"digest":"` + singleDigest.String() + `","platform":{"os":"linux","architecture":"amd64"}}]}`),
+			wantKind:   ArtifactUnsupportedMediaType,
+			wantDigest: singleDigest,
+		},
+		{
+			name:       "non-image-descriptor-mediatype",
+			rawIdx:     []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{"mediaType":"application/vnd.in-toto+json","size":` + strconv.Itoa(len(arm64ChildRaw)) + `,"digest":"` + arm64ChildDig.String() + `","platform":{"os":"linux","architecture":"amd64"}}]}`),
+			wantKind:   ArtifactUnsupportedMediaType,
+			wantDigest: arm64ChildDig,
+		},
+	}
+	for _, tc := range badIndexCases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := writeRawOCI(tc.rawIdx)
+			_, err := ofs.Index(ctx, d, IndexWithPlatform(Platform{OS: "linux", Architecture: "amd64"}))
+			var ae *ArtifactError
+			if !errors.Is(err, ErrArtifactFormat) || !errors.As(err, &ae) || ae.Kind != tc.wantKind {
+				t.Fatalf("IndexWithPlatform(%s) = %v (%+v), want %v", tc.name, err, ae, tc.wantKind)
+			}
+			if !tc.wantDigest.IsZero() && ae.Digest != tc.wantDigest {
+				t.Fatalf("IndexWithPlatform(%s) Digest = %s, want %s", tc.name, ae.Digest, tc.wantDigest)
+			}
+		})
+	}
+
+	// Descriptor OSVersion ("10.0.20348.1") is preserved when child ConfigFile.OSVersion == "".
+	winIdxRaw := []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json","size":` + strconv.Itoa(len(winChildRaw)) + `,"digest":"` + winChildDig.String() + `","platform":{"os":"windows","architecture":"amd64","os.version":"10.0.20348.1"}}]}`)
+	winIdxDig := writeRawOCI(winIdxRaw)
+	winExported, err := ofs.Index(ctx, winIdxDig, IndexWithPlatform(Platform{OS: "windows", Architecture: "amd64", OSVersion: "10.0.20348.1"}))
+	if err != nil {
+		t.Fatalf("IndexWithPlatform(windows/amd64:10.0.20348.1) failed: %v", err)
+	}
+	winLayoutDir := filepath.Join(scratch, "win-osver-layout")
+	if err := winExported.WriteLayout(winLayoutDir); err != nil {
+		t.Fatalf("winExported.WriteLayout failed: %v", err)
+	}
+	writtenWinIdxBytes, err := os.ReadFile(filepath.Join(winLayoutDir, "index.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var writtenWinIM v1.IndexManifest
+	if err := json.Unmarshal(writtenWinIdxBytes, &writtenWinIM); err != nil {
+		t.Fatal(err)
+	}
+	if len(writtenWinIM.Manifests) != 1 || writtenWinIM.Manifests[0].Platform == nil ||
+		writtenWinIM.Manifests[0].Platform.OSVersion != "10.0.20348.1" {
+		t.Fatalf("written index.json platform = %+v, want os.version=10.0.20348.1", writtenWinIM.Manifests)
+	}
+	derivedWin, err := BuildIndex(ctx, BuildSpec{
+		Platforms: map[Platform]PlatformSpec{
+			{OS: "windows", Architecture: "amd64"}: {Base: BaseSource{Index: winExported}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildIndex over winExported failed: %v", err)
+	}
+	derivedWinCF, err := derivedWin.ConfigFile(derivedWin.Platforms()[0].Digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if derivedWinCF.OSVersion != "10.0.20348.1" {
+		t.Fatalf("derivedWin ConfigFile.OSVersion = %q, want 10.0.20348.1", derivedWinCF.OSVersion)
+	}
+}
+
+func TestIndexManifestsWireOrderVsCanonicalPlatformsAcrossSourcesAndStore(t *testing.T) {
+	scratch := scratchtest.In(t, filepath.Join(".scratch", "ocifs-index-manifests-wire-order"))
+	ctx := context.Background()
+
+	var nilIdx *Index
+	if nilIdx.Manifests() != nil {
+		t.Fatalf("(*Index)(nil).Manifests() = %+v, want nil", nilIdx.Manifests())
+	}
+
+	treeDarwin := filepath.Join(scratch, "tree-darwin")
+	treeLinux := filepath.Join(scratch, "tree-linux")
+	writeTree(t, treeDarwin, map[string]string{"bin/app": "darwin-arm64"}, 0o644, time.Unix(0, 0))
+	writeTree(t, treeLinux, map[string]string{"bin/app": "linux-amd64"}, 0o644, time.Unix(0, 0))
+
+	// Construct a windows/amd64 base carrying OSVersion="10.0.20348.1" so we simultaneously
+	// verify lossless OSVersion preservation across BuildIndex, ReadLayout, ReadSource,
+	// OCIFS.LoadIndex, and OCIFS.Index.
+	winBaseImg := testPlatformImage(t, v1.Platform{OS: "windows", Architecture: "amd64"}, "bin/app.exe", "win-amd64")
+	winCF, err := winBaseImg.ConfigFile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	winCF = winCF.DeepCopy()
+	winCF.OSVersion = "10.0.20348.1"
+	winBaseImg, err = mutate.ConfigFile(winBaseImg, winCF)
+	if err != nil {
+		t.Fatal(err)
+	}
+	winPl := v1.Platform{OS: "windows", Architecture: "amd64", OSVersion: "10.0.20348.1"}
+	winBaseII := mutate.AppendManifests(
+		mutate.IndexMediaType(v1.ImageIndex(empty.Index), types.OCIImageIndex),
+		mutate.IndexAddendum{
+			Add:        winBaseImg,
+			Descriptor: v1.Descriptor{Platform: &winPl},
+		},
+	)
+	winBaseLayout := filepath.Join(scratch, "win-base-layout")
+	ofsSeed, err := New(WithWorkDir(filepath.Join(scratch, "seed-store")), WithPullPolicy(PullNever))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ofsSeed.Close()
+	stSeed, _, _ := ofsSeed.MountState(store.Internal{})
+	winBaseDig, err := stSeed.LoadIndex(ctx, winBaseII)
+	if err != nil {
+		t.Fatal(err)
+	}
+	winBaseIdx, err := ofsSeed.Index(ctx, winBaseDig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := winBaseIdx.WriteLayout(winBaseLayout); err != nil {
+		t.Fatal(err)
+	}
+	winBaseRead, err := ReadLayout(ctx, winBaseLayout)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	built, err := BuildIndex(ctx, BuildSpec{
+		Platforms: map[Platform]PlatformSpec{
+			{OS: "linux", Architecture: "amd64"}:   {Layers: []LayerSource{{Dir: treeLinux}}},
+			{OS: "darwin", Architecture: "arm64"}:  {Layers: []LayerSource{{Dir: treeDarwin}}},
+			{OS: "windows", Architecture: "amd64"}: {Base: BaseSource{Index: winBaseRead}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildIndex failed: %v", err)
+	}
+
+	darwinEntry := built.Platforms()[0]
+	linuxEntry := built.Platforms()[1]
+	windowsEntry := built.Platforms()[2]
+	wantSorted3 := []PlatformImage{darwinEntry, linuxEntry, windowsEntry}
+	if darwinEntry.Platform != (Platform{OS: "darwin", Architecture: "arm64"}) ||
+		linuxEntry.Platform != (Platform{OS: "linux", Architecture: "amd64"}) ||
+		windowsEntry.Platform != (Platform{OS: "windows", Architecture: "amd64", OSVersion: "10.0.20348.1"}) {
+		t.Fatalf("unexpected BuildIndex Platforms() = %+v", built.Platforms())
+	}
+	if !slices.Equal(built.Manifests(), wantSorted3) {
+		t.Fatalf("BuildIndex Manifests() = %+v, want %+v", built.Manifests(), wantSorted3)
+	}
+
+	// 1. Write an on-disk OCI Image Layout whose index.json lists
+	//    [windows/amd64:10.0.20348.1, linux/amd64, darwin/arm64] in reverse lexical order.
+	canonLayoutDir := filepath.Join(scratch, "canon-layout")
+	if err := built.WriteLayout(canonLayoutDir); err != nil {
+		t.Fatal(err)
+	}
+	var canonIM v1.IndexManifest
+	rawCanonIdx, err := os.ReadFile(filepath.Join(canonLayoutDir, "index.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(rawCanonIdx, &canonIM); err != nil {
+		t.Fatal(err)
+	}
+	reorderedDir := filepath.Join(scratch, "reordered-layout")
+	copyDirForTest(t, canonLayoutDir, reorderedDir)
+	reorderedIM := v1.IndexManifest{
+		SchemaVersion: 2,
+		MediaType:     types.OCIImageIndex,
+		Manifests: []v1.Descriptor{
+			canonIM.Manifests[2], // windows/amd64:10.0.20348.1
+			canonIM.Manifests[1], // linux/amd64
+			canonIM.Manifests[0], // darwin/arm64
+		},
+	}
+	reorderedIdxBytes, err := json.Marshal(reorderedIM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(reorderedDir, "index.json"), reorderedIdxBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	wantWire3 := []PlatformImage{windowsEntry, linuxEntry, darwinEntry}
+
+	checkIdxOrderAndClone := func(label string, idx *Index, wantPlats, wantMans []PlatformImage) {
+		t.Helper()
+		if !slices.Equal(idx.Platforms(), wantPlats) {
+			t.Fatalf("%s: Platforms() = %+v, want %+v", label, idx.Platforms(), wantPlats)
+		}
+		gotMans := idx.Manifests()
+		if !slices.Equal(gotMans, wantMans) {
+			t.Fatalf("%s: Manifests() = %+v, want %+v", label, gotMans, wantMans)
+		}
+		gotMans[0] = PlatformImage{Platform: Platform{OS: "mutated", Architecture: "mutated"}}
+		if !slices.Equal(idx.Manifests(), wantMans) {
+			t.Fatalf("%s: mutating returned Manifests() slice mutated Index state", label)
+		}
+	}
+
+	fromReadLayout, err := ReadLayout(ctx, reorderedDir)
+	if err != nil {
+		t.Fatalf("ReadLayout(reorderedDir): %v", err)
+	}
+	checkIdxOrderAndClone("ReadLayout(reorderedDir)", fromReadLayout, wantSorted3, wantWire3)
+
+	fromReadSourceDir, err := ReadSource(ctx, reorderedDir)
+	if err != nil {
+		t.Fatalf("ReadSource(reorderedDir): %v", err)
+	}
+	checkIdxOrderAndClone("ReadSource(reorderedDir)", fromReadSourceDir, wantSorted3, wantWire3)
+
+	// Stream reordered index to an OCI layout tar.gz archive and read back via ReadSource.
+	reorderedArchPath := filepath.Join(scratch, "reordered.tar.gz")
+	var archBuf bytes.Buffer
+	if err := fromReadLayout.WriteArchive(&archBuf, CompressionGzip); err != nil {
+		t.Fatalf("WriteArchive(reordered): %v", err)
+	}
+	if err := os.WriteFile(reorderedArchPath, archBuf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fromReadSourceArch, err := ReadSource(ctx, reorderedArchPath)
+	if err != nil {
+		t.Fatalf("ReadSource(reorderedArchPath): %v", err)
+	}
+	checkIdxOrderAndClone("ReadSource(reorderedArchPath)", fromReadSourceArch, wantSorted3, wantWire3)
+
+	// 2. OCIFS.LoadIndex (carrying OSVersion != "") + OCIFS.Index preserves wire Manifests() vs sorted Platforms().
+	ofs, err := New(WithWorkDir(filepath.Join(scratch, "store")), WithPullPolicy(PullNever))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ofs.Close()
+
+	loadedTop3, err := ofs.LoadIndex(ctx, fromReadLayout)
+	if err != nil {
+		t.Fatalf("ofs.LoadIndex(fromReadLayout with OSVersion): %v", err)
+	}
+	fromStore3, err := ofs.Index(ctx, loadedTop3)
+	if err != nil {
+		t.Fatalf("ofs.Index(loadedTop3): %v", err)
+	}
+	checkIdxOrderAndClone("OCIFS.Index(loadedTop3)", fromStore3, wantSorted3, wantWire3)
+
+	// 3. Layout directory and tar.gz archive with [linux/amd64, unknown/unknown, darwin/arm64]
+	//    in ReadSource and OCIFS.Load -> OCIFS.Index: skips unknown/unknown while preserving
+	//    [linux/amd64, darwin/arm64] wire Manifests() order and [darwin/arm64, linux/amd64] sorted Platforms().
+	attImg := testPlatformImage(t, v1.Platform{OS: "unknown", Architecture: "unknown"}, "att.json", `{"predicateType":"test"}`)
+	attRawMan, err := attImg.RawManifest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	attMT, err := attImg.MediaType()
+	if err != nil {
+		t.Fatal(err)
+	}
+	attHash := sha256HashOf(attRawMan)
+
+	attestedDir := filepath.Join(scratch, "attested-out-of-order-layout")
+	copyDirForTest(t, canonLayoutDir, attestedDir)
+	attestedIM := v1.IndexManifest{
+		SchemaVersion: 2,
+		MediaType:     types.OCIImageIndex,
+		Manifests: []v1.Descriptor{
+			canonIM.Manifests[1], // linux/amd64
+			{
+				MediaType: attMT,
+				Size:      int64(len(attRawMan)),
+				Digest:    attHash,
+				Platform:  &v1.Platform{OS: "unknown", Architecture: "unknown"},
+			},
+			canonIM.Manifests[0], // darwin/arm64
+		},
+	}
+	attestedIdxBytes, err := json.Marshal(attestedIM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(attestedDir, "index.json"), attestedIdxBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	wantSorted2 := []PlatformImage{darwinEntry, linuxEntry}
+	wantWire2 := []PlatformImage{linuxEntry, darwinEntry}
+
+	fromAttestedDir, err := ReadSource(ctx, attestedDir)
+	if err != nil {
+		t.Fatalf("ReadSource(attestedDir): %v", err)
+	}
+	checkIdxOrderAndClone("ReadSource(attestedDir)", fromAttestedDir, wantSorted2, wantWire2)
+
+	// Pack attestedDir (with unrewritten index.json still containing unknown/unknown!) into a tar.gz archive.
+	attestedTarGz := filepath.Join(scratch, "attested-out-of-order.tar.gz")
+	var rawTarGz bytes.Buffer
+	gzw := gzip.NewWriter(&rawTarGz)
+	tw := tar.NewWriter(gzw)
+	if err := filepath.WalkDir(attestedDir, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil || p == attestedDir {
+			return walkErr
+		}
+		rel, err := filepath.Rel(attestedDir, p)
+		if err != nil {
+			return err
+		}
+		relSlash := filepath.ToSlash(rel)
+		if d.IsDir() {
+			return tw.WriteHeader(&tar.Header{Name: relSlash + "/", Typeflag: tar.TypeDir, Mode: 0o755})
+		}
+		body, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		if err := tw.WriteHeader(&tar.Header{Name: relSlash, Typeflag: tar.TypeReg, Mode: 0o644, Size: int64(len(body))}); err != nil {
+			return err
+		}
+		_, err = tw.Write(body)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gzw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(attestedTarGz, rawTarGz.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	fromAttestedArch, err := ReadSource(ctx, attestedTarGz)
+	if err != nil {
+		t.Fatalf("ReadSource(attestedTarGz): %v", err)
+	}
+	checkIdxOrderAndClone("ReadSource(attestedTarGz)", fromAttestedArch, wantSorted2, wantWire2)
+
+	loadedAttTop, loadedPlats, err := ofs.Load(ctx, attestedTarGz)
+	if err != nil {
+		t.Fatalf("ofs.Load(attestedTarGz): %v", err)
+	}
+	if !slices.Equal(loadedPlats, []Platform{darwinEntry.Platform, linuxEntry.Platform}) {
+		t.Fatalf("ofs.Load platforms = %+v, want [darwin/arm64 linux/amd64]", loadedPlats)
+	}
+	fromStoreAtt, err := ofs.Index(ctx, loadedAttTop)
+	if err != nil {
+		t.Fatalf("ofs.Index(loadedAttTop): %v", err)
+	}
+	checkIdxOrderAndClone("OCIFS.Index(loadedAttTop)", fromStoreAtt, wantSorted2, wantWire2)
+
+	// 4. Single-child IndexWithPlatform and ReadSource on docker save archive populate Manifests().
+	singleSelected, err := ofs.Index(ctx, loadedTop3, IndexWithPlatform(Platform{OS: "linux", Architecture: "amd64"}))
+	if err != nil {
+		t.Fatalf("ofs.Index(IndexWithPlatform linux/amd64): %v", err)
+	}
+	checkIdxOrderAndClone("IndexWithPlatform(linux/amd64)", singleSelected, []PlatformImage{linuxEntry}, []PlatformImage{linuxEntry})
+
+	pulledLinux, err := ofs.Pull(ctx, LocalRef(loadedTop3), PullWithPlatform(Platform{OS: "linux", Architecture: "amd64"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dockerSaveTar := filepath.Join(scratch, "linux-docker-save.tar")
+	dsf, err := os.Create(dockerSaveTar)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pulledLinux.Archive(ctx, dsf, DockerArchive); err != nil {
+		_ = dsf.Close()
+		t.Fatal(err)
+	}
+	if err := dsf.Close(); err != nil {
+		t.Fatal(err)
+	}
+	fromDockerSave, err := ReadSource(ctx, dockerSaveTar)
+	if err != nil {
+		t.Fatalf("ReadSource(dockerSaveTar): %v", err)
+	}
+	if len(fromDockerSave.Manifests()) != 1 || !slices.Equal(fromDockerSave.Manifests(), fromDockerSave.Platforms()) ||
+		fromDockerSave.Manifests()[0].Platform != (Platform{OS: "linux", Architecture: "amd64"}) {
+		t.Fatalf("ReadSource(dockerSaveTar) Manifests=%+v Platforms=%+v", fromDockerSave.Manifests(), fromDockerSave.Platforms())
+	}
 }

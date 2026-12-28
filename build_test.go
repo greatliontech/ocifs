@@ -1906,7 +1906,7 @@ func TestIndexConfigFileLookupDeepCopyAndRejections(t *testing.T) {
 	if _, err := (&Index{}).ConfigFile(validSampleDig); err == nil {
 		t.Fatal("(&Index{}).ConfigFile succeeded")
 	}
-	if nilIdx.Digest() != (Digest{}) || nilIdx.Platforms() != nil || nilIdx.imageIndex() != nil {
+	if nilIdx.Digest() != (Digest{}) || nilIdx.Platforms() != nil || nilIdx.Manifests() != nil || nilIdx.imageIndex() != nil {
 		t.Fatal("nil *Index accessors returned non-zero values")
 	}
 
@@ -1935,10 +1935,16 @@ func TestIndexConfigFileLookupDeepCopyAndRejections(t *testing.T) {
 			t.Fatalf("%s: ConfigFile(top-level index digest) succeeded", label)
 		}
 
-		// Multi-platform child lookup and deep-copy isolation.
+		// Multi-platform child lookup, wire-order Manifests() vs canonical Platforms(),
+		// and defensive-clone isolation on both slices.
 		plats := idx.Platforms()
-		if len(plats) != 2 {
-			t.Fatalf("%s: len(Platforms) = %d, want 2", label, len(plats))
+		mans := idx.Manifests()
+		if len(plats) != 2 || !slices.Equal(mans, plats) {
+			t.Fatalf("%s: Platforms=%+v Manifests=%+v, want 2 matching entries", label, plats, mans)
+		}
+		mans[0] = PlatformImage{}
+		if !slices.Equal(idx.Manifests(), plats) {
+			t.Fatalf("%s: mutating returned Manifests() slice mutated Index state", label)
 		}
 		amdCF, err := idx.ConfigFile(plats[0].Digest)
 		if err != nil {
@@ -2291,6 +2297,339 @@ func TestBuildIndexRemainingSchemaAndLayerEmitters(t *testing.T) {
 		var fifoBE *BuildError
 		if !errors.As(fifoErr, &fifoBE) || fifoBE.Kind != BuildLayerWalk || fifoBE.Path != "named.pipe" || errors.Is(fifoErr, ErrBuildSpec) {
 			t.Fatalf("FIFO in layer dir = %v (%+v), want BuildLayerWalk(named.pipe)", fifoErr, fifoBE)
+		}
+	}
+}
+
+func TestBuildSpecValidateConfig(t *testing.T) {
+	// 1. Valid global-only and multi-platform BuildSpecs pass ValidateConfig
+	// without requiring non-empty Platforms or existing base/layer paths.
+	if err := (BuildSpec{}).ValidateConfig(); err != nil {
+		t.Fatalf("empty BuildSpec.ValidateConfig() = %v, want nil", err)
+	}
+	globalOnly := BuildSpec{
+		Compression: CompressionZstd,
+		Annotations: map[string]string{"org.opencontainers.image.title": "demo"},
+		Config: ImageConfig{
+			Entrypoint:                []string{"/bin/demo"},
+			RequireEntrypointInLayers: true,
+			Cmd:                       []string{"--serve"},
+			Env:                       []string{"PORT=8080"},
+			User:                      "1000:1000",
+			WorkingDir:                "/app",
+			ExposedPorts:              []string{"8080/tcp"},
+			Volumes:                   []string{"/data"},
+			StopSignal:                "SIGTERM",
+			Labels:                    map[string]string{"tier": "app"},
+			Annotations:               map[string]string{"org.example.manifest": "1"},
+		},
+	}
+	if err := globalOnly.ValidateConfig(); err != nil {
+		t.Fatalf("globalOnly.ValidateConfig() = %v, want nil", err)
+	}
+	if _, err := BuildIndex(context.Background(), globalOnly); !errors.Is(err, ErrBuildSpec) {
+		t.Fatalf("BuildIndex(globalOnly) = %v, want BuildEmptyPlatforms", err)
+	}
+
+	multiValid := globalOnly
+	multiValid.Platforms = map[Platform]PlatformSpec{
+		{OS: "linux", Architecture: "amd64"}: {
+			Layers: []LayerSource{{Dir: "/nonexistent/pure-config-check"}},
+			Config: &ImageConfig{Env: []string{"ARCH=amd64"}},
+		},
+		{OS: "linux", Architecture: "arm64", Variant: "v8"}: {
+			Base:   BaseSource{Ref: "ghcr.io/org/base@sha256:" + strings.Repeat("a", 64)},
+			Config: &ImageConfig{ClearCmd: true},
+		},
+	}
+	if err := multiValid.ValidateConfig(); err != nil {
+		t.Fatalf("multiValid.ValidateConfig() = %v, want nil", err)
+	}
+
+	scratch := scratchtest.In(t, filepath.Join(".scratch", "ocifs-validate-config"))
+	tree := filepath.Join(scratch, "tree")
+	writeTree(t, tree, map[string]string{"bin/app": "ok"}, 0o755, time.Unix(0, 0))
+	validIdx, err := BuildIndex(context.Background(), BuildSpec{
+		Platforms: map[Platform]PlatformSpec{
+			{OS: "linux", Architecture: "amd64"}: {Layers: []LayerSource{{Dir: tree}}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Paired negative controls and deterministic sorted-platform ordering.
+	negCases := []struct {
+		name     string
+		spec     BuildSpec
+		wantKind BuildErrorKind
+		wantPlat Platform
+		wantPath string
+	}{
+		{
+			name:     "invalid-compression",
+			spec:     BuildSpec{Compression: Compression(99)},
+			wantKind: BuildInvalidCompression,
+		},
+		{
+			name:     "invalid-top-annotation-empty-key",
+			spec:     BuildSpec{Annotations: map[string]string{"": "v"}},
+			wantKind: BuildInvalidConfig,
+		},
+		{
+			name:     "invalid-global-config-env",
+			spec:     BuildSpec{Config: ImageConfig{Env: []string{"NOEQUALS"}}},
+			wantKind: BuildInvalidConfig,
+		},
+		{
+			name: "invalid-platform-key-before-platform-config",
+			spec: BuildSpec{
+				Platforms: map[Platform]PlatformSpec{
+					{OS: "linux", Architecture: "amd64"}: {
+						Config: &ImageConfig{Env: []string{"NOEQUALS"}},
+					},
+					{OS: "LINUX", Architecture: "arm64"}: {},
+				},
+			},
+			wantKind: BuildInvalidPlatform,
+			wantPlat: Platform{OS: "LINUX", Architecture: "arm64"},
+		},
+		{
+			name: "sorted-platform-config-error-order",
+			spec: BuildSpec{
+				Platforms: map[Platform]PlatformSpec{
+					{OS: "linux", Architecture: "arm64"}: {
+						Config: &ImageConfig{User: "bad\narm"},
+					},
+					{OS: "linux", Architecture: "amd64"}: {
+						Config: &ImageConfig{User: "bad\namd"},
+					},
+				},
+			},
+			wantKind: BuildInvalidConfig,
+			wantPlat: Platform{OS: "linux", Architecture: "amd64"},
+		},
+		{
+			name: "mutually-exclusive-base-ref-and-index",
+			spec: BuildSpec{
+				Platforms: map[Platform]PlatformSpec{
+					{OS: "linux", Architecture: "amd64"}: {
+						Base: BaseSource{
+							Ref:   "ghcr.io/org/base@sha256:" + strings.Repeat("a", 64),
+							Index: validIdx,
+						},
+					},
+				},
+			},
+			wantKind: BuildInvalidBaseSpec,
+			wantPlat: Platform{OS: "linux", Architecture: "amd64"},
+		},
+		{
+			name: "nil-internal-base-index",
+			spec: BuildSpec{
+				Platforms: map[Platform]PlatformSpec{
+					{OS: "linux", Architecture: "amd64"}: {
+						Base: BaseSource{Index: &Index{}},
+					},
+				},
+			},
+			wantKind: BuildInvalidBaseSpec,
+			wantPlat: Platform{OS: "linux", Architecture: "amd64"},
+		},
+		{
+			name: "invalid-base-ref-syntax",
+			spec: BuildSpec{
+				Platforms: map[Platform]PlatformSpec{
+					{OS: "linux", Architecture: "amd64"}: {
+						Base: BaseSource{Ref: "ghcr.io/org/base:latest"},
+					},
+				},
+			},
+			wantKind: BuildInvalidBaseSpec,
+			wantPlat: Platform{OS: "linux", Architecture: "amd64"},
+			wantPath: "ghcr.io/org/base:latest",
+		},
+		{
+			name: "scratch-require-entrypoint-cleared-by-platform",
+			spec: BuildSpec{
+				Config: ImageConfig{
+					Entrypoint:                []string{"/bin/demo"},
+					RequireEntrypointInLayers: true,
+				},
+				Platforms: map[Platform]PlatformSpec{
+					{OS: "linux", Architecture: "amd64"}: {
+						Config: &ImageConfig{ClearEntrypoint: true},
+					},
+				},
+			},
+			wantKind: BuildInvalidConfig,
+			wantPlat: Platform{OS: "linux", Architecture: "amd64"},
+		},
+		{
+			name: "non-scratch-require-entrypoint-cleared-by-platform",
+			spec: BuildSpec{
+				Config: ImageConfig{
+					Entrypoint:                []string{"/bin/demo"},
+					RequireEntrypointInLayers: true,
+				},
+				Platforms: map[Platform]PlatformSpec{
+					{OS: "linux", Architecture: "amd64"}: {
+						Base:   BaseSource{Ref: "127.0.0.1:1/org/base@sha256:" + strings.Repeat("a", 64)},
+						Config: &ImageConfig{ClearEntrypoint: true},
+					},
+				},
+			},
+			wantKind: BuildInvalidConfig,
+			wantPlat: Platform{OS: "linux", Architecture: "amd64"},
+		},
+		{
+			name: "invalid-layer-source-relative-executable",
+			spec: BuildSpec{
+				Platforms: map[Platform]PlatformSpec{
+					{OS: "linux", Architecture: "amd64"}: {
+						Layers: []LayerSource{{
+							Dir:         "/nonexistent/layer",
+							Executables: []string{"relative/path"},
+						}},
+					},
+				},
+			},
+			wantKind: BuildInvalidLayerSpec,
+			wantPlat: Platform{OS: "linux", Architecture: "amd64"},
+			wantPath: "relative/path",
+		},
+	}
+
+	for _, tc := range negCases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.spec.ValidateConfig()
+			if !errors.Is(err, ErrBuildSpec) {
+				t.Fatalf("ValidateConfig() = %v, want errors.Is(ErrBuildSpec)", err)
+			}
+			var berr *BuildError
+			if !errors.As(err, &berr) {
+				t.Fatalf("ValidateConfig() = %T, want *BuildError", err)
+			}
+			if berr.Kind != tc.wantKind || berr.Platform != tc.wantPlat {
+				t.Fatalf("ValidateConfig() = (%v, %+v), want (%v, %+v)", berr.Kind, berr.Platform, tc.wantKind, tc.wantPlat)
+			}
+			if tc.wantPath != "" && berr.Path != tc.wantPath {
+				t.Fatalf("ValidateConfig() Path = %q, want %q", berr.Path, tc.wantPath)
+			}
+		})
+	}
+}
+
+func TestBuildIndexUpfrontSchemaValidationBeforeNetworkOrFilesystemIO(t *testing.T) {
+	ctx := context.Background()
+	scratch := scratchtest.In(t, filepath.Join(".scratch", "ocifs-build-upfront-schema"))
+	existingDir := filepath.Join(scratch, "existing-layer")
+	writeTree(t, existingDir, map[string]string{"bin/app": "ok"}, 0o755, time.Unix(0, 0))
+
+	noDialReg := NewRegistry(WithTransport(failOnDialTransport{t: t}))
+	unreachableRef := "127.0.0.1:1/org/base@sha256:" + strings.Repeat("b", 64)
+
+	// 1. Unreachable remote Base.Ref + invalid LayerSource fails immediately with BuildInvalidLayerSpec
+	//    (ErrBuildSpec) and performs 0 network requests!
+	for _, tc := range []struct {
+		name     string
+		layer    LayerSource
+		wantPath string
+	}{
+		{
+			name:     "relative-executable",
+			layer:    LayerSource{Dir: existingDir, Executables: []string{"relative/path"}},
+			wantPath: "relative/path",
+		},
+		{
+			name:     "negative-uid",
+			layer:    LayerSource{Dir: existingDir, UID: -1},
+			wantPath: "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := BuildIndex(ctx, BuildSpec{
+				Platforms: map[Platform]PlatformSpec{
+					{OS: "linux", Architecture: "amd64"}: {
+						Base:   BaseSource{Ref: unreachableRef},
+						Layers: []LayerSource{tc.layer},
+					},
+				},
+			}, BuildWithRegistry(noDialReg))
+			var berr *BuildError
+			if !errors.Is(err, ErrBuildSpec) || !errors.As(err, &berr) ||
+				berr.Kind != BuildInvalidLayerSpec || berr.LayerIndex != 0 || berr.Path != tc.wantPath {
+				t.Fatalf("BuildIndex = %v (%+v), want BuildInvalidLayerSpec(path=%q)", err, berr, tc.wantPath)
+			}
+		})
+	}
+
+	// 2. Multi-platform BuildIndex where linux/amd64 has a missing layer directory and linux/arm64 has
+	//    an invalid LayerSource schema (Dir: "" or UID: -1) fails upfront with BuildInvalidLayerSpec
+	//    (ErrBuildSpec) on linux/arm64 before walking linux/amd64's missing directory!
+	for _, badLayer := range []LayerSource{
+		{Dir: "   "},
+		{Dir: filepath.Join(scratch, "unwalked"), UID: -1},
+	} {
+		_, err := BuildIndex(ctx, BuildSpec{
+			Platforms: map[Platform]PlatformSpec{
+				{OS: "linux", Architecture: "amd64"}: {
+					Layers: []LayerSource{{Dir: filepath.Join(scratch, "missing-amd64-dir")}},
+				},
+				{OS: "linux", Architecture: "arm64"}: {
+					Layers: []LayerSource{badLayer},
+				},
+			},
+		}, BuildWithRegistry(noDialReg))
+		var berr *BuildError
+		if !errors.Is(err, ErrBuildSpec) || !errors.As(err, &berr) ||
+			berr.Kind != BuildInvalidLayerSpec ||
+			berr.Platform != (Platform{OS: "linux", Architecture: "arm64"}) ||
+			berr.LayerIndex != 0 {
+			t.Fatalf("multi-platform BuildIndex = %v (%+v), want BuildInvalidLayerSpec on linux/arm64", err, berr)
+		}
+	}
+
+	// 3. Colliding normalized override keys {"/a": ..., "a": ...} and multiple invalid override keys
+	//    {"../z": ..., "../a": ...} report a deterministic BuildError.Path across repeated runs.
+	uid := 1000
+	for iter := range 64 {
+		_, dupErr := BuildIndex(ctx, BuildSpec{
+			Platforms: map[Platform]PlatformSpec{
+				{OS: "linux", Architecture: "amd64"}: {
+					Layers: []LayerSource{{
+						Dir: existingDir,
+						Overrides: map[string]EntryOverride{
+							"/a": {UID: &uid},
+							"a":  {UID: &uid},
+						},
+					}},
+				},
+			},
+		})
+		var dupBE *BuildError
+		if !errors.Is(dupErr, ErrBuildSpec) || !errors.As(dupErr, &dupBE) ||
+			dupBE.Kind != BuildInvalidLayerSpec || dupBE.Path != "a" {
+			t.Fatalf("iter %d: colliding override keys = %v (%+v), want BuildInvalidLayerSpec(Path=\"a\")", iter, dupErr, dupBE)
+		}
+
+		_, multiBadErr := BuildIndex(ctx, BuildSpec{
+			Platforms: map[Platform]PlatformSpec{
+				{OS: "linux", Architecture: "amd64"}: {
+					Layers: []LayerSource{{
+						Dir: existingDir,
+						Overrides: map[string]EntryOverride{
+							"../z": {UID: &uid},
+							"../a": {UID: &uid},
+						},
+					}},
+				},
+			},
+		})
+		var multiBadBE *BuildError
+		if !errors.Is(multiBadErr, ErrBuildSpec) || !errors.As(multiBadErr, &multiBadBE) ||
+			multiBadBE.Kind != BuildInvalidLayerSpec || multiBadBE.Path != "../a" {
+			t.Fatalf("iter %d: multi-invalid override keys = %v (%+v), want BuildInvalidLayerSpec(Path=\"../a\")", iter, multiBadErr, multiBadBE)
 		}
 	}
 }

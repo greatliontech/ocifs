@@ -45,6 +45,12 @@ const (
 	// ErrLockingUnsound reports a store filesystem whose advisory locks
 	// do not conflict between two open file descriptions.
 	ErrLockingUnsound Error = "store filesystem's advisory locking is unsound: a second try-lock on a held lock did not conflict; use a filesystem with working advisory locks"
+	// ErrLockProbeIO reports an I/O or lock acquisition failure while
+	// running the store's locking-soundness probe.
+	ErrLockProbeIO Error = "ocifs: locking-soundness probe failed"
+	// ErrBookkeepingIO reports an operational bookkeeping database
+	// failure (capacity, lock, reader-table, or I/O fault).
+	ErrBookkeepingIO Error = "ocifs: bookkeeping database I/O failure"
 
 	// ErrGone refuses a hold, archive, or index export over an image a
 	// collection took before it: the consumer re-acquires.
@@ -212,8 +218,12 @@ func (e *StoreError) Is(target error) bool {
 		return target == ErrIncompatibleBookkeepingStore
 	case StoreLockingUnsound:
 		return target == ErrLockingUnsound
+	case StoreLockProbeIO:
+		return target == ErrLockProbeIO
 	case StoreCorruptBookkeeping:
 		return target == ErrCorruptBookkeeping
+	case StoreBookkeepingIO:
+		return target == ErrBookkeepingIO
 	default:
 		return false
 	}

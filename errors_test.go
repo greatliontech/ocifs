@@ -2813,3 +2813,51 @@ func TestPushRemoteBaseLayerCancelCausePrunesCrossContextRegistryErrors(t *testi
 		}
 	}
 }
+
+func TestRootStoreErrorSentinelBijection(t *testing.T) {
+	pairs := []struct {
+		kind     StoreErrorKind
+		sentinel Error
+	}{
+		{StorePreLayout, ErrPreLayoutStore},
+		{StorePreDatabase, ErrPreDatabaseStore},
+		{StorePrePando, ErrPrePandoStore},
+		{StoreIncompatibleBookkeeping, ErrIncompatibleBookkeepingStore},
+		{StoreLockingUnsound, ErrLockingUnsound},
+		{StoreLockProbeIO, ErrLockProbeIO},
+		{StoreCorruptBookkeeping, ErrCorruptBookkeeping},
+		{StoreBookkeepingIO, ErrBookkeepingIO},
+	}
+
+	var nilSE *StoreError
+	for _, p := range pairs {
+		if errors.Is(nilSE, p.sentinel) {
+			t.Fatalf("(*StoreError)(nil) matched %v", p.sentinel)
+		}
+	}
+
+	for i, p := range pairs {
+		se := &StoreError{Kind: p.kind, Path: "/work"}
+		if se.Unwrap() != nil {
+			t.Fatalf("StoreError(%v).Unwrap() = %v, want nil", p.kind, se.Unwrap())
+		}
+		for j, q := range pairs {
+			want := i == j
+			if got := errors.Is(se, q.sentinel); got != want {
+				t.Fatalf("StoreError(%v).Is(%v) = %v, want %v", p.kind, q.sentinel, got, want)
+			}
+		}
+		for _, unrelated := range []Error{ErrInUse, ErrGone, ErrRegistry, ErrArtifactFormat} {
+			if errors.Is(se, unrelated) {
+				t.Fatalf("StoreError(%v) unexpectedly matched %v", p.kind, unrelated)
+			}
+		}
+	}
+
+	unknown := &StoreError{Kind: StoreErrorKind(99), Path: "/work"}
+	for _, p := range pairs {
+		if errors.Is(unknown, p.sentinel) {
+			t.Fatalf("unknown StoreErrorKind(99) matched %v", p.sentinel)
+		}
+	}
+}

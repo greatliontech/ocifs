@@ -143,6 +143,7 @@ type Index struct {
 	idx       v1.ImageIndex
 	digest    Digest
 	platforms []PlatformImage
+	manifests []PlatformImage
 }
 
 // Digest returns the SHA-256 digest of the top-level OCI image index
@@ -161,6 +162,18 @@ func (i *Index) Platforms() []PlatformImage {
 		return nil
 	}
 	return slices.Clone(i.platforms)
+}
+
+// Manifests returns the index's platform child descriptors in wire
+// index-manifest declaration order (matching Platforms for indexes
+// built by BuildIndex, and preserving on-disk or archive index.json
+// descriptor order for indexes read by ReadLayout, ReadSource, or
+// OCIFS.Index).
+func (i *Index) Manifests() []PlatformImage {
+	if i == nil {
+		return nil
+	}
+	return slices.Clone(i.manifests)
 }
 
 // ConfigFile returns a deep copy of the OCI image configuration for the
@@ -201,23 +214,23 @@ func (i *Index) imageIndex() v1.ImageIndex {
 	return i.idx
 }
 
-func indexFromVerified(vIdx *store.VerifiedIndex) *Index {
-	entries := vIdx.Entries()
-	platforms := make([]PlatformImage, len(entries))
+func platformImagesFromEntries(entries []store.PlatformEntry) []PlatformImage {
+	out := make([]PlatformImage, len(entries))
 	for k, e := range entries {
-		platforms[k] = PlatformImage{
-			Platform: Platform{
-				OS:           e.Platform.OS,
-				Architecture: e.Platform.Architecture,
-				Variant:      e.Platform.Variant,
-			},
-			Digest: e.Digest,
+		out[k] = PlatformImage{
+			Platform: e.Platform,
+			Digest:   e.Digest,
 		}
 	}
+	return out
+}
+
+func indexFromVerified(vIdx *store.VerifiedIndex) *Index {
 	return &Index{
 		idx:       vIdx,
 		digest:    vIdx.Hash(),
-		platforms: platforms,
+		platforms: platformImagesFromEntries(vIdx.Entries()),
+		manifests: platformImagesFromEntries(vIdx.Manifests()),
 	}
 }
 
@@ -232,6 +245,95 @@ func (o *OCIFS) BuildIndex(ctx context.Context, spec BuildSpec, opts ...BuildOpt
 	allOpts = append(allOpts, BuildWithRegistry(o.Registry()))
 	allOpts = append(allOpts, opts...)
 	return BuildIndex(ctx, spec, allOpts...)
+}
+
+// ValidateConfig validates s.Compression, top-level s.Annotations,
+// global s.Config, and every platform key, per-platform ImageConfig,
+// BaseSource schema and remote digest reference syntax, static
+// scratch/entrypoint configuration, and LayerSource schema and
+// overrides in s.Platforms in deterministic sorted order without
+// requiring non-empty s.Platforms or performing filesystem or network
+// I/O (api.md REQ-api-build).
+func (s BuildSpec) ValidateConfig() error {
+	_, _, err := s.validateConfigAndPlatforms()
+	return err
+}
+
+type validatedLayerSpec struct {
+	sortedExecs   []string
+	normOverrides map[string]resolvedOverride
+}
+
+type validatedPlatformSpec struct {
+	platform v1.Platform
+	baseRef  name.Digest
+	layers   []validatedLayerSpec
+}
+
+func (s BuildSpec) validateConfigAndPlatforms() ([]Platform, map[Platform]validatedPlatformSpec, error) {
+	if err := validateCompression(s.Compression); err != nil {
+		return nil, nil, err
+	}
+	if detail, ok := validateStringMap("index annotation", s.Annotations); !ok {
+		return nil, nil, &BuildError{Kind: BuildInvalidConfig, LayerIndex: -1, detail: detail}
+	}
+	if err := validateImageConfig(&s.Config, Platform{}); err != nil {
+		return nil, nil, err
+	}
+	if len(s.Platforms) == 0 {
+		return nil, nil, nil
+	}
+
+	rawKeys := make([]Platform, 0, len(s.Platforms))
+	for p := range s.Platforms {
+		rawKeys = append(rawKeys, p)
+	}
+	slices.SortFunc(rawKeys, comparePlatform)
+
+	parsedPlatforms := make(map[Platform]v1.Platform, len(rawKeys))
+	for _, p := range rawKeys {
+		pl, err := validateBuildPlatformKey(p)
+		if err != nil {
+			return nil, nil, err
+		}
+		parsedPlatforms[p] = pl
+	}
+	for _, p := range rawKeys {
+		if err := validateImageConfig(s.Platforms[p].Config, p); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	validated := make(map[Platform]validatedPlatformSpec, len(rawKeys))
+	for _, p := range rawKeys {
+		ps := s.Platforms[p]
+		baseRef, err := validateBaseSourceSpec(p, ps.Base)
+		if err != nil {
+			return nil, nil, err
+		}
+		if (ps.Base.Ref == "" && ps.Base.Index == nil) || mutatesImageEntrypoint(&s.Config) || mutatesImageEntrypoint(ps.Config) {
+			if _, err := resolveEffectiveConfig(p, nil, false, s.Config, ps.Config); err != nil {
+				return nil, nil, err
+			}
+		}
+		layers := make([]validatedLayerSpec, len(ps.Layers))
+		for li, ls := range ps.Layers {
+			sortedExecs, normOverrides, err := validateLayerSourceSpec(p, li, ls)
+			if err != nil {
+				return nil, nil, err
+			}
+			layers[li] = validatedLayerSpec{
+				sortedExecs:   sortedExecs,
+				normOverrides: normOverrides,
+			}
+		}
+		validated[p] = validatedPlatformSpec{
+			platform: parsedPlatforms[p],
+			baseRef:  baseRef,
+			layers:   layers,
+		}
+	}
+	return rawKeys, validated, nil
 }
 
 // BuildIndex validates spec and assembles a deterministic multi-platform
@@ -255,32 +357,12 @@ func BuildIndex(ctx context.Context, spec BuildSpec, opts ...BuildOption) (*Inde
 		reg = NewRegistry()
 	}
 
-	if err := validateCompression(spec.Compression); err != nil {
-		return nil, err
-	}
-	if detail, ok := validateStringMap("index annotation", spec.Annotations); !ok {
-		return nil, &BuildError{Kind: BuildInvalidConfig, LayerIndex: -1, detail: detail}
-	}
-	if err := validateImageConfig(&spec.Config, Platform{}); err != nil {
+	rawKeys, validatedPlatforms, err := spec.validateConfigAndPlatforms()
+	if err != nil {
 		return nil, err
 	}
 	if len(spec.Platforms) == 0 {
 		return nil, &BuildError{Kind: BuildEmptyPlatforms, LayerIndex: -1}
-	}
-
-	rawKeys := make([]Platform, 0, len(spec.Platforms))
-	for p := range spec.Platforms {
-		rawKeys = append(rawKeys, p)
-	}
-	slices.SortFunc(rawKeys, comparePlatform)
-
-	parsedPlatforms := make(map[Platform]v1.Platform, len(rawKeys))
-	for _, p := range rawKeys {
-		pl, err := validateBuildPlatformKey(p)
-		if err != nil {
-			return nil, err
-		}
-		parsedPlatforms[p] = pl
 	}
 
 	remoteOpts := reg.remoteOpts(ctx)
@@ -300,20 +382,10 @@ func BuildIndex(ctx context.Context, spec BuildSpec, opts ...BuildOption) (*Inde
 			return nil, err
 		}
 		ps := spec.Platforms[rawKey]
-		pl := parsedPlatforms[rawKey]
-		if err := validateImageConfig(ps.Config, rawKey); err != nil {
-			return nil, err
-		}
-		if ps.Base.Ref != "" && ps.Base.Index != nil {
-			return nil, &BuildError{
-				Kind:       BuildInvalidBaseSpec,
-				Platform:   rawKey,
-				LayerIndex: -1,
-				detail:     "Base.Ref and Base.Index are mutually exclusive",
-			}
-		}
+		vp := validatedPlatforms[rawKey]
+		pl := vp.platform
 
-		baseImg, baseCfg, descPl, hasBase, err := resolveBaseImage(ctx, rawKey, &pl, ps.Base, remoteOpts)
+		baseImg, baseCfg, descPl, hasBase, err := resolveBaseImage(ctx, rawKey, &pl, ps.Base, vp.baseRef, remoteOpts)
 		if err != nil {
 			return nil, err
 		}
@@ -326,7 +398,8 @@ func BuildIndex(ctx context.Context, spec BuildSpec, opts ...BuildOption) (*Inde
 		builtLayers := make([]v1.Layer, 0, len(ps.Layers))
 		foundEntrypointInAdded := false
 		for li, layerSrc := range ps.Layers {
-			res, err := packageCanonicalLayer(ctx, rawKey, li, layerSrc, effCfg.autoExecEntrypoint, spec.Compression, layerCache)
+			vl := vp.layers[li]
+			res, err := packageCanonicalLayer(ctx, rawKey, li, layerSrc, vl.sortedExecs, vl.normOverrides, effCfg.autoExecEntrypoint, spec.Compression, layerCache)
 			if err != nil {
 				return nil, err
 			}
@@ -384,12 +457,8 @@ func BuildIndex(ctx context.Context, spec BuildSpec, opts ...BuildOption) (*Inde
 			Descriptor: v1.Descriptor{Platform: &pCopy},
 		})
 		platforms = append(platforms, PlatformImage{
-			Platform: Platform{
-				OS:           item.platform.OS,
-				Architecture: item.platform.Architecture,
-				Variant:      item.platform.Variant,
-			},
-			Digest: item.digest,
+			Platform: oci.FromV1Platform(item.platform),
+			Digest:   item.digest,
 		})
 	}
 	if len(spec.Annotations) > 0 {
@@ -403,6 +472,7 @@ func BuildIndex(ctx context.Context, spec BuildSpec, opts ...BuildOption) (*Inde
 		idx:       idx,
 		digest:    oci.FromV1Hash(topDigest),
 		platforms: platforms,
+		manifests: slices.Clone(platforms),
 	}, nil
 }
 
@@ -670,15 +740,16 @@ func mergeEnv(base, additions []string) []string {
 	return out
 }
 
+func mutatesImageEntrypoint(ic *ImageConfig) bool {
+	return ic != nil && (ic.ClearEntrypoint || len(ic.Entrypoint) > 0)
+}
+
 func resolveEffectiveConfig(plat Platform, baseCfg *v1.ConfigFile, hasBase bool, globalCfg ImageConfig, platCfg *ImageConfig) (effectivePlatformConfig, error) {
-	mutatesEntrypoint := func(ic *ImageConfig) bool {
-		return ic != nil && (ic.ClearEntrypoint || len(ic.Entrypoint) > 0)
-	}
 	var out effectivePlatformConfig
 	inheritedEntrypoint := false
 	if hasBase && baseCfg != nil {
 		out.entrypoint = slices.Clone(baseCfg.Config.Entrypoint)
-		inheritedEntrypoint = !mutatesEntrypoint(&globalCfg) && !mutatesEntrypoint(platCfg)
+		inheritedEntrypoint = !mutatesImageEntrypoint(&globalCfg) && !mutatesImageEntrypoint(platCfg)
 		if inheritedEntrypoint {
 			out.cmd = slices.Clone(baseCfg.Config.Cmd)
 		}
@@ -785,19 +856,44 @@ func resolveEffectiveConfig(plat Platform, baseCfg *v1.ConfigFile, hasBase bool,
 	return out, nil
 }
 
-func resolveBaseImage(ctx context.Context, plat Platform, pl *v1.Platform, base BaseSource, remoteOpts []remote.Option) (v1.Image, *v1.ConfigFile, *v1.Platform, bool, error) {
+func validateBaseSourceSpec(plat Platform, base BaseSource) (name.Digest, error) {
+	if base.Ref != "" && base.Index != nil {
+		return name.Digest{}, &BuildError{
+			Kind:       BuildInvalidBaseSpec,
+			Platform:   plat,
+			LayerIndex: -1,
+			detail:     "Base.Ref and Base.Index are mutually exclusive",
+		}
+	}
+	if base.Index != nil && base.Index.idx == nil {
+		return name.Digest{}, &BuildError{
+			Kind:       BuildInvalidBaseSpec,
+			Platform:   plat,
+			LayerIndex: -1,
+			Err:        ErrNilIndex,
+		}
+	}
+	if base.Ref != "" {
+		ref, err := oci.ParseRemoteGGCRDigest(base.Ref)
+		if err != nil {
+			return name.Digest{}, &BuildError{
+				Kind:       BuildInvalidBaseSpec,
+				Platform:   plat,
+				LayerIndex: -1,
+				Path:       base.Ref,
+				Err:        err,
+			}
+		}
+		return ref, nil
+	}
+	return name.Digest{}, nil
+}
+
+func resolveBaseImage(ctx context.Context, plat Platform, pl *v1.Platform, base BaseSource, baseRef name.Digest, remoteOpts []remote.Option) (v1.Image, *v1.ConfigFile, *v1.Platform, bool, error) {
 	if base.Ref == "" && base.Index == nil {
 		return empty.Image, nil, nil, false, nil
 	}
 	if base.Index != nil {
-		if base.Index.idx == nil {
-			return nil, nil, nil, false, &BuildError{
-				Kind:       BuildInvalidBaseSpec,
-				Platform:   plat,
-				LayerIndex: -1,
-				Err:        ErrNilIndex,
-			}
-		}
 		basePath := base.Index.Digest().String()
 		fetched, dp, err := selectFromImageIndex(ctx, plat, basePath, base.Index.Digest(), base.Index.idx, pl)
 		if err != nil {
@@ -810,18 +906,8 @@ func resolveBaseImage(ctx context.Context, plat Platform, pl *v1.Platform, base 
 		return fetched, baseCfg, dp, true, nil
 	}
 
-	ref, err := oci.ParseRemoteGGCRDigest(base.Ref)
-	if err != nil {
-		return nil, nil, nil, false, &BuildError{
-			Kind:       BuildInvalidBaseSpec,
-			Platform:   plat,
-			LayerIndex: -1,
-			Path:       base.Ref,
-			Err:        err,
-		}
-	}
-	algo, hex, _ := strings.Cut(ref.DigestStr(), ":")
-	fetched, dp, err := fetchRemoteBaseImage(ctx, plat, base.Ref, Digest{Algorithm: algo, Hex: hex}, ref, pl, remoteOpts)
+	algo, hex, _ := strings.Cut(baseRef.DigestStr(), ":")
+	fetched, dp, err := fetchRemoteBaseImage(ctx, plat, base.Ref, Digest{Algorithm: algo, Hex: hex}, baseRef, pl, remoteOpts)
 	if err != nil {
 		return nil, nil, nil, false, err
 	}
@@ -1634,15 +1720,7 @@ func walkLayerRoot(
 	return nil
 }
 
-func packageCanonicalLayer(
-	ctx context.Context,
-	plat Platform,
-	layerIdx int,
-	src LayerSource,
-	autoExecEntrypoint string,
-	compression Compression,
-	cache map[string]cachedLayerResult,
-) (cachedLayerResult, error) {
+func validateLayerSourceSpec(plat Platform, layerIdx int, src LayerSource) ([]string, map[string]resolvedOverride, error) {
 	specErr := func(p, detail string) error {
 		return &BuildError{
 			Kind:       BuildInvalidLayerSpec,
@@ -1653,46 +1731,43 @@ func packageCanonicalLayer(
 		}
 	}
 	if strings.TrimSpace(src.Dir) == "" {
-		return cachedLayerResult{}, specErr("", "empty layer directory")
+		return nil, nil, specErr("", "empty layer directory")
 	}
 	if src.UID < 0 || src.GID < 0 {
-		return cachedLayerResult{}, specErr("", "negative default UID/GID ("+strconv.Itoa(src.UID)+":"+strconv.Itoa(src.GID)+")")
+		return nil, nil, specErr("", "negative default UID/GID ("+strconv.Itoa(src.UID)+":"+strconv.Itoa(src.GID)+")")
 	}
 
 	execSet := make(map[string]bool, len(src.Executables))
 	for _, rawExec := range src.Executables {
 		cleaned, detail, ok := cleanContainerAbsPath(rawExec)
 		if !ok {
-			return cachedLayerResult{}, specErr(rawExec, detail)
+			return nil, nil, specErr(rawExec, detail)
 		}
 		execSet[cleaned] = true
 	}
-	sortedExecs := make([]string, 0, len(execSet))
-	for k := range execSet {
-		sortedExecs = append(sortedExecs, k)
-	}
-	sort.Strings(sortedExecs)
+	sortedExecs := slices.Sorted(maps.Keys(execSet))
 
 	normOverrides := make(map[string]resolvedOverride, len(src.Overrides))
-	for rawPath, ov := range src.Overrides {
+	for _, rawPath := range slices.Sorted(maps.Keys(src.Overrides)) {
+		ov := src.Overrides[rawPath]
 		cleaned, detail, ok := cleanOverridePath(rawPath)
 		if !ok {
-			return cachedLayerResult{}, specErr(rawPath, detail)
+			return nil, nil, specErr(rawPath, detail)
 		}
 		if _, dup := normOverrides[cleaned]; dup {
-			return cachedLayerResult{}, specErr(rawPath, "duplicate override path")
+			return nil, nil, specErr(rawPath, "duplicate override path")
 		}
 		var ro resolvedOverride
 		if ov.UID != nil {
 			if *ov.UID < 0 {
-				return cachedLayerResult{}, specErr(rawPath, "negative override UID "+strconv.Itoa(*ov.UID))
+				return nil, nil, specErr(rawPath, "negative override UID "+strconv.Itoa(*ov.UID))
 			}
 			u := *ov.UID
 			ro.uid = &u
 		}
 		if ov.GID != nil {
 			if *ov.GID < 0 {
-				return cachedLayerResult{}, specErr(rawPath, "negative override GID "+strconv.Itoa(*ov.GID))
+				return nil, nil, specErr(rawPath, "negative override GID "+strconv.Itoa(*ov.GID))
 			}
 			g := *ov.GID
 			ro.gid = &g
@@ -1700,13 +1775,26 @@ func packageCanonicalLayer(
 		if ov.Mode != nil {
 			tm, ok := fileModeToTarMode(*ov.Mode)
 			if !ok {
-				return cachedLayerResult{}, specErr(rawPath, "file mode "+ov.Mode.String()+" contains unsupported type bits")
+				return nil, nil, specErr(rawPath, "file mode "+ov.Mode.String()+" contains unsupported type bits")
 			}
 			ro.mode = &tm
 		}
 		normOverrides[cleaned] = ro
 	}
+	return sortedExecs, normOverrides, nil
+}
 
+func packageCanonicalLayer(
+	ctx context.Context,
+	plat Platform,
+	layerIdx int,
+	src LayerSource,
+	sortedExecs []string,
+	normOverrides map[string]resolvedOverride,
+	autoExecEntrypoint string,
+	compression Compression,
+	cache map[string]cachedLayerResult,
+) (cachedLayerResult, error) {
 	dir, err := filepath.EvalSymlinks(src.Dir)
 	if err != nil {
 		return cachedLayerResult{}, wrapBuildOperationalErr(ctx, BuildLayerWalk, plat, layerIdx, src.Dir, err)
@@ -1764,7 +1852,7 @@ func packageCanonicalLayer(
 
 	epoch := time.Unix(0, 0).UTC()
 	foundAutoEntrypoint := false
-	matchedExecs := make(map[string]bool, len(execSet))
+	matchedExecs := make(map[string]bool, len(sortedExecs))
 	matchedOverrides := make(map[string]bool, len(normOverrides))
 	var buf bytes.Buffer
 	tw := tar.NewWriter(&buf)
@@ -1817,7 +1905,7 @@ func packageCanonicalLayer(
 			h.Typeflag = tar.TypeReg
 			h.Size = e.size
 			h.Mode = 0o644
-			if execSet[e.cleanKey] {
+			if _, ok := slices.BinarySearch(sortedExecs, e.cleanKey); ok {
 				h.Mode = 0o755
 				matchedExecs[e.cleanKey] = true
 			}
