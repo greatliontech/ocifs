@@ -30,11 +30,12 @@ or `OCIFS_WORKDIR` value as a usage error, and failing closed as an
 operational error rather than falling back to a shared temporary
 directory when no absolute per-user home or data directory can be
 determined, while commands that do not require local store state —
-help, version, shell completion, offline layout verification,
-containerless image building without `--load`, local layout- or
-archive-sourced registry pushes, remote tag enumeration, and remote
-signature-carrier discovery — execute statelessly without opening or
-initializing a store on disk.
+help, version, shell completion script generation and dynamic
+completion probes when no initialized store exists on disk, offline
+layout verification, containerless image building without `--load`,
+local layout- or archive-sourced registry pushes, remote tag
+enumeration, and remote signature-carrier discovery — execute
+statelessly without opening or initializing a store on disk.
 
 **REQ-cli-streams-and-exit** (behavior): The CLI MUST route primary
 command outputs — digests, filesystem paths, tables, structured
@@ -164,7 +165,8 @@ daemon (`api.md` REQ-api-build) from a strict JSON specification file
 trailing JSON tokens, and malformed octal override modes as usage
 errors while resolving spec-internal relative paths against the spec
 file's directory) and/or composable CLI flags (resolving CLI paths
-against the working directory, supporting scratch, explicit remote
+against the working directory, supporting explicit `scratch` (`"base":
+"scratch"` or `--base scratch`), explicit remote
 digest bases, and verified local OCI image layout directory or archive
 bases (`--base` or `--base-layout`), deterministic `gzip`, `zstd`, or
 `none` layer compression, executable bit promotion, symlink and
@@ -207,7 +209,61 @@ closed on registry or transport errors).
 
 **REQ-cli-version** (behavior): The CLI MUST report its build-stamped
 or module-resolved version string via `ocifs version` (supporting
-`--json`) and `ocifs --version`, and generate shell completion
-scripts for `bash`, `zsh`, `fish`, and `powershell` on standard output
-via `ocifs completion <shell>`, rejecting unknown shell names with exit
-status `2`.
+`--json`) and `ocifs --version`.
+
+**REQ-cli-completion** (behavior): The CLI MUST generate shell
+completion scripts for `bash`, `zsh`, `fish`, and `powershell` on
+standard output via `ocifs completion <shell>`, rejecting unknown shell
+names with exit status `2`, and serve dynamic shell completion
+probes (`__complete` and `__completeNoDesc`) strictly offline (making
+zero network requests under a `never` pull policy) without ever
+initializing a store, mutating bookkeeping or content state, or creating
+or unlinking claim lock files under `locks/`: when the
+resolved store directory (honoring `-w` or `--workdir`, `OCIFS_WORKDIR`,
+and per-user OS defaults per `REQ-cli-store-dir`) does not already
+contain an initialized `ocifs` store (regular `bookkeeping/db`,
+`bookkeeping/db.lock`, `oci/oci-layout`, and `oci/index.json` files
+alongside the `bookkeeping`, `locks`, `blobs`, `oci`, `mounts`,
+`exports`, and `uppers` tier directories),
+store-backed completions return zero store candidates without creating
+directories or files on disk; when an initialized store exists,
+completion opens it read-only without automatic garbage collection and
+under a `never` pull policy to complete cached references and
+`ocifs.local` image references on `<reference>` and `<source>`
+arguments (`pull`, `resolve`, `save`, `export`, `archive`, `mount`,
+`commit`, and `push` under `--from store` or `--from auto`,
+prioritizing `--upper <name>`'s bound base reference or digest on
+`commit` when `--upper` names an existing upper), cached references on
+`rm ref` (excluding already-supplied references), `ocifs.local` image
+references (or bare `sha256:<hex>` digests when the prefix starts with
+`sha256:`) on `rm image` (excluding already-supplied images), named
+uppers on `--upper` (`mount`, `commit`) and `rm upper` (excluding
+already-supplied names, annotated with `active` or `idle` state and
+base digest), registered mount identifiers on `report` (annotated with
+`live` or `dead` state and mountpoint), unique remote
+`<registry>/<repository>` names from cached references on `tags`,
+remote `<registry>/<repository>:` prefixes (without trailing space) and
+matching cached tag references on `push` `<tag>`, and cached remote
+references (plus matching `--digest` subject digests) on `carriers`,
+sanitizing all completion descriptions against non-printable, tab, and
+newline runes and omitting any candidate whose value has leading or
+trailing whitespace or contains control, non-printable, tab, or newline
+runes so tab-delimited `__complete` wire output cannot be corrupted, while disabling shell filename fallback on
+closed-set choice completions (`completion <shell>`, `ls
+[refs|images|uppers|mounts]`, `--policy`, `--format`, `--compression`,
+and `--from`), `--platform` completions (prioritizing retained
+platforms of the command's target stored image or reference when known,
+followed by standard `<os>/<arch>[/<variant>]` targets), all non-path
+commands, non-path flags (`--id`, `--extra-dir`, `--executable`,
+`--entrypoint`, `--cmd`, `--env`, `--user`, `--working-dir`,
+`--stop-signal`, `--expose`, `--volume`, `--label`, `--annotation`,
+`--push`, and `--digest`), and completed fixed-arity argument
+positions, and enforcing directory-only completion on directory flags
+and arguments (`--workdir`, `--upper-dir`, `--layer`, `--layout`,
+`layout verify <dir>`, `export` target directory, `mount` mountpoint,
+`push --from layout`, and `save` target when `--archive` is unset) and
+file-aware completion on file or layout/archive path surfaces (`build
+-f`, `load`, `archive -o`, `build --archive`, `build --base-layout`,
+`build --base` combining `scratch` and cached remote digest references
+with local path fallback, `save --archive` target, and `push --from
+source` or `push --from auto`).

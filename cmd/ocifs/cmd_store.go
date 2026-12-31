@@ -26,10 +26,11 @@ func newPullCmd(env cliEnv) *cobra.Command {
 		jsonOut      bool
 	)
 	cmd := &cobra.Command{
-		Use:     "pull <reference>",
-		GroupID: groupStore,
-		Short:   "Acquire and materialize an OCI image into the local store",
-		Args:    exactArgs(1),
+		Use:               "pull <reference>",
+		GroupID:           groupStore,
+		Short:             "Acquire and materialize an OCI image into the local store",
+		Args:              exactArgs(1),
+		ValidArgsFunction: completeFirstArgStoreRef(env),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := requireNonEmpty(args[0], "reference"); err != nil {
 				return err
@@ -77,6 +78,9 @@ func newPullCmd(env cliEnv) *cobra.Command {
 	cmd.Flags().StringVar(&platformFlag, "platform", "", "Target platform (<os>/<arch>[/<variant>])")
 	cmd.Flags().StringVar(&policyFlag, "policy", "", "Pull policy (if-not-present|always|never)")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Format output as JSON")
+	registerFlagCompletion(cmd, "workdir", completeDirFlag)
+	registerFlagCompletion(cmd, "platform", completePlatformsFlag(env))
+	registerFlagCompletion(cmd, "policy", completeChoiceFlag(policyChoices))
 	return cmd
 }
 
@@ -95,10 +99,11 @@ func newResolveCmd(env cliEnv) *cobra.Command {
 		jsonOut     bool
 	)
 	cmd := &cobra.Command{
-		Use:     "resolve <reference>",
-		GroupID: groupStore,
-		Short:   "Resolve an OCI image reference to its top-level artifact metadata without materializing layers",
-		Args:    exactArgs(1),
+		Use:               "resolve <reference>",
+		GroupID:           groupStore,
+		Short:             "Resolve an OCI image reference to its top-level artifact metadata without materializing layers",
+		Args:              exactArgs(1),
+		ValidArgsFunction: completeFirstArgStoreRef(env),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := requireNonEmpty(args[0], "reference"); err != nil {
 				return err
@@ -136,6 +141,8 @@ func newResolveCmd(env cliEnv) *cobra.Command {
 	cmd.Flags().StringVarP(&workdirFlag, "workdir", "w", "", "Store root directory")
 	cmd.Flags().StringVar(&policyFlag, "policy", "", "Resolution policy (if-not-present|always|never)")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Format output as JSON")
+	registerFlagCompletion(cmd, "workdir", completeDirFlag)
+	registerFlagCompletion(cmd, "policy", completeChoiceFlag(policyChoices))
 	return cmd
 }
 
@@ -151,10 +158,11 @@ func newLoadCmd(env cliEnv) *cobra.Command {
 		jsonOut     bool
 	)
 	cmd := &cobra.Command{
-		Use:     "load <path>",
-		GroupID: groupStore,
-		Short:   "Ingest an OCI layout directory, layout archive, or docker save archive into the local store",
-		Args:    exactArgs(1),
+		Use:               "load <path>",
+		GroupID:           groupStore,
+		Short:             "Ingest an OCI layout directory, layout archive, or docker save archive into the local store",
+		Args:              exactArgs(1),
+		ValidArgsFunction: completeFirstArgFilePath,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := requireNonEmpty(args[0], "path"); err != nil {
 				return err
@@ -187,6 +195,7 @@ func newLoadCmd(env cliEnv) *cobra.Command {
 	}
 	cmd.Flags().StringVarP(&workdirFlag, "workdir", "w", "", "Store root directory")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Format output as JSON")
+	registerFlagCompletion(cmd, "workdir", completeDirFlag)
 	return cmd
 }
 
@@ -206,10 +215,11 @@ func newSaveCmd(env cliEnv) *cobra.Command {
 		jsonOut         bool
 	)
 	cmd := &cobra.Command{
-		Use:     "save <source> <target>",
-		GroupID: groupStore,
-		Short:   "Export a stored image or index to a new verified OCI Image Layout directory or archive",
-		Args:    exactArgs(2),
+		Use:               "save <source> <target>",
+		GroupID:           groupStore,
+		Short:             "Export a stored image or index to a new verified OCI Image Layout directory or archive",
+		Args:              exactArgs(2),
+		ValidArgsFunction: completeSaveArgs(env),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := requireNonEmpty(args[0], "source"); err != nil {
 				return err
@@ -295,6 +305,10 @@ func newSaveCmd(env cliEnv) *cobra.Command {
 	cmd.Flags().BoolVar(&archiveFlag, "archive", false, "Write a deterministic OCI Image Layout tar archive instead of a directory")
 	cmd.Flags().StringVar(&compressionFlag, "compression", "", "Archive compression with --archive (gzip|zstd|none)")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Format output as JSON")
+	registerFlagCompletion(cmd, "workdir", completeDirFlag)
+	registerFlagCompletion(cmd, "platform", completePlatformsFlag(env))
+	registerFlagCompletion(cmd, "policy", completeChoiceFlag(policyChoices))
+	registerFlagCompletion(cmd, "compression", completeChoiceFlag(compressionChoices))
 	return cmd
 }
 
@@ -509,11 +523,11 @@ func newLsCmd(env cliEnv) *cobra.Command {
 		jsonOut     bool
 	)
 	cmd := &cobra.Command{
-		Use:       "ls [refs|images|uppers|mounts]",
-		GroupID:   groupStore,
-		Short:     "Inspect cached references, local images, named uppers, and mount records",
-		Args:      rangeArgs(0, 1),
-		ValidArgs: []string{"refs", "images", "uppers", "mounts"},
+		Use:               "ls [refs|images|uppers|mounts]",
+		GroupID:           groupStore,
+		Short:             "Inspect cached references, local images, named uppers, and mount records",
+		Args:              rangeArgs(0, 1),
+		ValidArgsFunction: completeFirstArgChoices(lsSectionChoices),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			section := ""
 			if len(args) == 1 {
@@ -622,6 +636,7 @@ func newLsCmd(env cliEnv) *cobra.Command {
 	}
 	cmd.Flags().StringVarP(&workdirFlag, "workdir", "w", "", "Store root directory")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Format output as JSON")
+	registerFlagCompletion(cmd, "workdir", completeDirFlag)
 	return cmd
 }
 
@@ -636,11 +651,12 @@ type rmAllOutputJSON struct {
 
 func newRmCmd(env cliEnv) *cobra.Command {
 	rmCmd := &cobra.Command{
-		Use:     "rm",
-		GroupID: groupStore,
-		Short:   "Remove cached references, local images, named uppers, or all store roots",
-		Args:    subcommandOnlyArgs,
-		RunE:    subcommandOnlyArgs,
+		Use:               "rm",
+		GroupID:           groupStore,
+		Short:             "Remove cached references, local images, named uppers, or all store roots",
+		Args:              subcommandOnlyArgs,
+		ValidArgsFunction: cobra.NoFileCompletions,
+		RunE:              subcommandOnlyArgs,
 	}
 	rmCmd.AddCommand(
 		newRmRefCmd(env),
@@ -660,6 +676,9 @@ func newRmRefCmd(env cliEnv) *cobra.Command {
 		Use:   "ref <reference>...",
 		Short: "Remove one or more cached reference resolutions",
 		Args:  minArgs(1),
+		ValidArgsFunction: func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+			return completeRmRefs(cmd, env, args, toComplete)
+		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			for _, a := range args {
 				if err := requireNonEmpty(a, "reference"); err != nil {
@@ -692,6 +711,7 @@ func newRmRefCmd(env cliEnv) *cobra.Command {
 	}
 	cmd.Flags().StringVarP(&workdirFlag, "workdir", "w", "", "Store root directory")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Format output as JSON")
+	registerFlagCompletion(cmd, "workdir", completeDirFlag)
 	return cmd
 }
 
@@ -704,6 +724,9 @@ func newRmImageCmd(env cliEnv) *cobra.Command {
 		Use:   "image <digest-or-local-ref>...",
 		Short: "Remove one or more committed or locally loaded image roots",
 		Args:  minArgs(1),
+		ValidArgsFunction: func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+			return completeRmImages(cmd, env, args, toComplete)
+		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			digests := make([]ocifs.Digest, 0, len(args))
 			for _, a := range args {
@@ -742,6 +765,7 @@ func newRmImageCmd(env cliEnv) *cobra.Command {
 	}
 	cmd.Flags().StringVarP(&workdirFlag, "workdir", "w", "", "Store root directory")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Format output as JSON")
+	registerFlagCompletion(cmd, "workdir", completeDirFlag)
 	return cmd
 }
 
@@ -754,6 +778,9 @@ func newRmUpperCmd(env cliEnv) *cobra.Command {
 		Use:   "upper <name>...",
 		Short: "Remove one or more store-managed named uppers",
 		Args:  minArgs(1),
+		ValidArgsFunction: func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+			return completeNamedUppers(cmd, env, args, toComplete)
+		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			for _, a := range args {
 				if err := requireNonEmpty(a, "upper"); err != nil {
@@ -786,6 +813,7 @@ func newRmUpperCmd(env cliEnv) *cobra.Command {
 	}
 	cmd.Flags().StringVarP(&workdirFlag, "workdir", "w", "", "Store root directory")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Format output as JSON")
+	registerFlagCompletion(cmd, "workdir", completeDirFlag)
 	return cmd
 }
 
@@ -796,9 +824,10 @@ func newRmAllCmd(env cliEnv) *cobra.Command {
 		jsonOut     bool
 	)
 	cmd := &cobra.Command{
-		Use:   "all",
-		Short: "Sever all cached references and unmounted local image roots",
-		Args:  noArgs,
+		Use:               "all",
+		Short:             "Sever all cached references and unmounted local image roots",
+		Args:              noArgs,
+		ValidArgsFunction: cobra.NoFileCompletions,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ofs, err := env.openStore(cmd, workdirFlag, !runGC)
 			if err != nil {
@@ -843,6 +872,7 @@ func newRmAllCmd(env cliEnv) *cobra.Command {
 	cmd.Flags().StringVarP(&workdirFlag, "workdir", "w", "", "Store root directory")
 	cmd.Flags().BoolVar(&runGC, "gc", false, "Run immediate garbage collection ignoring retention grace")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Format output as JSON")
+	registerFlagCompletion(cmd, "workdir", completeDirFlag)
 	return cmd
 }
 
@@ -919,10 +949,11 @@ func newGCCmd(env cliEnv) *cobra.Command {
 		jsonOut     bool
 	)
 	cmd := &cobra.Command{
-		Use:     "gc",
-		GroupID: groupStore,
-		Short:   "Collect unreachable store blobs, cached exports, and dead mount state",
-		Args:    noArgs,
+		Use:               "gc",
+		GroupID:           groupStore,
+		Short:             "Collect unreachable store blobs, cached exports, and dead mount state",
+		Args:              noArgs,
+		ValidArgsFunction: cobra.NoFileCompletions,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ofs, err := env.openStore(cmd, workdirFlag, false)
 			if err != nil {
@@ -947,5 +978,6 @@ func newGCCmd(env cliEnv) *cobra.Command {
 	cmd.Flags().StringVarP(&workdirFlag, "workdir", "w", "", "Store root directory")
 	cmd.Flags().BoolVar(&ignoreGrace, "ignore-grace", false, "Collect unreachable content regardless of retention age")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Format output as JSON")
+	registerFlagCompletion(cmd, "workdir", completeDirFlag)
 	return cmd
 }

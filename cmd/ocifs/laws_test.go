@@ -1,8 +1,10 @@
 package main
 
 import (
+	"errors"
 	"go/parser"
 	"go/token"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -13,6 +15,7 @@ import (
 	"unicode"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 )
 
 func collectCommandPaths(cmd *cobra.Command, prefix []string) [][]string {
@@ -295,5 +298,157 @@ func TestLawDisplayCellNeverEmitsControlOrTabNewlineRunes(t *testing.T) {
 				t.Fatalf("displayCell(%x) emitted non-printable rune %U in %q", tricky, r, got)
 			}
 		}
+	}
+}
+
+type failOnNetworkRoundTripper struct {
+	t *testing.T
+}
+
+func (f failOnNetworkRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	f.t.Helper()
+	f.t.Fatalf("dynamic completion attempted forbidden network request: %s %s", req.Method, req.URL)
+	return nil, nil
+}
+
+func parseAndAssertSanitizedCompletionOutput(t *testing.T, label, out string, noDesc bool) ([]string, cobra.ShellCompDirective) {
+	t.Helper()
+	if !strings.HasSuffix(out, "\n") {
+		t.Fatalf("%s: completion stdout missing trailing newline: %q", label, out)
+	}
+	trimmed := strings.TrimSuffix(out, "\n")
+	lines := strings.Split(trimmed, "\n")
+	if len(lines) == 0 {
+		t.Fatalf("%s: empty completion stdout", label)
+	}
+	last := lines[len(lines)-1]
+	if !strings.HasPrefix(last, ":") {
+		t.Fatalf("%s: missing trailing directive line in %q", label, out)
+	}
+	dirInt, err := strconv.Atoi(last[1:])
+	if err != nil {
+		t.Fatalf("%s: invalid directive line %q: %v", label, last, err)
+	}
+	directive := cobra.ShellCompDirective(dirInt)
+	if directive&cobra.ShellCompDirectiveError != 0 {
+		t.Fatalf("%s: unexpected ShellCompDirectiveError in directive %d (%q)", label, directive, out)
+	}
+	candidates := lines[:len(lines)-1]
+	for i, line := range candidates {
+		tabs := strings.Count(line, "\t")
+		if noDesc && tabs > 0 {
+			t.Fatalf("%s: candidate[%d] %q contains tab in __completeNoDesc output", label, i, line)
+		}
+		if tabs > 1 {
+			t.Fatalf("%s: candidate[%d] %q contains %d tabs (want <=1)", label, i, line, tabs)
+		}
+		val, _, _ := strings.Cut(line, "\t")
+		if val == "" || strings.TrimSpace(val) != val {
+			t.Fatalf("%s: candidate[%d] value %q is empty or has leading/trailing whitespace", label, i, val)
+		}
+		for _, r := range line {
+			if r == '\t' {
+				continue
+			}
+			if r == '\r' || r < 0x20 || !unicode.IsPrint(r) {
+				t.Fatalf("%s: candidate[%d] %q contains control or non-printable rune %U", label, i, line, r)
+			}
+		}
+	}
+	return candidates, directive
+}
+
+// TestLawDynamicCompletionOfflineReadOnlyAndSanitized walks every command and
+// every flag in newRootCmd and verifies that dynamic completion probes
+// (__complete and __completeNoDesc) register explicit completion functions on
+// all commands and value flags, execute strictly offline, exit 0, leave an
+// uninitialized store directory completely non-existent on disk, never emit
+// ShellCompDirectiveError, and emit strictly sanitized single-tab lines.
+func TestLawDynamicCompletionOfflineReadOnlyAndSanitized(t *testing.T) {
+	uninitStoreDir := filepath.Join(t.TempDir(), "uninitialized-store")
+	uninitFlagDir := filepath.Join(t.TempDir(), "uninitialized-flag-store")
+
+	h := newHarness(t).cloneWithEnv(map[string]string{
+		"OCIFS_WORKDIR": uninitStoreDir,
+	})
+	h.env.transport = failOnNetworkRoundTripper{t: t}
+
+	tree := newRootCmd(h.env)
+	tree.InitDefaultHelpCmd()
+	paths := collectCommandPaths(tree, nil)
+	if len(paths) < 23 {
+		t.Fatalf("expected >=23 command nodes (including help), got %d", len(paths))
+	}
+
+	assertUninitializedUntouched := func(contextLabel string) {
+		t.Helper()
+		for _, p := range []string{uninitStoreDir, uninitFlagDir} {
+			if _, err := os.Lstat(p); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("%s: completion touched uninitialized store path %s (err=%v)", contextLabel, p, err)
+			}
+		}
+	}
+
+	for _, cmdPath := range paths {
+		target, rest, err := tree.Find(cmdPath)
+		if err != nil || len(rest) > 0 || target == nil {
+			t.Fatalf("tree.Find(%v) = (%v, %v, %v)", cmdPath, target, rest, err)
+		}
+		if target.ValidArgsFunction == nil {
+			t.Fatalf("command %q is missing explicit ValidArgsFunction", target.CommandPath())
+		}
+
+		for _, reqCmd := range []string{cobra.ShellCompRequestCmd, cobra.ShellCompNoDescRequestCmd} {
+			noDesc := reqCmd == cobra.ShellCompNoDescRequestCmd
+			probeArgs := make([]string, 0, len(cmdPath)+2)
+			probeArgs = append(probeArgs, reqCmd)
+			probeArgs = append(probeArgs, cmdPath...)
+			probeArgs = append(probeArgs, "")
+
+			code, out, errOut := h.run(probeArgs...)
+			if code != 0 {
+				t.Fatalf("%v: exit=%d stderr=%q", probeArgs, code, errOut)
+			}
+			comps, dir := parseAndAssertSanitizedCompletionOutput(t, strings.Join(probeArgs, " "), out, noDesc)
+			if len(cmdPath) == 0 || (len(cmdPath) == 1 && (cmdPath[0] == "rm" || cmdPath[0] == "layout")) {
+				if len(comps) == 0 || dir != cobra.ShellCompDirectiveNoFileComp {
+					t.Fatalf("%v: expected non-empty subcommand completions with NoFileComp, got (%v, %v)", probeArgs, comps, dir)
+				}
+			}
+			assertUninitializedUntouched(strings.Join(probeArgs, " "))
+		}
+
+		target.Flags().VisitAll(func(fl *pflag.Flag) {
+			if fl.Value.Type() != "bool" {
+				if _, ok := target.GetFlagCompletionFunc(fl.Name); !ok {
+					t.Fatalf("command %q flag --%s (%s) is missing explicit RegisterFlagCompletionFunc", target.CommandPath(), fl.Name, fl.Value.Type())
+				}
+			}
+
+			probeArgs := make([]string, 0, len(cmdPath)+3)
+			probeArgs = append(probeArgs, cobra.ShellCompRequestCmd)
+			probeArgs = append(probeArgs, cmdPath...)
+			probeArgs = append(probeArgs, "--"+fl.Name, "")
+
+			code, out, errOut := h.run(probeArgs...)
+			if code != 0 {
+				t.Fatalf("%v: exit=%d stderr=%q", probeArgs, code, errOut)
+			}
+			parseAndAssertSanitizedCompletionOutput(t, strings.Join(probeArgs, " "), out, false)
+			assertUninitializedUntouched(strings.Join(probeArgs, " "))
+
+			if fl.Name == "workdir" {
+				flagWorkdirProbe := make([]string, 0, len(cmdPath)+4)
+				flagWorkdirProbe = append(flagWorkdirProbe, cobra.ShellCompRequestCmd)
+				flagWorkdirProbe = append(flagWorkdirProbe, cmdPath...)
+				flagWorkdirProbe = append(flagWorkdirProbe, "-w", uninitFlagDir, "")
+				codeW, outW, errOutW := h.run(flagWorkdirProbe...)
+				if codeW != 0 {
+					t.Fatalf("%v: exit=%d stderr=%q", flagWorkdirProbe, codeW, errOutW)
+				}
+				parseAndAssertSanitizedCompletionOutput(t, strings.Join(flagWorkdirProbe, " "), outW, false)
+				assertUninitializedUntouched(strings.Join(flagWorkdirProbe, " "))
+			}
+		})
 	}
 }

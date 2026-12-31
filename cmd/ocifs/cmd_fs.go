@@ -31,10 +31,11 @@ func newExportCmd(env cliEnv) *cobra.Command {
 		jsonOut      bool
 	)
 	cmd := &cobra.Command{
-		Use:     "export <reference> [target-dir]",
-		GroupID: groupFS,
-		Short:   "Materialize an OCI image's unified filesystem tree",
-		Args:    rangeArgs(1, 2),
+		Use:               "export <reference> [target-dir]",
+		GroupID:           groupFS,
+		Short:             "Materialize an OCI image's unified filesystem tree",
+		Args:              rangeArgs(1, 2),
+		ValidArgsFunction: completeRefAndOptionalDirArgs(env),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := requireNonEmpty(args[0], "reference"); err != nil {
 				return err
@@ -92,6 +93,9 @@ func newExportCmd(env cliEnv) *cobra.Command {
 	cmd.Flags().StringVar(&policyFlag, "policy", "", "Pull policy (if-not-present|always|never)")
 	cmd.Flags().BoolVar(&verifyFlag, "verify", false, "Cryptographically verify cached export tree and CAS blobs")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Format output as JSON")
+	registerFlagCompletion(cmd, "workdir", completeDirFlag)
+	registerFlagCompletion(cmd, "platform", completePlatformsFlag(env))
+	registerFlagCompletion(cmd, "policy", completeChoiceFlag(policyChoices))
 	return cmd
 }
 
@@ -113,10 +117,11 @@ func newArchiveCmd(env cliEnv) *cobra.Command {
 		jsonOut      bool
 	)
 	cmd := &cobra.Command{
-		Use:     "archive <reference>",
-		GroupID: groupFS,
-		Short:   "Stream an acquired image as a Docker or OCI daemon-loadable tar archive",
-		Args:    exactArgs(1),
+		Use:               "archive <reference>",
+		GroupID:           groupFS,
+		Short:             "Stream an acquired image as a Docker or OCI daemon-loadable tar archive",
+		Args:              exactArgs(1),
+		ValidArgsFunction: completeFirstArgStoreRef(env),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := requireNonEmpty(args[0], "reference"); err != nil {
 				return err
@@ -199,6 +204,11 @@ func newArchiveCmd(env cliEnv) *cobra.Command {
 	cmd.Flags().StringVar(&platformFlag, "platform", "", "Target platform (<os>/<arch>[/<variant>])")
 	cmd.Flags().StringVar(&policyFlag, "policy", "", "Pull policy (if-not-present|always|never)")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Format output as JSON")
+	registerFlagCompletion(cmd, "workdir", completeDirFlag)
+	registerFlagCompletion(cmd, "output", completeFilePathFlag)
+	registerFlagCompletion(cmd, "format", completeChoiceFlag(archiveFormatChoices))
+	registerFlagCompletion(cmd, "platform", completePlatformsFlag(env))
+	registerFlagCompletion(cmd, "policy", completeChoiceFlag(policyChoices))
 	return cmd
 }
 
@@ -222,10 +232,11 @@ func newMountCmd(env cliEnv) *cobra.Command {
 		jsonOut      bool
 	)
 	cmd := &cobra.Command{
-		Use:     "mount <reference> [mountpoint]",
-		GroupID: groupFS,
-		Short:   "Mount an OCI image as a read-only or writable live filesystem projection",
-		Args:    rangeArgs(1, 2),
+		Use:               "mount <reference> [mountpoint]",
+		GroupID:           groupFS,
+		Short:             "Mount an OCI image as a read-only or writable live filesystem projection",
+		Args:              rangeArgs(1, 2),
+		ValidArgsFunction: completeRefAndOptionalDirArgs(env),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := requireNonEmpty(args[0], "reference"); err != nil {
 				return err
@@ -415,6 +426,15 @@ func newMountCmd(env cliEnv) *cobra.Command {
 	cmd.Flags().StringVar(&upperDirFlag, "upper-dir", "", "Caller-managed writable upper directory")
 	cmd.Flags().StringArrayVarP(&extraDirs, "extra-dir", "e", nil, "Extra synthetic anchor directory inside mount")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Format readiness output as JSON")
+	registerFlagCompletion(cmd, "workdir", completeDirFlag)
+	registerFlagCompletion(cmd, "id", cobra.NoFileCompletions)
+	registerFlagCompletion(cmd, "platform", completePlatformsFlag(env))
+	registerFlagCompletion(cmd, "policy", completeChoiceFlag(policyChoices))
+	registerFlagCompletion(cmd, "upper", func(cmd *cobra.Command, _ []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+		return completeNamedUppers(cmd, env, nil, toComplete)
+	})
+	registerFlagCompletion(cmd, "upper-dir", completeDirFlag)
+	registerFlagCompletion(cmd, "extra-dir", cobra.NoFileCompletions)
 	return cmd
 }
 
@@ -424,10 +444,11 @@ func newReportCmd(env cliEnv) *cobra.Command {
 		jsonOut     bool
 	)
 	cmd := &cobra.Command{
-		Use:     "report <mount-id>",
-		GroupID: groupFS,
-		Short:   "Inspect a mount's status, liveness, and projection omission/alteration report",
-		Args:    exactArgs(1),
+		Use:               "report <mount-id>",
+		GroupID:           groupFS,
+		Short:             "Inspect a mount's status, liveness, and projection omission/alteration report",
+		Args:              exactArgs(1),
+		ValidArgsFunction: completeFirstArgWith(env, completeMountIDs),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := requireNonEmpty(args[0], "mount-id"); err != nil {
 				return err
@@ -473,6 +494,7 @@ func newReportCmd(env cliEnv) *cobra.Command {
 	}
 	cmd.Flags().StringVarP(&workdirFlag, "workdir", "w", "", "Store root directory")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Format output as JSON")
+	registerFlagCompletion(cmd, "workdir", completeDirFlag)
 	return cmd
 }
 
@@ -492,10 +514,11 @@ func newCommitCmd(env cliEnv) *cobra.Command {
 		jsonOut      bool
 	)
 	cmd := &cobra.Command{
-		Use:     "commit <base-reference>",
-		GroupID: groupFS,
-		Short:   "Commit a named or directory upper over its base image into ocifs.local",
-		Args:    exactArgs(1),
+		Use:               "commit <base-reference>",
+		GroupID:           groupFS,
+		Short:             "Commit a named or directory upper over its base image into ocifs.local",
+		Args:              exactArgs(1),
+		ValidArgsFunction: completeCommitArgs(env),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := requireNonEmpty(args[0], "base-reference"); err != nil {
 				return err
@@ -563,5 +586,12 @@ func newCommitCmd(env cliEnv) *cobra.Command {
 	cmd.Flags().StringVar(&platformFlag, "platform", "", "Target platform (<os>/<arch>[/<variant>])")
 	cmd.Flags().StringVar(&policyFlag, "policy", "", "Pull policy (if-not-present|always|never)")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Format output as JSON")
+	registerFlagCompletion(cmd, "workdir", completeDirFlag)
+	registerFlagCompletion(cmd, "upper", func(cmd *cobra.Command, _ []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+		return completeNamedUppers(cmd, env, nil, toComplete)
+	})
+	registerFlagCompletion(cmd, "upper-dir", completeDirFlag)
+	registerFlagCompletion(cmd, "platform", completePlatformsFlag(env))
+	registerFlagCompletion(cmd, "policy", completeChoiceFlag(policyChoices))
 	return cmd
 }

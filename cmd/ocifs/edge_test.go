@@ -1714,6 +1714,46 @@ func TestEdgeBuildCLIBaseOverridesMissingSpecBaseAndPushTaglessStoreRef(t *testi
 		t.Fatalf("build -f spec-str.json --base ./valid-layout = (%d, %q, %q), want %q", code, outStr, errOut, outObj)
 	}
 
+	// Composable -f specs with "require_entrypoint": true and "base": "scratch",
+	// omitted "base", or per-platform "clear_entrypoint": true overridden on CLI
+	// by --entrypoint, --base, --base-layout, or --require-entrypoint=false.
+	for name, specJSON := range map[string]string{
+		"global-req-scratch": `{"config":{"require_entrypoint":true},"platforms":{"linux/amd64":{"base":"scratch"}}}`,
+		"plat-req-scratch":   `{"platforms":{"linux/amd64":{"base":"scratch","config":{"require_entrypoint":true}}}}`,
+		"global-req-nobase":  `{"config":{"require_entrypoint":true},"platforms":{"linux/amd64":{}}}`,
+		"plat-clear-ep":      `{"config":{"entrypoint":["/bin/missing-global"],"require_entrypoint":true},"platforms":{"linux/amd64":{"config":{"clear_entrypoint":true}}}}`,
+	} {
+		sp := filepath.Join(h.cwd, "composable-"+name+".json")
+		if err := os.WriteFile(sp, []byte(specJSON), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if code, out, errOut := h.run("build", "-f", sp, "--entrypoint", "/bin/inherited-ep", "--layer", appLayer); code != 0 || !strings.HasPrefix(out, "sha256:") {
+			t.Fatalf("%s --entrypoint failed: code=%d out=%q err=%q", name, code, out, errOut)
+		}
+		if code, out, errOut := h.run("build", "-f", sp, "--require-entrypoint=false", "--layer", appLayer); code != 0 || !strings.HasPrefix(out, "sha256:") {
+			t.Fatalf("%s --require-entrypoint=false failed: code=%d out=%q err=%q", name, code, out, errOut)
+		}
+		if name != "plat-clear-ep" {
+			if code, out, errOut := h.run("build", "-f", sp, "--base", "./valid-layout", "--layer", appLayer); code != 0 || strings.TrimSpace(out) != strings.TrimSpace(outObj) {
+				t.Fatalf("%s --base ./valid-layout = (%d, %q, %q), want %q", name, code, out, errOut, outObj)
+			}
+			if code, out, errOut := h.run("build", "-f", sp, "--base-layout", "./valid-layout", "--layer", appLayer); code != 0 || strings.TrimSpace(out) != strings.TrimSpace(outObj) {
+				t.Fatalf("%s --base-layout ./valid-layout = (%d, %q, %q), want %q", name, code, out, errOut, outObj)
+			}
+		}
+	}
+
+	// Subset --platform override relaxes only the targeted scratch platform while
+	// preserving RequireEntrypointInLayers and per-platform config on an already-valid untargeted platform.
+	subsetSpecPath := filepath.Join(h.cwd, "composable-subset.json")
+	subsetSpecJSON := `{"config":{"require_entrypoint":true},"platforms":{"linux/amd64":{"base":"scratch"},"linux/arm64":{"base":"scratch","config":{"entrypoint":["/bin/inherited-ep"],"env":["ARM_ONLY=1"]},"layers":[{"dir":` + strconv.Quote(appLayer) + `}]}}}`
+	if err := os.WriteFile(subsetSpecPath, []byte(subsetSpecJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code, out, errOut := h.run("build", "-f", subsetSpecPath, "--platform", "linux/amd64", "--entrypoint", "/bin/inherited-ep", "--layer", appLayer); code != 0 || !strings.HasPrefix(out, "sha256:") {
+		t.Fatalf("composable subset --platform override failed: code=%d out=%q err=%q", code, out, errOut)
+	}
+
 	// Store-mode push of a tagless 127.0.0.1:<port>/org/tagless reference (resolving :latest).
 	storeDir := filepath.Join(h.rootDir, "tagless-store")
 	latestDigest := pushSyntheticImage(t, host+"/org/tagless:latest", "linux", "amd64", []tarEntrySpec{{name: "latest.txt", body: "v-latest"}})

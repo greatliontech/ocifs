@@ -17,8 +17,9 @@ func newRootCmd(env cliEnv) *cobra.Command {
 	root := &cobra.Command{
 		Use:           "ocifs",
 		Short:         "OCI image store, filesystem projection, archive, and containerless build CLI",
-		SilenceUsage:  true,
-		SilenceErrors: true,
+		SilenceUsage:      true,
+		SilenceErrors:     true,
+		ValidArgsFunction: cobra.NoFileCompletions,
 		Args: func(cmd *cobra.Command, args []string) error {
 			if len(args) == 0 {
 				return nil
@@ -82,9 +83,10 @@ func newRootCmd(env cliEnv) *cobra.Command {
 
 func newHelpCmd(root *cobra.Command) *cobra.Command {
 	return &cobra.Command{
-		Use:     "help [command]",
-		GroupID: groupMeta,
-		Short:   "Help about any command",
+		Use:               "help [command]",
+		GroupID:           groupMeta,
+		Short:             "Help about any command",
+		ValidArgsFunction: completeHelpSubcommands(root),
 		RunE: func(_ *cobra.Command, args []string) error {
 			if len(args) == 0 {
 				root.InitDefaultHelpFlag()
@@ -107,10 +109,11 @@ type versionOutputJSON struct {
 func newVersionCmd() *cobra.Command {
 	var jsonOut bool
 	cmd := &cobra.Command{
-		Use:     "version",
-		GroupID: groupMeta,
-		Short:   "Print ocifs version information",
-		Args:    noArgs,
+		Use:               "version",
+		GroupID:           groupMeta,
+		Short:             "Print ocifs version information",
+		Args:              noArgs,
+		ValidArgsFunction: cobra.NoFileCompletions,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ver := currentVersion()
 			if jsonOut {
@@ -125,11 +128,11 @@ func newVersionCmd() *cobra.Command {
 
 func newCompletionCmd(root *cobra.Command) *cobra.Command {
 	return &cobra.Command{
-		Use:       "completion <bash|zsh|fish|powershell>",
-		GroupID:   groupMeta,
-		Short:     "Generate shell completion script",
-		Args:      exactArgs(1),
-		ValidArgs: []string{"bash", "zsh", "fish", "powershell"},
+		Use:               "completion <bash|zsh|fish|powershell>",
+		GroupID:           groupMeta,
+		Short:             "Generate shell completion script",
+		Args:              exactArgs(1),
+		ValidArgsFunction: completeFirstArgChoices(shellChoices),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			out := cmd.OutOrStdout()
 			switch args[0] {

@@ -78,7 +78,7 @@ flowchart TD
 | `mount/internal/fusefs` | Linux FUSE server (`go-fuse/v2`) for read-only and writable projections, including dynamic path tracking via `go-fuse` parent chains and weak inode registries. |
 | `mount/internal/fskitfs` | macOS FSKit volume and `FileSystem` implementation hosted inside the sandboxed appex (`mount/cmd/ocifs-fskit` and `packaging/darwin/`). |
 | `mount/internal/projfsfs` | Windows `amd64` Projected File System provider (`projfs-go`), NTFS name validation (`ValidName`), and unmount tombstone cleanup. |
-| `cmd/ocifs` | Standalone leaf CLI module (`github.com/greatliontech/ocifs/cmd/ocifs`): persistent per-user workdir resolution, human and `--json` output presentation, exit-code classification (`0` / `1` / `2`), and subcommands across store lifecycle (`pull`, `resolve`, `load`, `save`, `ls`, `rm`, `gc`), filesystem projection (`export`, `archive`, `mount`, `report`, `commit`), and containerless building, layout verification, and remote registries (`build`, `layout verify`, `push`, `tags`, `carriers`, `version`, `completion`). |
+| `cmd/ocifs` | Standalone leaf CLI module (`github.com/greatliontech/ocifs/cmd/ocifs`): persistent per-user workdir resolution, human and `--json` output presentation, exit-code classification (`0` / `1` / `2`), dynamic offline shell completion, and subcommands across store lifecycle (`pull`, `resolve`, `load`, `save`, `ls`, `rm`, `gc`), filesystem projection (`export`, `archive`, `mount`, `report`, `commit`), and containerless building, layout verification, and remote registries (`build`, `layout verify`, `push`, `tags`, `carriers`, `version`, `completion`). |
 
 ## On-Disk Store Layout
 

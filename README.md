@@ -200,6 +200,9 @@ ocifs carriers ghcr.io/example/tool:v1.0.0 --json
 ocifs ls --json
 ocifs rm ref ghcr.io/example/tool:v1
 ocifs gc --ignore-grace
+
+# Enable dynamic shell completion (bash, zsh, fish, powershell)
+source <(ocifs completion bash)
 ```
 
 ## Documentation

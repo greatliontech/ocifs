@@ -291,6 +291,62 @@ type pendingBaseSource struct {
 
 const pendingBasePlaceholderRef = "example.com/ocifs/pending@sha256:0000000000000000000000000000000000000000000000000000000000000000"
 
+func preMergeEffectiveEntrypointEmpty(global ocifs.ImageConfig, plat *ocifs.ImageConfig) bool {
+	if plat != nil {
+		if plat.ClearEntrypoint {
+			return true
+		}
+		if len(plat.Entrypoint) > 0 {
+			return false
+		}
+	}
+	return len(global.Entrypoint) == 0
+}
+
+func validatePreMergeBuildSpec(spec ocifs.BuildSpec, pendingBases map[ocifs.Platform]pendingBaseSource, overridden map[ocifs.Platform]bool) error {
+	if len(overridden) > 0 {
+		globalReq := spec.Config.RequireEntrypointInLayers
+		var cloned map[ocifs.Platform]ocifs.PlatformSpec
+		var relaxed map[ocifs.Platform]bool
+		for p, ps := range spec.Platforms {
+			platReq := globalReq || (ps.Config != nil && ps.Config.RequireEntrypointInLayers)
+			if !platReq || !overridden[p] || !preMergeEffectiveEntrypointEmpty(spec.Config, ps.Config) {
+				continue
+			}
+			if cloned == nil {
+				cloned = maps.Clone(spec.Platforms)
+				relaxed = make(map[ocifs.Platform]bool, len(spec.Platforms))
+			}
+			relaxed[p] = true
+			if ps.Config != nil && ps.Config.RequireEntrypointInLayers {
+				cfgCopy := *ps.Config
+				cfgCopy.RequireEntrypointInLayers = false
+				ps.Config = &cfgCopy
+				cloned[p] = ps
+			}
+		}
+		if len(relaxed) > 0 {
+			spec.Platforms = cloned
+			if globalReq {
+				spec.Config.RequireEntrypointInLayers = false
+				for p, ps := range spec.Platforms {
+					if relaxed[p] {
+						continue
+					}
+					var cfgCopy ocifs.ImageConfig
+					if ps.Config != nil {
+						cfgCopy = *ps.Config
+					}
+					cfgCopy.RequireEntrypointInLayers = true
+					ps.Config = &cfgCopy
+					spec.Platforms[p] = ps
+				}
+			}
+		}
+	}
+	return validateCLIBuildSpec(spec, pendingBases)
+}
+
 func validateCLIBuildSpec(spec ocifs.BuildSpec, pendingBases map[ocifs.Platform]pendingBaseSource) error {
 	if len(pendingBases) > 0 {
 		cloned := maps.Clone(spec.Platforms)
@@ -424,10 +480,11 @@ func newBuildCmd(env cliEnv) *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:     "build",
-		GroupID: groupOCI,
-		Short:   "Assemble a deterministic multi-platform OCI image index without a container daemon",
-		Args:    noArgs,
+		Use:               "build",
+		GroupID:           groupOCI,
+		Short:             "Assemble a deterministic multi-platform OCI image index without a container daemon",
+		Args:              noArgs,
+		ValidArgsFunction: cobra.NoFileCompletions,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
 			goos := env.effectiveGOOS()
@@ -704,11 +761,13 @@ func newBuildCmd(env cliEnv) *cobra.Command {
 							if strings.TrimSpace(ps.Base.raw) == "" {
 								return &cliUsageError{kind: usageErrBuildSpec, value: "platform base must not be empty"}
 							}
-							pendingBases[parsedPlat] = pendingBaseSource{
-								isAutoString: true,
-								raw:          ps.Base.raw,
-								baseDir:      specBaseDir,
-								flagLabel:    "base",
+							if ps.Base.raw != "scratch" {
+								pendingBases[parsedPlat] = pendingBaseSource{
+									isAutoString: true,
+									raw:          ps.Base.raw,
+									baseDir:      specBaseDir,
+									flagLabel:    "base",
+								}
 							}
 						} else {
 							refTrim := strings.TrimSpace(ps.Base.Ref)
@@ -741,7 +800,25 @@ func newBuildCmd(env cliEnv) *cobra.Command {
 					}
 					spec.Platforms[parsedPlat] = outPS
 				}
-				if err := validateCLIBuildSpec(spec, pendingBases); err != nil {
+				cliOverridesEntrypointRequirement := cmd.Flags().Changed("entrypoint") ||
+					cmd.Flags().Changed("require-entrypoint") ||
+					(hasBaseFlag && baseFlag != "scratch") ||
+					hasBaseLayoutFlag
+				var entrypointOverriddenPlatforms map[ocifs.Platform]bool
+				if cliOverridesEntrypointRequirement {
+					if len(cliPlatforms) > 0 {
+						entrypointOverriddenPlatforms = make(map[ocifs.Platform]bool, len(cliPlatforms))
+						for _, p := range cliPlatforms {
+							entrypointOverriddenPlatforms[p] = true
+						}
+					} else {
+						entrypointOverriddenPlatforms = make(map[ocifs.Platform]bool, len(spec.Platforms))
+						for p := range spec.Platforms {
+							entrypointOverriddenPlatforms[p] = true
+						}
+					}
+				}
+				if err := validatePreMergeBuildSpec(spec, pendingBases, entrypointOverriddenPlatforms); err != nil {
 					return err
 				}
 			}
@@ -872,11 +949,15 @@ func newBuildCmd(env cliEnv) *cobra.Command {
 					ps := spec.Platforms[p]
 					ps.Base = ocifs.BaseSource{}
 					spec.Platforms[p] = ps
-					pendingBases[p] = pendingBaseSource{
-						isAutoString: true,
-						raw:          baseFlag,
-						baseDir:      cwd,
-						flagLabel:    "--base",
+					if baseFlag == "scratch" {
+						delete(pendingBases, p)
+					} else {
+						pendingBases[p] = pendingBaseSource{
+							isAutoString: true,
+							raw:          baseFlag,
+							baseDir:      cwd,
+							flagLabel:    "--base",
+						}
 					}
 				}
 			}
@@ -996,7 +1077,7 @@ func newBuildCmd(env cliEnv) *cobra.Command {
 
 	cmd.Flags().StringVarP(&fileFlag, "file", "f", "", "JSON build specification file or - for stdin")
 	cmd.Flags().StringArrayVar(&platformsFlag, "platform", nil, "Target platform (<os>/<arch>[/<variant>])")
-	cmd.Flags().StringVar(&baseFlag, "base", "", "Base image digest reference, OCI layout directory, or image archive")
+	cmd.Flags().StringVar(&baseFlag, "base", "", "Base image (scratch, remote digest reference, OCI layout directory, or image archive)")
 	cmd.Flags().StringVar(&baseLayoutFlag, "base-layout", "", "Local base OCI layout directory or image archive")
 	cmd.Flags().StringArrayVar(&layersFlag, "layer", nil, "Directory tree to package as a deterministic layer")
 	cmd.Flags().StringArrayVar(&executablesFlag, "executable", nil, "Container path inside --layer marked executable")
@@ -1025,16 +1106,38 @@ func newBuildCmd(env cliEnv) *cobra.Command {
 	cmd.Flags().StringVar(&pushFlag, "push", "", "Publish built index to an explicit OCI tag reference")
 	cmd.Flags().BoolVar(&forceFlag, "force", false, "Overwrite --push tag if it points to another digest")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Format output as JSON")
+	registerFlagCompletion(cmd, "file", completeFilePathFlag)
+	registerFlagCompletion(cmd, "platform", completePlatformsFlag(env))
+	registerFlagCompletion(cmd, "base", completeBuildBaseFlag(env))
+	registerFlagCompletion(cmd, "base-layout", completeFilePathFlag)
+	registerFlagCompletion(cmd, "layer", completeDirFlag)
+	registerFlagCompletion(cmd, "executable", cobra.NoFileCompletions)
+	registerFlagCompletion(cmd, "compression", completeChoiceFlag(compressionChoices))
+	registerFlagCompletion(cmd, "entrypoint", cobra.NoFileCompletions)
+	registerFlagCompletion(cmd, "cmd", cobra.NoFileCompletions)
+	registerFlagCompletion(cmd, "env", cobra.NoFileCompletions)
+	registerFlagCompletion(cmd, "user", cobra.NoFileCompletions)
+	registerFlagCompletion(cmd, "working-dir", cobra.NoFileCompletions)
+	registerFlagCompletion(cmd, "stop-signal", cobra.NoFileCompletions)
+	registerFlagCompletion(cmd, "expose", cobra.NoFileCompletions)
+	registerFlagCompletion(cmd, "volume", cobra.NoFileCompletions)
+	registerFlagCompletion(cmd, "label", cobra.NoFileCompletions)
+	registerFlagCompletion(cmd, "annotation", cobra.NoFileCompletions)
+	registerFlagCompletion(cmd, "layout", completeDirFlag)
+	registerFlagCompletion(cmd, "archive", completeFilePathFlag)
+	registerFlagCompletion(cmd, "workdir", completeDirFlag)
+	registerFlagCompletion(cmd, "push", cobra.NoFileCompletions)
 	return cmd
 }
 
 func newLayoutCmd(env cliEnv) *cobra.Command {
 	layoutCmd := &cobra.Command{
-		Use:     "layout",
-		GroupID: groupOCI,
-		Short:   "Inspect and verify offline OCI Image Layout directories",
-		Args:    subcommandOnlyArgs,
-		RunE:    subcommandOnlyArgs,
+		Use:               "layout",
+		GroupID:           groupOCI,
+		Short:             "Inspect and verify offline OCI Image Layout directories",
+		Args:              subcommandOnlyArgs,
+		ValidArgsFunction: cobra.NoFileCompletions,
+		RunE:              subcommandOnlyArgs,
 	}
 	layoutCmd.AddCommand(newLayoutVerifyCmd(env))
 	return layoutCmd
@@ -1043,9 +1146,10 @@ func newLayoutCmd(env cliEnv) *cobra.Command {
 func newLayoutVerifyCmd(env cliEnv) *cobra.Command {
 	var jsonOut bool
 	cmd := &cobra.Command{
-		Use:   "verify <dir>",
-		Short: "Cryptographically verify an on-disk OCI Image Layout directory offline",
-		Args:  exactArgs(1),
+		Use:               "verify <dir>",
+		Short:             "Cryptographically verify an on-disk OCI Image Layout directory offline",
+		Args:              exactArgs(1),
+		ValidArgsFunction: completeFirstArgDir,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := requireNonEmpty(args[0], "dir"); err != nil {
 				return err
@@ -1085,10 +1189,11 @@ func newPushCmd(env cliEnv) *cobra.Command {
 		jsonOut      bool
 	)
 	cmd := &cobra.Command{
-		Use:     "push <source> <tag>",
-		GroupID: groupOCI,
-		Short:   "Publish an OCI layout directory, image archive, or stored image/index to a remote tag",
-		Args:    exactArgs(2),
+		Use:               "push <source> <tag>",
+		GroupID:           groupOCI,
+		Short:             "Publish an OCI layout directory, image archive, or stored image/index to a remote tag",
+		Args:              exactArgs(2),
+		ValidArgsFunction: completePushArgs(env),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			source, tag := args[0], args[1]
 			if err := requireNonEmpty(source, "source"); err != nil {
@@ -1264,6 +1369,10 @@ func newPushCmd(env cliEnv) *cobra.Command {
 	cmd.Flags().StringVar(&policyFlag, "policy", "", "Pull policy (if-not-present|always|never)")
 	cmd.Flags().BoolVar(&forceFlag, "force", false, "Overwrite destination tag if it points to another digest")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Format output as JSON")
+	registerFlagCompletion(cmd, "workdir", completeDirFlag)
+	registerFlagCompletion(cmd, "from", completeChoiceFlag(pushFromChoices))
+	registerFlagCompletion(cmd, "platform", completePlatformsFlag(env))
+	registerFlagCompletion(cmd, "policy", completeChoiceFlag(policyChoices))
 	return cmd
 }
 
@@ -1275,10 +1384,11 @@ type tagsOutputJSON struct {
 func newTagsCmd(env cliEnv) *cobra.Command {
 	var jsonOut bool
 	cmd := &cobra.Command{
-		Use:     "tags <repository>",
-		GroupID: groupOCI,
-		Short:   "List tags in a remote OCI repository across paginated responses",
-		Args:    exactArgs(1),
+		Use:               "tags <repository>",
+		GroupID:           groupOCI,
+		Short:             "List tags in a remote OCI repository across paginated responses",
+		Args:              exactArgs(1),
+		ValidArgsFunction: completeFirstArgWith(env, completeRemoteRepositories),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := requireNonEmpty(args[0], "repository"); err != nil {
 				return err
@@ -1329,10 +1439,11 @@ func newCarriersCmd(env cliEnv) *cobra.Command {
 		jsonOut    bool
 	)
 	cmd := &cobra.Command{
-		Use:     "carriers <reference>",
-		GroupID: groupOCI,
-		Short:   "Discover Sigstore bundle and cosign signature carriers for an OCI artifact",
-		Args:    exactArgs(1),
+		Use:               "carriers <reference>",
+		GroupID:           groupOCI,
+		Short:             "Discover Sigstore bundle and cosign signature carriers for an OCI artifact",
+		Args:              exactArgs(1),
+		ValidArgsFunction: completeFirstArgWith(env, completeRemoteReferences),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			reference := args[0]
 			if err := requireNonEmpty(reference, "reference"); err != nil {
@@ -1414,5 +1525,8 @@ func newCarriersCmd(env cliEnv) *cobra.Command {
 	}
 	cmd.Flags().StringVar(&digestFlag, "digest", "", "Explicit subject digest (<sha256:hex>) instead of resolving reference")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Format output as JSON")
+	registerFlagCompletion(cmd, "digest", func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+		return completeCarrierDigest(cmd, env, args, toComplete)
+	})
 	return cmd
 }
