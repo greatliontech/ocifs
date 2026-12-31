@@ -4,10 +4,11 @@ go 1.27.4
 
 require (
 	github.com/google/go-containerregistry v0.22.0
-	github.com/greatliontech/ocifs v0.17.3
-	github.com/greatliontech/ocifs/mount v0.17.3
+	github.com/greatliontech/ocifs v0.18.0
+	github.com/greatliontech/ocifs/mount v0.18.0
 	github.com/greatliontech/pando v0.2.1
 	github.com/spf13/cobra v1.10.2
+	github.com/spf13/pflag v1.0.10
 	pgregory.net/rapid v1.3.0
 )
 
@@ -27,7 +28,6 @@ require (
 	github.com/opencontainers/go-digest v1.0.0 // indirect
 	github.com/opencontainers/image-spec v1.1.1 // indirect
 	github.com/sirupsen/logrus v1.9.4 // indirect
-	github.com/spf13/pflag v1.0.10 // indirect
 	github.com/zeebo/xxh3 v1.1.0 // indirect
 	golang.org/x/sync v0.22.0 // indirect
 	golang.org/x/sys v0.48.0 // indirect
